@@ -1394,6 +1394,14 @@ export const Counter = () => {
     )
   }
 
+  for (const gate of ['IMAGE_ROLLBACK', 'STORAGE_ROLLBACK', 'COMPILER_ROLLBACK'] as const) {
+    const verdict = gates[gate]
+    console.log(
+      `${verdict.passed ? 'PASS' : 'FAIL'} ${gate}: ${verdict.steps} step(s)` +
+        (verdict.failed.length > 0 ? ` — failed: ${verdict.failed.join(', ')}` : ''),
+    )
+  }
+
   if (failed.length > 0) {
     throw new Error(
       `${failed.length} upgrade rehearsal step(s) failed:\n` +

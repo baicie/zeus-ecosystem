@@ -32,7 +32,7 @@ import process from 'node:process'
 import { chromium, type Browser, type Page } from '@playwright/test'
 
 import { ADMIN, VIEWER, freePort, startAdminServer, type AdminServer } from './support/server'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const APP = path.resolve(import.meta.dirname, '../..')
 const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')

@@ -78,7 +78,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import type { BrowserContext, Page } from '@playwright/test'
-import { gateIdentity } from '../../../../scripts/release/gate-identity.mjs'
+import { gateIdentity } from '../../../../scripts/release/gate-identity'
 
 import {
   browserContractFromEnv,

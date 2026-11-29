@@ -30,13 +30,22 @@ import { existsSync, readFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { join, resolve } from 'node:path'
 
+export interface GateIdentity {
+  /** The commit the gate ran on, or absent when neither git nor `ZEUS_APP_COMMIT` says. */
+  readonly sourceCommit?: string
+  /** The lockfile the gate resolved against. */
+  readonly lockfileSha256?: string
+  /** When the identity was read. */
+  readonly recordedAt: string
+}
+
 /**
  * The identity fields to merge into a gate's report.
  *
  * `root` is the repository root, so the lockfile and git both resolve from the
  * same place regardless of which app's directory the gate runs in.
  */
-export function gateIdentity(root) {
+export function gateIdentity(root: string): GateIdentity {
   const top = resolve(root)
   return {
     sourceCommit: readCommit(top),
@@ -52,7 +61,7 @@ export function gateIdentity(root) {
  * commit a build was started from is not always what a checkout inside the
  * build context would report.
  */
-function readCommit(root) {
+function readCommit(root: string): string | undefined {
   const fromEnvironment = process.env.ZEUS_APP_COMMIT
   if (typeof fromEnvironment === 'string' && /^[0-9a-f]{40}$/.test(fromEnvironment)) {
     return fromEnvironment
@@ -73,7 +82,7 @@ function readCommit(root) {
   }
 }
 
-function readLockfileDigest(root) {
+function readLockfileDigest(root: string): string | undefined {
   for (const name of ['pnpm-lock.yaml', 'package-lock.json']) {
     const file = join(root, name)
     if (existsSync(file)) {
@@ -89,6 +98,6 @@ function readLockfileDigest(root) {
  * A spread rather than a mutation so a caller that builds its report inline
  * does not have to change its shape.
  */
-export function withGateIdentity(root, report) {
+export function withGateIdentity<T extends Record<string, unknown>>(root: string, report: T): T & GateIdentity {
   return { ...gateIdentity(root), ...report }
 }

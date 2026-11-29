@@ -25,7 +25,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const APP = path.resolve(import.meta.dirname, '../..')
 const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')

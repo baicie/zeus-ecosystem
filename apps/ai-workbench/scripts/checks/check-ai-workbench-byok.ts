@@ -19,7 +19,7 @@ import { startAiHost } from '../../../ai-host/src/server'
 import { ENGINES, executableFor, requireBrowsers } from './support/browsers'
 import { startMockGateway } from './support/mock-gateway'
 import { expectSingleComposer, selectMode } from './support/workbench-ui'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 /*
  * The app root, not the repository root.

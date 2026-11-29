@@ -10,7 +10,7 @@ import http from 'node:http'
 import path from 'node:path'
 
 import { chromium, type CDPSession, type Page } from '@playwright/test'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const dist = path.join(root, 'dist')

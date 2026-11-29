@@ -47,8 +47,10 @@ import { chromium, type Browser, type Page } from '@playwright/test'
 import { ADMIN, freePort, startAdminServer } from './support/server'
 import { comparePngs, screenshotVerdict, DEFAULT_SCREENSHOT_THRESHOLD } from './screenshot-diff'
 import { overallStatus, type VisualEvidence } from './visual-dimensions'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const APP = path.resolve(import.meta.dirname, '../..')
+const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')
 const ARTIFACTS = path.join(APP, 'temp/admin-visual')
 const BASELINES = path.join(APP, 'visual-baselines')
 
@@ -1052,7 +1054,7 @@ async function main(): Promise<void> {
     ),
   }
 
-  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(withGateIdentity(REPO_ROOT_FOR_IDENTITY, report), null, 2)}\n`)
 
   const failing = comparisons.filter(
     entry => entry.kind === 'major' || entry.kind === 'critical' || entry.kind === 'UNUSABLE',

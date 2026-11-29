@@ -32,8 +32,10 @@ import process from 'node:process'
 import { chromium, type Browser, type Page } from '@playwright/test'
 
 import { ADMIN, VIEWER, freePort, startAdminServer, type AdminServer } from './support/server'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const APP = path.resolve(import.meta.dirname, '../..')
+const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')
 const ARTIFACTS = path.join(APP, 'temp/admin-permissions')
 
 interface Result {
@@ -366,7 +368,7 @@ async function main(): Promise<void> {
     passed: results.length > 0 && results.every(entry => entry.passed),
   }
 
-  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(withGateIdentity(REPO_ROOT_FOR_IDENTITY, report), null, 2)}\n`)
 
   console.log(`\n${passed}/${results.length} permission checks`)
   console.log(`report: ${path.join(ARTIFACTS, 'report.json')}`)

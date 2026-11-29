@@ -20,13 +20,29 @@
         "the native minimal reproduction: plain DOM, no Zeus/Vite/Signal, single frame, passes in new-headless"
       ],
       "whyNotProductBug": "The product's event handler, signal and DOM update are proven correct by a click dispatched inside the same frame in the same browser. What fails is the browser delivering a pointer event into that frame.",
-      "affectedUserBrowsers": "UNKNOWN — not observed in a headed browser or in Google Chrome; only observed under Playwright's new-headless automation mode",
+      "affectedUserBrowsers": "NOT AFFECTED \u2014 verified in a headed Google Chrome 158.0.8127.37 against the deployed image",
       "mitigation": "Product gates run Chromium Headless Shell (ZEUS_PLAYGROUND_CHANNEL=shell, the default). Security gates keep new-headless, where input delivery is irrelevant and the CSP/opaque-origin assertions are the point.",
       "reviewBefore": "Re-test when the Playwright Chromium build changes or when a headed run becomes available in CI. If a headed browser also fails, this is escalated to a product compatibility defect (P0).",
       "evidencePaths": [
         "apps/playground/scripts/checks/browser-launch.ts",
         "apps/playground/scripts/checks/check-playground-image.ts"
-      ]
+      ],
+      "headedVerification": {
+        "date": "2026-11-29",
+        "browser": "Google Chrome (Playwright channel: \"chrome\"), headed, native desktop display",
+        "browserVersion": "158.0.8127.37",
+        "check": "apps/playground/scripts/checks/check-playground-headed.ts",
+        "observed": [
+          "the editor boots and compiles the native counter (Compiled 2 modules)",
+          "a real click in the preview changes the rendered count: Count: 0 -> Count: 1",
+          "3 pointer events (pointerdown, mousedown, click) delivered into the sandboxed frame",
+          "the preview frame still has an opaque origin (origin=null)",
+          "the WebC preview compiles (Compiled 2 modules)",
+          "the sandbox response still declares \"sandbox allow-scripts\"",
+          "no uncaught page errors"
+        ],
+        "conclusion": "BCI-001 is confined to Playwright Chromium New Headless (channel: \"chromium\"). Real users are not affected, and the fix is not to remove the sandbox attribute \u2014 the headed run confirms the attribute is present and input still arrives."
+      }
     }
   ]
 }

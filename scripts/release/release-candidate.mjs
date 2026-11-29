@@ -48,6 +48,8 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { approvalApplies, readApproval } from './design-approval.mjs'
+
 const FULL_SHA = /^[0-9a-f]{40}$/
 
 /** The dimensions a candidate is judged on, in the order a reader needs them. */
@@ -239,9 +241,32 @@ export function isRealCrossVersion(report) {
     }
   }
 
+  /*
+   * The backward direction, read from the rehearsal's own steps.
+   *
+   * `adminCrossed` proves a row written under the baseline survived into the
+   * candidate. Whether a row written under the *candidate* can be read by the
+   * baseline is a separate question and the one that decides whether a rollback
+   * loses data: the admin rehearsal performs it as "the baseline reads the row
+   * the candidate modified" and "the baseline starts again on the upgraded
+   * database".
+   *
+   * Reported separately rather than folded into `real`, because a forward
+   * success and a backward success mean different things about a rollback.
+   */
+  const step = name => (report?.steps ?? []).find(entry => entry.name === name)
+  const backwardRead = step('the baseline reads the row the candidate modified')
+  const baselineRestartedOnUpgradedDatabase = step('the baseline starts again on the upgraded database')
+  const backward =
+    backwardRead?.ok === true && baselineRestartedOnUpgradedDatabase?.ok === true
+
   return {
     real: true,
+    backward,
     reason: `${baseline.length} baseline image(s) against ${candidate.length} candidate image(s), with data read across the boundary`,
+    ...(backward
+      ? { backwardReason: 'the baseline read the row the candidate modified, after a restart on the upgraded database' }
+      : {}),
   }
 }
 
@@ -397,6 +422,11 @@ function readImageDigests(root) {
     if (value?.imageId) out[product] = value.imageId
   }
   return out
+}
+
+/** sha256 of a buffer, in the `sha256:<hex>` form the approval records. */
+function sha256OfFileString(buffer) {
+  return `sha256:${createHash('sha256').update(buffer).digest('hex')}`
 }
 
 function dimension(name, verdict, detail, evidence = undefined) {
@@ -730,6 +760,14 @@ export function buildCandidate(root, options = {}) {
       present: Boolean(report),
       passed: report ? gate.verdict(report) : false,
       count: report ? gate.count(report) : 0,
+      /*
+       * Checked against the candidate like every other gate.
+       *
+       * These were hard-coded `NOT_CHECKED`, which meant a Playground report
+       * from any commit counted. That is the same hole the commit filter closed
+       * for the other seven and left open for these four.
+       */
+      commitVerdict: report ? reportMatchesCandidate(report, identity) : 'NO_REPORT',
     }
   })
   const playgroundUpgrade = playgroundUpgradeVerdicts(root)
@@ -750,13 +788,21 @@ export function buildCandidate(root, options = {}) {
       count: report.count,
       commitVerdict: verdict,
     })),
-    ...playgroundResults.map(entry => ({ ...entry, commitVerdict: 'NOT_CHECKED' })),
+    ...playgroundResults,
   ].filter(
     entry =>
       !entry.present ||
       !entry.passed ||
       entry.count < entry.floor ||
-      entry.commitVerdict === 'STALE',
+      /*
+       * Three ways a report can be about something other than this candidate.
+       *
+       * `STALE` names another commit. `UNSTAMPED` names none, so it could be
+       * from anywhere — "probably this one" is how a stale pass becomes this
+       * candidate's evidence. `NO_REPORT` is already covered by `!present`.
+       */
+      entry.commitVerdict === 'STALE' ||
+      entry.commitVerdict === 'UNSTAMPED',
   )
 
   /*
@@ -811,6 +857,9 @@ export function buildCandidate(root, options = {}) {
                 ? `${entry.name}: no report`
                 : entry.commitVerdict === 'STALE'
                   ? `${entry.name}: the report is from another commit, not this candidate`
+                  : entry.commitVerdict === 'UNSTAMPED'
+                    ? `${entry.name}: the report records no commit, so it cannot be shown to be this candidate's`
+
                   : !entry.passed
                     ? `${entry.name}: did not pass${entry.detail ? ` (${entry.detail})` : ''}`
                     : `${entry.name}: ${entry.count} checks, floor ${entry.floor}`,
@@ -865,16 +914,41 @@ export function buildCandidate(root, options = {}) {
   }
 
   /* ---- design review ------------------------------------------------- */
-  const reviewed = visualBaselines?.approvalStatus === 'APPROVED'
+  /*
+   * One candidate-level record, not three per-product strings.
+   *
+   * `visualBaselines.approvalStatus` was the Admin baseline's own field, so an
+   * approval of Admin's screenshots — from whenever it was written — decided
+   * the dimension for all three products. The record read here is bound to the
+   * candidate and to the digest of the report it was made against; a re-run on
+   * a moved tree changes both, and the old approval stops applying.
+   */
+  const approval = readApproval(root)
+  const visualReportFile = join(root, 'apps/playground/temp/playground-visual/report.json')
+  const visualReportSha256 = existsSync(visualReportFile) ? sha256OfFileString(readFileSync(visualReportFile)) : undefined
+  const approvalVerdict = visualReportSha256
+    ? approvalApplies({ approval, candidateId: identity.candidateId, visualReportSha256 })
+    : { applies: false, reason: 'no visual report to approve' }
 
+  const rejected = (approval?.products ?? []).filter(product => product.decision === 'REJECTED')
   dimensions.push(
-    reviewed
-      ? dimension('design-review', 'PASS', `approved: ${visualBaselines.approvalNote ?? 'see baseline'}`)
-      : dimension(
+    rejected.length > 0
+      ? dimension(
           'design-review',
           'BLOCKED',
-          'only a person can approve a visual difference; the baseline records no approval',
-        ),
+          `${rejected.map(product => product.productId).join(', ')} rejected by ${approval.approvedBy}`,
+        )
+      : approvalVerdict.applies
+        ? dimension(
+            'design-review',
+            'PASS',
+            `approved by ${approval.approvedBy} at ${approval.approvedAt} (${approval.decisionReference})`,
+          )
+        : dimension(
+            'design-review',
+            'BLOCKED',
+            `only a person can approve a visual difference; ${approvalVerdict.reason}`,
+          ),
   )
 
   /* ---- cross-version ------------------------------------------------- */
@@ -944,8 +1018,35 @@ export function buildCandidate(root, options = {}) {
      */
     const reports = readReports(root, schema)
       .concat(family === 'playground-upgrade' ? readReports(root, 'zeus.playground-upgrade-rehearsal/v2') : [])
-    const passing = newestPassingForUnit(reports, unit)
-    const real = passing ? isRealCrossVersion(passing) : { real: false, reason: 'no passing rehearsal for this unit' }
+    /*
+     * The newest passing rehearsal *for this candidate*, or nothing.
+     *
+     * `newestPassingForUnit` asked only for the unit and `passed: true`, so a
+     * rehearsal of an earlier tree could satisfy today's candidate. The filter
+     * below asks for the same three things as the gate reports — right unit,
+     * passed, and stamped with this commit — and `no passing rehearsal for this
+     * candidate` is the honest answer when one of them is missing.
+     *
+     * A rehearsal with no commit at all is not offered as a fallback. A
+     * cross-version rehearsal is precisely a claim about two specific builds;
+     * one that cannot say which tree it ran is not evidence for any candidate.
+     */
+    const candidatesForUnit = reports.filter(
+      report => rehearsalUnit(report) === unit && report.passed === true,
+    )
+    const stamped = candidatesForUnit.filter(
+      report => reportMatchesCandidate(report, identity) === 'MATCHES',
+    )
+    const passing = stamped[0]
+    const real = passing
+      ? isRealCrossVersion(passing)
+      : {
+          real: false,
+          reason:
+            candidatesForUnit.length === 0
+              ? 'no passing rehearsal for this unit'
+              : `no passing rehearsal stamped with this candidate's commit (${candidatesForUnit.length} rehearsal(s) for other trees)`,
+        }
     return { unit, passing, real }
   })
 
@@ -1102,12 +1203,41 @@ export function buildCandidate(root, options = {}) {
   )
 
   /* ---- data compatibility -------------------------------------------- */
+  /*
+   * The cross-version dimension answers a narrower question than this one.
+   *
+   * `cross-version` asks "did a candidate read what a baseline wrote". This one
+   * asks the direction that decides a rollback strategy: after the candidate
+   * has written, can the *previous* version read it. A rehearsal that writes
+   * under the candidate and reads under the baseline — which is what the admin
+   * and Playground rehearsals do — answers it; one that only reads forward does
+   * not.
+   *
+   * The two are reported separately because they fail differently: a forward
+   * read failing means the upgrade is broken, and a backward read failing means
+   * a rollback would lose data.
+   */
+  const backwardReads = unitVerdicts
+    .filter(verdict => verdict.real.real && verdict.real.backward === true)
+    .map(verdict => verdict.unit)
+  const forwardOnly = unitVerdicts.filter(verdict => verdict.real.real && verdict.real.backward !== true)
+
   dimensions.push(
-    dimension(
-      'data-compatibility',
-      'INCOMPLETE',
-      'no evidence that the previous version reads what this one writes; a plan must say "unverified"',
-    ),
+    backwardReads.length > 0
+      ? dimension(
+          'data-compatibility',
+          'PASS',
+          `${backwardReads.join(', ')}: the previous version read what the candidate wrote`,
+          backwardReads,
+        )
+      : dimension(
+          'data-compatibility',
+          'INCOMPLETE',
+          forwardOnly.length > 0
+            ? `${forwardOnly.map(verdict => verdict.unit).join(', ')} read forward only; ` +
+              'no rehearsal wrote under the candidate and read under the baseline'
+            : 'no passing rehearsal, so nothing was read in either direction',
+        ),
   )
 
   /* ---- production authorization -------------------------------------- */

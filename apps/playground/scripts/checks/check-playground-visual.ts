@@ -37,6 +37,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { chromium, type Browser, type Page } from '@playwright/test'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const baselineFile = path.join(root, 'visual-baselines/reference.json')
@@ -379,7 +380,7 @@ async function main(): Promise<void> {
     comparisons,
     verdict: changed.length === 0 ? 'MATCH' : 'REVIEW_REQUIRED',
   }
-  await fs.writeFile(path.join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+  await fs.writeFile(path.join(output, 'report.json'), `${JSON.stringify(withGateIdentity(path.resolve(root, "../.."), report), null, 2)}\n`)
 
   for (const comparison of comparisons) {
     console.log(`${comparison.status.padEnd(8)} ${comparison.id}: ${comparison.detail}`)

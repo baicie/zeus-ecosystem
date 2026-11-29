@@ -45,6 +45,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { gateIdentity } from './gate-identity.ts'
 
 const root = resolve(import.meta.dirname, '../..')
 
@@ -499,6 +500,7 @@ async function main() {
   const containerPortB = exposedPort(candidateImage)
 
   const report = {
+    ...gateIdentity(root),
     schema: 'zeus.ecosystem.cross-version-rehearsal/v1',
     unit: unitName,
     runId,

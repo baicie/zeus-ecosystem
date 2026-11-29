@@ -170,6 +170,67 @@ const absent = sections.filter(section => !section.scenarios)
 const noteworthy = sections.flatMap(section => (section.scenarios ?? []).filter(scenario => scenario.verdict !== 'PASS'))
 const status = absent.length > 0 ? 'INCOMPLETE' : noteworthy.length > 0 ? 'REVIEW_REQUIRED' : 'MATCH'
 
+/*
+ * Four words that are easy to conflate and must not be.
+ *
+ * `MATCH` above means every scenario's *structural* comparison passed. It has
+ * never meant the pixels are identical — a scenario whose text and landmarks
+ * agree records "pixels differ" and still counts as a match, because two
+ * machines render one tree differently. Calling that "visual pass" is the
+ * specific overstatement this block exists to prevent.
+ *
+ *   STRUCTURAL_MATCH        text and landmarks agree; pixels may differ
+ *   PIXEL_COMPARED          at least one scenario's pixels were compared at all
+ *   PIXEL_MATCH             every compared scenario also matched pixelwise
+ *   DESIGN_REVIEW_REQUIRED  something moved and no one has decided if that is ok
+ *   DESIGN_APPROVED         a person approved *this* candidate
+ *
+ * The last one cannot be produced here. It comes from an approval record bound
+ * to a candidate id, and this page only reports whether one exists.
+ */
+const allScenarios = sections.flatMap(section => section.scenarios ?? [])
+const pixelCompared = allScenarios.filter(scenario => /pixel/i.test(scenario.detail ?? '') && !/differ/i.test(scenario.detail ?? ''))
+const pixelDiffered = allScenarios.filter(scenario => /pixels differ/i.test(scenario.detail ?? ''))
+const translationOnly = allScenarios.filter(scenario => /translat/i.test(scenario.detail ?? ''))
+
+const approval = readJson(join(root, 'temp/visual-review/approval.json'))
+const approvalMatches =
+  approval &&
+  typeof approval.candidateId === 'string' &&
+  typeof approval.approvedBy === 'string' &&
+  approval.approvedBy !== ''
+
+const dimensions = {
+  STRUCTURAL_MATCH: allScenarios.length > 0 && noteworthy.length === 0,
+  PIXEL_COMPARED: pixelCompared.length > 0,
+  PIXEL_MATCH: pixelCompared.length > 0 && pixelDiffered.length === 0,
+  DESIGN_REVIEW_REQUIRED: noteworthy.length > 0 || !approvalMatches,
+  DESIGN_APPROVED: Boolean(approvalMatches),
+  /*
+   * Named so a reader cannot mistake "structure matched" for "looked at and
+   * approved". Both are true statements and only one of them is a review.
+   */
+  note:
+    pixelCompared.length === 0
+      ? 'no scenario compared pixels; MATCH here is structural only'
+      : translationOnly.length > 0
+        ? `${translationOnly.length} scenario(s) rendered a different language, so pixels were not compared`
+        : undefined,
+}
+
+const dimensionsHtml = `
+<section class="dimensions">
+  <h2>What was compared</h2>
+  <ul>
+    <li>STRUCTURAL_MATCH: <strong>${dimensions.STRUCTURAL_MATCH ? 'yes' : 'no'}</strong></li>
+    <li>PIXEL_COMPARED: <strong>${dimensions.PIXEL_COMPARED ? 'yes' : 'no'}</strong></li>
+    <li>PIXEL_MATCH: <strong>${dimensions.PIXEL_MATCH ? 'yes' : 'no'}</strong></li>
+    <li>DESIGN_REVIEW_REQUIRED: <strong>${dimensions.DESIGN_REVIEW_REQUIRED ? 'yes' : 'no'}</strong></li>
+    <li>DESIGN_APPROVED: <strong>${dimensions.DESIGN_APPROVED ? 'yes' : 'no'}</strong>${approvalMatches ? ` by ${approval.approvedBy}` : ' (no approval record for this candidate)'}</li>
+  </ul>
+  ${dimensions.note ? `<p class="note">${dimensions.note}</p>` : ''}
+</section>`
+
 const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -183,6 +244,8 @@ const html = `<!doctype html>
   h2 { font-size: 16px; margin: 32px 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
   .status { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; }
   .status.MATCH { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .note { color: var(--warn); }
+  .dimensions li { margin: 2px 0; }
   .status.REVIEW_REQUIRED { background: color-mix(in srgb, var(--warn) 15%, transparent); color: var(--warn); }
   .status.INCOMPLETE { background: color-mix(in srgb, var(--bad) 15%, transparent); color: var(--bad); }
   .status.REFERENCE_ONLY { background: color-mix(in srgb, var(--muted) 15%, transparent); color: var(--muted); }
@@ -203,6 +266,7 @@ Design approval is a person's decision and is never granted here.</p>
 <p><span class="status ${status}">${status}</span>
 ${absent.length > 0 ? `<span class="muted"> — ${absent.map(section => section.application.name).join(', ')} produced no visual evidence</span>` : ''}
 </p>
+${dimensionsHtml}
 ${sections
   .map(({ application, scenarios, approval }) => {
     if (!scenarios) {

@@ -74,6 +74,20 @@ export async function runDeploymentTransaction(options) {
             verifyLayoutDigest(options.layoutFile, options.layoutSha256);
         }
         const previous = capturePreviousState(layout, options);
+        /*
+         * The plan's expected current images must be what is actually running.
+         *
+         * Between approval and execution the host can change — an unrelated
+         * deployment, a manual `docker run`, a rollback from another incident.
+         * Without this check the plan would be applied to a machine it was not
+         * approved against, and its rollback target would be an image that is
+         * not the one it recorded.
+         *
+         * `PLAN_STALE` is its own outcome: the plan is not wrong, it is out of
+         * date, and the operator needs to look and produce a new one rather
+         * than see a generic failure.
+         */
+        assertPlanIsCurrent(options, layout, previous);
         assertPortOwnership(layout, previous);
         assertCaddyUpstreams(layout);
         loadAndVerifyImages(options.images);
@@ -687,6 +701,77 @@ export function productBuildInfoUrls(layout) {
         admin: `http://127.0.0.1:${layout.ports.admin}/build-info.json`,
         'ai-workbench': `http://127.0.0.1:${layout.ports.workbench}/build-info.json`,
     };
+}
+/**
+ * Refuses a plan whose recorded current images are not what is running.
+ *
+ * `expectedCurrentImages` is keyed by product id, which is not the transaction's
+ * key — `ai-host` is `aiHost` there. The mapping is explicit rather than
+ * camel-cased so a product that is not in the map is an error instead of a
+ * silently skipped check.
+ */
+const PLAN_PRODUCT_TO_CONTAINER = {
+    playground: 'playground',
+    admin: 'admin',
+    'ai-host': 'aiHost',
+    'ai-workbench': 'workbench',
+};
+function assertPlanIsCurrent(options, layout, previous) {
+    const expected = options.expectedCurrentImages;
+    if (!expected) {
+        /*
+         * A production deployment must carry one. A local simulation does not —
+         * it deploys onto nothing and has no approved plan.
+         */
+        if (options.mode === 'online') {
+            throw Object.assign(
+                new Error('the approved plan records no expectedCurrentImages; a production deployment cannot verify it is deploying onto the state it was approved for'),
+                { planStale: true },
+            );
+        }
+        return;
+    }
+    const drift = [];
+    for (const [product, plannedImage] of Object.entries(expected)) {
+        const key = PLAN_PRODUCT_TO_CONTAINER[product];
+        if (!key) {
+            drift.push(`${product}: not a known product`);
+            continue;
+        }
+        const container = previous.containers[key];
+        const actual = container?.imageId;
+        /*
+         * `"absent"` is a first deployment, stated rather than omitted.
+         *
+         * An empty map would skip the check altogether, which is how a plan
+         * approved for a host with nothing running gets applied to a host that
+         * has four services on it. A first deployment says so and matches only
+         * a host where nothing is running.
+         */
+        const recorded = plannedImage === 'absent' ? undefined : plannedImage;
+        if (actual !== recorded) {
+            drift.push(
+                `${product}: plan expects ${plannedImage}, container ${layout.containers[key]} runs ${actual ?? 'nothing'}`,
+            );
+        }
+    }
+    /*
+     * And the reverse: a service running that the plan does not mention. A
+     * partial plan that lists two products while four are up is not a plan for
+     * this host.
+     */
+    for (const [key, container] of Object.entries(previous.containers)) {
+        const product = Object.entries(PLAN_PRODUCT_TO_CONTAINER).find(([, value]) => value === key)?.[0];
+        if (product && !(product in expected)) {
+            drift.push(`${product}: running (${container.imageId}) but absent from the plan`);
+        }
+    }
+    if (drift.length > 0) {
+        throw Object.assign(
+            new Error(`PLAN_STALE: the host is not in the state this plan was approved for: ${drift.join('; ')}`),
+            { planStale: true },
+        );
+    }
 }
 function assertPortOwnership(layout, previous) {
     const owners = publishedPortOwners();

@@ -57,7 +57,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { parseArgs } from 'node:util'
 
@@ -109,6 +109,7 @@ import {
   readProducts,
   validatePlan,
 } from './release/deployment-plan.mjs'
+import { candidateIdentity } from './release/release-candidate.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -959,10 +960,19 @@ async function stageEvidence(values) {
     }
   }
 
+  /*
+   * `candidateIdentity` reads the pair nested — `{ core: { commit } }` — because
+   * that is how the contract stores it. `pairIdentity()` flattens it for the
+   * rest of this file, so the shape is rebuilt here rather than changed in two
+   * places.
+   */
   const identity = candidateIdentity({
     commit: ecosystemCommit,
     lockfileSha256,
-    pair,
+    pair: {
+      core: { commit: pair.coreCommit, version: pair.coreVersion },
+      ui: { commit: pair.uiCommit, version: pair.uiVersion },
+    },
     images,
   })
 
@@ -997,9 +1007,31 @@ async function stageEvidence(values) {
     evidence.push({
       id: source.id,
       kind: source.kind,
-      path: path.relative(root, file),
+      path: relative(root, file),
       verdict: reportVerdict(report, source),
     })
+  }
+
+  /*
+   * A delivery bundle needs registry identities, and there is no way around it.
+   *
+   * The images recorded here are local config digests (`sha256:<id>`), which
+   * name bytes on this machine and nothing else. A bundle built from them would
+   * validate and then authorise a deployment whose rollback target cannot be
+   * pulled anywhere but here.
+   *
+   * So this stops with a sentence that names the missing step, rather than
+   * producing a document that looks complete.
+   */
+  const localOnly = Object.entries(images).filter(
+    ([, image]) => !/@sha256:[0-9a-f]{64}$/.test(image),
+  )
+  if (localOnly.length > 0) {
+    return fail(
+      `the images are local digests, not registry identities: ${localOnly.map(([product]) => product).join(', ')}. ` +
+        'Publish them first (`bash scripts/release/publish-images.sh --confirm <sha>`), ' +
+        'then rebuild the delivery records from the pushed digests.',
+    )
   }
 
   const bundle = buildBundle({
@@ -1048,8 +1080,8 @@ function reportVerdict(report, source) {
 
 /** The newest file matching a path that may contain a `*` segment. */
 function findNewest(pattern) {
-  const directory = path.dirname(pattern)
-  const base = path.basename(pattern)
+  const directory = dirname(pattern)
+  const base = basename(pattern)
   if (!existsSync(directory)) return undefined
   if (!base.includes('*')) return pattern
   const prefix = base.replace(/\*.*$/, '')
@@ -1327,6 +1359,26 @@ async function stageProduction(values) {
    * images. A plan approved for another Core/UI pair, or for a layout that has
    * since changed, is stale evidence no matter how well-formed it is.
    */
+  /*
+   * Only the full stack can be deployed to production today.
+   *
+   * `deploy:approve --unit` can name one unit, and the plan it writes is
+   * coherent. The transaction cannot execute it: `compose.yml` declares four
+   * services and `compose up` reconciles all of them, so an admin-only plan
+   * still stops and restarts the AI unit and the Playground. `--remove-orphans`
+   * is gone from the rollback path, but "not replaced" is not "not stopped".
+   *
+   * Refusing here is the honest option. A unit-scoped deployment that silently
+   * touches the other three is worse than one that says it cannot.
+   */
+  if (approvedPlan.deploymentUnit !== 'full-stack') {
+    return fail(
+      `this plan deploys only ${approvedPlan.deploymentUnit}, and the transaction ` +
+        'reconciles all four services: a unit-scoped production deployment is not ' +
+        'implemented. Approve a full-stack plan, or deploy that unit by hand.',
+    )
+  }
+
   const planProblems = checkPlanAgainst({
     plan: approvedPlan,
     pair,

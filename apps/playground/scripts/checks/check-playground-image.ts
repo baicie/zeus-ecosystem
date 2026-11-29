@@ -47,7 +47,9 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { chromium, type Browser, type Page } from '@playwright/test'
+import type { Browser, Page } from '@playwright/test'
+
+import { browserContractFromEnv, launchBrowser } from './browser-launch'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const output = path.join(root, 'temp/playground-image')
@@ -80,8 +82,34 @@ async function main(): Promise<void> {
 
   const expectedSandboxOrigin = new URL(SANDBOX_URL).origin
   let browser: Browser | undefined
+  let identity: Awaited<ReturnType<typeof launchBrowser>>['identity'] | undefined
   try {
-    browser = await chromium.launch({ headless: true, channel: 'chromium' })
+    /*
+     * The mode is a decision, not an inherited literal.
+     *
+     * This check used to hardcode `channel: 'chromium'` — Chromium New
+     * Headless. Measured against a running image, a synthetic click in the
+     * sandbox updates the counter and a *real* one does not: `pointerdown`,
+     * `mousedown` and `click` all stay at zero when the pointer is dispatched
+     * by `page.mouse.click` into an `allow-scripts` frame. The same page, the
+     * same coordinates and the same readiness state deliver all three events
+     * under Headless Shell.
+     *
+     * The product is correct — an in-frame `btn.click()` updates the signal and
+     * the DOM — so the interaction assertions need a mode that delivers input,
+     * and the security assertions (CSP, opaque origin, storage isolation) do
+     * not care which mode they run in. `ZEUS_PLAYGROUND_CHANNEL` selects it;
+     * the contract refuses an unknown value rather than falling back.
+     */
+    const contract = browserContractFromEnv()
+    const launched = await launchBrowser(contract)
+    browser = launched.browser
+    identity = launched.identity
+    record(
+      'browser-identity',
+      true,
+      `${identity.engine}/${identity.mode} ${identity.version} headless=${identity.headless} playwright=${identity.playwrightVersion}`,
+    )
     const page = await browser.newPage()
     const pageErrors: string[] = []
     const cspViolations: string[] = []

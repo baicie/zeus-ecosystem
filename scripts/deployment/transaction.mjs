@@ -19,6 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { verifyProvenance } from './build-info.mjs';
+import { advanceJournal, createJournal, markRecoveryRequired, sha256FileOrUndefined, sha256Text, writeBackupsManifest, writeJsonAtomic, writePreviousState, transactionDirectory, } from './journal.mjs';
 import { runDeploymentAcceptance } from './acceptance.mjs';
 import { createAiDeploymentEnvironment } from './ai-environment.mjs';
 import { createOnlineManifest, readLayout, resolveTrustedDeploymentFile, sha256File, validateLayout, verifyLayoutDigest, } from './layout.mjs';
@@ -48,6 +49,12 @@ export async function runDeploymentTransaction(options) {
     assertSafeStateDirectory(options);
     fs.mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
     const lock = acquireDeploymentLock(options.stateDir);
+    /*
+     * Tracks whether the journal exists yet, so the failure path does not try
+     * to advance a record that was never created — a failure during
+     * verification has nothing to roll back and no journal to update.
+     */
+    const journalState = { active: false, deployId: deployId, candidateId: undefined };
     let report;
     try {
         const runtime = createRuntimeConfiguration(options);
@@ -72,6 +79,65 @@ export async function runDeploymentTransaction(options) {
         loadAndVerifyImages(options.images);
         preflightAdminDatabase(previous, layout);
         preflightAiDatabase(previous, layout);
+        /*
+         * The journal starts here, once the candidate and the topology have
+         * been verified and the previous stack has been read.
+         *
+         * `candidateId` is derived from the inputs, not from the clock: two
+         * runs of the same tree with the same images produce the same id, so a
+         * recovery can refuse a journal that does not describe what it is
+         * being asked to recover. The deploy id keeps the timestamp, because
+         * it names a *run*.
+         */
+        journalState.deployId = deployId;
+        journalState.candidateId = sha256Text(
+            [
+                options.coreCommit,
+                options.uiCommit,
+                layoutDigest ?? '',
+                composeDigest,
+                ...Object.entries(imageDigests)
+                    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+                    .map(([key, digest]) => `${key}=${digest}`),
+            ].join('\n'),
+        );
+        /*
+         * For a local run there is no layout *file* — `createLocalLayout`
+         * builds the topology in memory — so the layout itself is written
+         * beside the journal. A recovery has to be able to read the topology
+         * it is restoring, and "the caller still has the same arguments" is not
+         * something a process started after a crash can assume.
+         */
+        const journalLayoutFile = options.layoutFile
+            ?? path.join(transactionDirectory(options.stateDir, deployId), 'layout.json');
+        if (!options.layoutFile) {
+            writeJsonAtomic(journalLayoutFile, layout);
+        }
+        createJournal({
+            stateDir: options.stateDir,
+            deployId,
+            mode: options.mode,
+            deploymentUnit: options.deploymentUnit ?? 'full-stack',
+            coreCommit: options.coreCommit,
+            uiCommit: options.uiCommit,
+            candidateId: journalState.candidateId,
+            planSha256: options.planSha256,
+            layoutSha256: layoutDigest ?? sha256FileOrUndefined(journalLayoutFile),
+            composeSha256: composeDigest,
+            layoutFile: journalLayoutFile,
+            composeFile: options.composeFile,
+            projectName: options.projectName,
+            images: imageDigests,
+        });
+        journalState.active = true;
+        /*
+         * The previous stack is persisted before anything can touch it. From
+         * this write on, a process that dies has a record of what was running
+         * and where its data lives.
+         */
+        writePreviousState(options.stateDir, deployId, previous);
+        advanceJournal(options.stateDir, deployId, 'SNAPSHOTTED');
+        advanceJournal(options.stateDir, deployId, 'VERIFIED');
         const acceptanceManifestFile = writeAcceptanceManifest(options, layout, runtime.envFile);
         if (isAlreadyDeployed(options, layout, previous)) {
             const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'already-deployed', runtime);
@@ -88,15 +154,36 @@ export async function runDeploymentTransaction(options) {
             return report;
         }
         const backups = backupDatabases(previous, layout, options.stateDir);
+        /*
+         * Backups recorded, then the phase advanced, before a single container
+         * is stopped. `after-backup` fires on the other side of this write, so
+         * a failure injected here leaves a journal saying BACKED_UP and a
+         * previous stack that is still running — which a recovery reads as
+         * "nothing to undo".
+         */
+        writeBackupsManifest(options.stateDir, deployId, backups);
+        advanceJournal(options.stateDir, deployId, 'BACKED_UP');
         injectFailure(options.failureInjection, 'after-backup');
         let rollback;
         try {
-            stopPreviousContainers(previous);
+            /*
+             * SWITCHING is written before the first stop. It is the phase that
+             * says "the running system may no longer be the previous one", and
+             * it is what a recovery reads to decide whether it has to bring
+             * anything back at all.
+             */
+            advanceJournal(options.stateDir, deployId, 'SWITCHING');
+            stopPreviousContainers(previous, renamed => {
+                writePreviousState(options.stateDir, deployId, previous);
+                void renamed;
+            });
             injectFailure(options.failureInjection, 'before-up');
             composeUp(options, runtime.envFile);
             injectFailure(options.failureInjection, 'after-up');
             await waitForHealth(layout, options);
+            advanceJournal(options.stateDir, deployId, 'HEALTHY');
             injectFailure(options.failureInjection, 'after-health');
+            advanceJournal(options.stateDir, deployId, 'ACCEPTING');
             const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'candidate', runtime);
             removeAcceptanceUser(layout);
             stripAcceptanceEnvironment(runtime.envFile);
@@ -110,6 +197,8 @@ export async function runDeploymentTransaction(options) {
             await waitForAdminHealth(layout);
             injectFailure(options.failureInjection, 'after-acceptance');
             writeDeploymentState(options, layout, deployId);
+            advanceJournal(options.stateDir, deployId, 'COMMITTED');
+            journalState.active = false;
             report = {
                 ...reportBase,
                 finishedAt: new Date().toISOString(),
@@ -187,6 +276,27 @@ export async function runDeploymentTransaction(options) {
                 };
             }
             writeTransactionReport(options, report);
+            /*
+             * A rollback that completed is ROLLED_BACK; one that did not is
+             * RECOVERY_REQUIRED. Both are written for a human to read, but the
+             * journal is what a next process reads, and it has to distinguish
+             * "handled" from "needs another attempt".
+             */
+            if (journalState.active) {
+                try {
+                    advanceJournal(
+                        options.stateDir,
+                        journalState.deployId,
+                        report.status === 'ROLLED_BACK' ? 'ROLLED_BACK' : 'RECOVERY_REQUIRED',
+                        report.status === 'ROLLED_BACK'
+                            ? {}
+                            : { recoveryReason: failure },
+                    );
+                    journalState.active = false;
+                } catch (journalError) {
+                    console.warn(`[stage2] could not finalise the deployment journal: ${errorMessage(journalError)}`);
+                }
+            }
             throw Object.assign(new Error(failure), {
                 transactionReport: report,
             });
@@ -847,7 +957,7 @@ db.close()
 }
 // ---------------------------------------------------------------------------
 // Replacement and rollback
-function stopPreviousContainers(previous) {
+function stopPreviousContainers(previous, onRenamed) {
     const stamp = timestamp();
     for (const container of Object.values(previous.containers)) {
         const renamed = `${container.name}-r44-rollback-${stamp}`;
@@ -857,10 +967,26 @@ function stopPreviousContainers(previous) {
         if (rename.status !== 0) {
             throw new Error(`failed to preserve ${container.name} for rollback`);
         }
+        previous.renamed.push({ from: renamed, to: container.name });
+        /*
+         * Persisted immediately, one rename at a time.
+         *
+         * A crash between two renames leaves a set where some containers are
+         * under their original names and some under `-r44-rollback-*`. A record
+         * written after the whole loop describes neither. This callback exists
+         * so the caller can write the journal after each one.
+         */
+        if (onRenamed) {
+            try {
+                onRenamed(previous.renamed);
+            }
+            catch {
+                // A journal write failure must not mask the rename itself.
+            }
+        }
         if (container.running) {
             spawnSync('docker', ['stop', renamed], { encoding: 'utf8' });
         }
-        previous.renamed.push({ from: renamed, to: container.name });
     }
 }
 export function rollbackDeployment(previous, layout, backups, options, envFile, dependencies = {}) {
@@ -870,6 +996,8 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
     const restoredContainers = [];
     const errors = [];
     const warnings = [];
+    const removedStale = [];
+    const services = [];
     let workspaceRestored = backups?.aiWorkspace === undefined;
     /*
      * The rollback must not run `compose down --remove-orphans`.
@@ -1016,7 +1144,91 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
          * can be restarted — which the block below does and verifies.
          */
     }
-    if (restoredContainers.length === 0 && Object.keys(previousImages).length > 0) {
+    /*
+     * Before `compose up` can recreate a service, the *name* has to be free.
+     *
+     * A crash between `SWITCHING` and `HEALTHY` leaves some containers renamed
+     * to `<name>-r44-rollback-*` and the rest untouched. `compose up` wants to
+     * create `<name>`, and the renamed container holds nothing it recognises —
+     * but the untouched ones do, and those conflict. The recovery has to settle
+     * on one path: rename what can be renamed back, remove what cannot, and
+     * then let compose create the whole set at the previous images.
+     */
+    /*
+     * Reconcile to the target set, not to "did the rename work".
+     *
+     * The previous condition was `restoredContainers.length === 0` — one
+     * successful rename out of four was enough to skip the fallback, leaving
+     * three services on the candidate image while the transaction reported a
+     * rollback. The question is not how many renames succeeded; it is whether
+     * every service is running the image it ran before.
+     */
+    const inspectForReconcile = dependencies.inspectImageId ?? inspectImageId;
+    const targetMismatch = Object.entries(previousImages).filter(([key, expected]) => {
+        const name = layout.containers?.[key];
+        if (!name) return false;
+        return inspectForReconcile(name) !== expected;
+    });
+    /*
+     * Nothing to restart when every service is already on its previous image.
+     *
+     * This is the most common real case: the crash happened after the switch
+     * but before acceptance, so all four previous containers are still running
+     * under their own names. Calling `compose up` here asks compose to create
+     * containers whose names are taken — it fails, and a perfectly intact
+     * stack is reported as not answering.
+     */
+    if (targetMismatch.length > 0) {
+        /*
+         * Renames the journal did not record are found by scanning.
+         *
+         * The map is written after each rename, but a kill can land between the
+         * `docker rename` and the write — and then the map says nothing while
+         * the container really is under `-r44-rollback-*`. `docker ps` is the
+         * authority on names, so the planned set is reconciled against what
+         * exists before anything is renamed back.
+         */
+        for (const [name, actual] of Object.entries(discoverRenamed(layout))) {
+            const known = previous.renamed.some(entry => entry.from === actual)
+            if (!known) previous.renamed.push({ from: actual, to: name })
+        }
+        for (const entry of [...previous.renamed].reverse()) {
+            /*
+             * The name is usually taken by the leftover candidate container —
+             * `compose up` created `<name>` only far enough to fail, or the
+             * crash left a stopped one behind. Removing this specific name
+             * before the rename is what lets the previous container go back to
+             * being the one compose recognises. Without it the rename fails and
+             * the stack ends up running under `-r44-rollback-*`, which works
+             * but leaves a name no operator recognises and compose will not
+             * reconcile.
+             */
+            if (inspectImageId(entry.to) !== undefined) stopContainer(entry.to)
+            if (renameContainer(entry.from, entry.to)) {
+                if (startContainer(entry.to) && !restoredContainers.includes(entry.to)) {
+                    restoredContainers.push(entry.to)
+                }
+                continue
+            }
+            /*
+             * The renamed container is gone or its name is taken. Neither can
+             * be fixed by renaming again; stopping it and letting compose
+             * recreate from the recorded image is the path that ends in a
+             * consistent set.
+             */
+            if (stopContainer(entry.from)) removedStale.push(entry.from)
+        }
+        /*
+         * Whatever still holds one of the layout's names but is not running the
+         * expected image is a candidate leftover. Removing it is safe here
+         * because the previous image set is recorded and about to be restored.
+         */
+        for (const name of Object.values(layout.containers)) {
+            const actual = inspectImageId(name)
+            if (actual && actual !== previousImages[nameToKey(layout, name)]) {
+                if (stopContainer(name)) removedStale.push(name)
+            }
+        }
         try {
             composeUpWithImages(options, envFile, previousImages)
             restoredContainers.push(...Object.values(layout.containers))
@@ -1024,6 +1236,36 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
         catch (error) {
             errors.push(`failed to restart the previous stack: ${errorMessage(error)}`)
         }
+    }
+    /*
+     * The service set is verified independently of health.
+     *
+     * Health answers "is something answering on this port". A candidate
+     * container that was never replaced answers too. This compares each
+     * service's actual image id against the one it ran before the switch, and
+     * reports every service separately so a partial restore cannot be summarised
+     * as a whole one.
+     */
+    const inspectActual = dependencies.inspectImageId ?? inspectImageId;
+    for (const [key, expected] of Object.entries(previousImages)) {
+        const name = layout.containers?.[key];
+        const actual = name ? inspectActual(name) : undefined;
+        services.push({
+            serviceId: key,
+            container: name,
+            expectedImageId: expected,
+            actualImageId: actual,
+            restored: actual === expected,
+        });
+    }
+    const servicesRestored = services.every(entry => entry.restored);
+    if (!servicesRestored) {
+        const wrong = services.filter(entry => !entry.restored);
+        errors.push(
+            `the service set is not the previous one: ${wrong
+                .map(entry => `${entry.serviceId}=${entry.actualImageId ?? 'absent'}`)
+                .join(', ')}`,
+        );
     }
     const health = waitForHealth(layout);
     let buildInfoVerified = true;
@@ -1054,6 +1296,8 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
         warnings,
         health: health ? 'PASS' : 'FAIL',
         buildInfoVerified,
+        removedStale,
+        services,
         ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
     };
     /*
@@ -1183,6 +1427,44 @@ function composeStop(options, envFile) {
  * copy that is then restored, because the file is also the record of what the
  * candidate deployed.
  */
+/** The transaction key for a container name, from the layout's own map. */
+function nameToKey(layout, name) {
+    for (const [key, value] of Object.entries(layout.containers ?? {})) {
+        if (value === name) return key
+    }
+    return undefined
+}
+/** The image id a container currently runs, or undefined when it is absent. */
+function inspectImageId(name) {
+    const result = dockerCapture(['inspect', '--format', '{{.Image}}', name], undefined, []);
+    return result.status === 0 ? stdoutText(result).trim() : undefined;
+}
+/** Removes a container; returns whether it is gone afterwards. */
+function stopContainer(name) {
+    spawnSync('docker', ['rm', '-f', name], { encoding: 'utf8' });
+    return inspectImageId(name) === undefined;
+}
+/**
+ * Containers that hold a layout name under a `-r44-rollback-*` suffix.
+ *
+ * Returns `{ [layoutName]: actualName }`. Used to recover from the window
+ * between `docker rename` and the journal write — the container is renamed but
+ * nothing recorded that it was.
+ */
+function discoverRenamed(layout) {
+    const result = dockerCapture(['ps', '-a', '--format', '{{.Names}}'], undefined, []);
+    if (result.status !== 0) return {};
+    const names = stdoutText(result)
+        .split('\n')
+        .map(line => line.trim())
+        .filter(Boolean);
+    const found = {};
+    for (const name of Object.values(layout.containers ?? {})) {
+        const match = names.find(candidate => candidate.startsWith(`${name}-r44-rollback-`));
+        if (match) found[name] = match;
+    }
+    return found;
+}
 function composeUpWithImages(options, envFile, images) {
     const original = fs.readFileSync(envFile, 'utf8')
     const replacements = {

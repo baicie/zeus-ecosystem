@@ -65,6 +65,24 @@ import {
   validateDeploymentManifest,
 } from './deployment/acceptance.mjs'
 import { collectArtifactFiles, computeArtifactDigest } from './deployment/build-info.mjs'
+import {
+  advanceJournal,
+  isMutatingPhase,
+  isTerminalPhase,
+  listJournals,
+  readBackupsManifest,
+  readPreviousState,
+  sha256FileOrUndefined,
+  transactionDirectory,
+} from './deployment/journal.mjs'
+import {
+  PLAN_SCHEMA,
+  checkPlanAgainst,
+  planImages,
+  readApprovedPlan,
+  sha256OfFile,
+  validateApprovedPlan,
+} from './deployment/approved-plan.mjs'
 import { readLayout, validateLayout } from './deployment/layout.mjs'
 import {
   assertCredentialSeparation,
@@ -102,6 +120,7 @@ const MANIFEST_PRODUCTS = ['webc-studio', 'native-lab', 'admin', 'ai-workbench']
 
 const STAGES = [
   'plan',
+  'approve',
   'preflight',
   'simulate',
   'local',
@@ -139,9 +158,15 @@ function docker(args, options = {}) {
  * bytes" and nothing more, and a report that conflates the two would let a
  * local build read as a published one.
  */
-function resolveImages({ explicit = {}, tags = {} } = {}) {
+function resolveImages({ explicit = {}, tags = {}, only } = {}) {
   const images = {}
-  for (const product of PRODUCT_ORDER) {
+  /*
+   * `only` narrows the set to the products a deployment unit actually runs.
+   * Production for `--unit playground` addresses one image; demanding the other
+   * three made a single-unit deployment impossible to execute without also
+   * naming images it would never start.
+   */
+  for (const product of only ?? PRODUCT_ORDER) {
     const wanted = explicit[product] ?? tags[product]
     if (!wanted) throw new Error(`no image for ${product}`)
     let raw
@@ -892,6 +917,109 @@ async function stageLocal(values) {
 }
 
 // ---------------------------------------------------------------------------
+// approve
+
+/**
+ * Writes the plan production will execute.
+ *
+ * This is the other half of `production --plan`: a document has to exist before
+ * it can be approved, and producing it by hand is how a hash field ends up
+ * copied from the wrong file. Everything here is computed from the tree and the
+ * images; the only human input is which deployment unit and which images.
+ *
+ * It refuses to write a plan whose images are not registry digests, because a
+ * plan is a rollback target as well as a forward one.
+ */
+async function stageApprove(values) {
+  const out = resolve(values.out ?? join(defaultOutput('approve'), 'approved-plan.json'))
+  const pair = pairIdentity()
+  const ecosystemCommit = values['ecosystem-commit'] ?? git('rev-parse', 'HEAD')
+
+  if (!/^[0-9a-f]{40}$/.test(ecosystemCommit)) {
+    return fail('--ecosystem-commit must be a full 40-character commit')
+  }
+  if (!values.layout) return fail('approve requires --layout <approved layout file>')
+  if (!values.evidence) {
+    return fail(
+      'approve requires --evidence <release candidate report>; ' +
+        'a plan that names no acceptance evidence is a plan nobody can check',
+    )
+  }
+
+  const unit = values.unit ?? 'full-stack'
+  const units = {
+    'full-stack': ['playground', 'admin', 'ai-host', 'ai-workbench'],
+    admin: ['admin'],
+    ai: ['ai-host', 'ai-workbench'],
+    playground: ['playground'],
+  }
+  if (!units[unit]) {
+    return fail(`--unit must be one of ${Object.keys(units).join(', ')}, not ${JSON.stringify(unit)}`)
+  }
+
+  /*
+   * The references are read from the arguments, not from the local daemon.
+   *
+   * A plan names images in a registry; whether this machine happens to have
+   * pulled them is irrelevant to writing the plan, and requiring a local copy
+   * made approval possible only on the host that built the images. The
+   * execution step is where "can this be pulled" belongs, and it checks there.
+   */
+  const selected = []
+  for (const product of units[unit]) {
+    const reference = values[product === 'ai-host' ? 'ai-host' : product]
+    if (!reference) return fail(`approve needs an image for ${product}`)
+    const at = reference.lastIndexOf('@sha256:')
+    if (at <= 0) {
+      return fail(
+        `an approved plan needs registry digests; ${product} was given ` +
+          `${JSON.stringify(reference)}. Push it and approve the digest the registry returns.`,
+      )
+    }
+    const platform = values.platform ?? `${process.platform === 'darwin' ? 'linux' : 'linux'}/${process.arch === 'arm64' ? 'arm64' : 'amd64'}`
+    selected.push({
+      productId: product,
+      image: reference,
+      manifestDigest: reference.slice(at + 1),
+      platform,
+    })
+  }
+
+  const composeFile = resolve(
+    values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml'),
+  )
+  const plan = {
+    schema: PLAN_SCHEMA,
+    candidateId: values.candidate ?? `candidate-${ecosystemCommit.slice(0, 12)}-${unit}`,
+    ecosystemCommit,
+    coreRelease: { version: pair.coreVersion, commit: pair.coreCommit },
+    uiRelease: { version: pair.uiVersion, commit: pair.uiCommit },
+    deploymentUnit: unit,
+    services: selected,
+    expectedCurrentImages: collectAssignments(values.previous ?? []).reduce((acc, entry) => {
+      const [product, image] = entry.split('=')
+      acc[product] = image
+      return acc
+    }, {}),
+    layoutSha256: sha256OfFile(resolve(values.layout)),
+    composeSha256: sha256OfFile(composeFile),
+    releaseEvidenceSha256: sha256OfFile(resolve(values.evidence)),
+    createdAt: new Date().toISOString(),
+  }
+
+  const { errors } = validateApprovedPlan(plan)
+  if (errors.length > 0) {
+    return fail(`refusing to write an invalid plan: ${errors.join('; ')}`)
+  }
+  write(out, plan)
+  console.log(`APPROVED ${out}`)
+  console.log(`  plan sha256: ${sha256OfFile(out)}`)
+  console.log(`  candidate:   ${plan.candidateId}`)
+  console.log(`  unit:        ${plan.deploymentUnit} (${plan.services.map(s => s.productId).join(', ')})`)
+  return plan
+}
+
+// ---------------------------------------------------------------------------
 // production
 
 /**
@@ -901,6 +1029,12 @@ async function stageLocal(values) {
  * wrong before: a layout applied without its digest, a secrets file the whole
  * machine can read, and an acceptance account that is the administrator.
  */
+/** The plan's services keyed by the product id the arguments use. */
+function planedToProduct(plan) {
+  const out = {}
+  for (const service of plan.services) out[service.productId] = true
+  return out
+}
 async function stageProduction(values) {
   if (values.confirm !== 'production') {
     return fail('production requires --confirm production; there is no default')
@@ -910,6 +1044,29 @@ async function stageProduction(values) {
     return fail('production requires --layout-sha256; an unpinned layout is a guess')
   }
   if (!values['env-file']) return fail('production requires --env-file <secrets file>')
+  /*
+   * A production run executes an approved plan. There is no mode in which it
+   * executes a command line.
+   */
+  if (!values.plan) {
+    return fail(
+      'production requires --plan <approved plan>; ' +
+        'the plan is what was reviewed, and a command line is not a review record',
+    )
+  }
+  if (!values['plan-sha256']) {
+    return fail('production requires --plan-sha256; an unpinned plan can be edited after approval')
+  }
+
+  const planFile = resolve(values.plan)
+  const planSha = sha256OfFile(planFile)
+  if (planSha !== values['plan-sha256']) {
+    return fail(
+      `the plan file is ${planSha}, not the approved ${values['plan-sha256']}; ` +
+        'it changed after approval',
+    )
+  }
+  const approvedPlan = readApprovedPlan(planFile)
 
   const out = resolve(values.out ?? defaultOutput('production'))
   mkdirSync(out, { recursive: true })
@@ -924,12 +1081,24 @@ async function stageProduction(values) {
     adminEmail: secrets.ZEUS_ADMIN_EMAIL,
   })
 
+  /*
+   * The plan is the source of truth for images; the arguments are checked
+   * against it, not the other way round.
+   *
+   * Resolution starts from the plan's references, so a host that has not
+   * pulled them still gets a precise answer ("this image is not in the daemon"
+   * is a pull problem) instead of a mismatch report built from an argument
+   * nobody should have passed.
+   */
+  const plannedImages = planImages(approvedPlan)
+  const plannedProducts = Object.keys(planedToProduct(approvedPlan))
   const images = resolveImages({
+    only: plannedProducts,
     explicit: {
-      playground: values.playground,
-      admin: values.admin,
-      'ai-host': values['ai-host'],
-      'ai-workbench': values['ai-workbench'],
+      playground: values.playground ?? plannedImages.playground,
+      admin: values.admin ?? plannedImages.admin,
+      'ai-host': values['ai-host'] ?? plannedImages.aiHost,
+      'ai-workbench': values['ai-workbench'] ?? plannedImages.workbench,
     },
   })
   /*
@@ -945,6 +1114,67 @@ async function stageProduction(values) {
     )
   }
   assertOnePlatform(images)
+
+  /*
+   * The plan has to describe this release and this topology, not just the
+   * images. A plan approved for another Core/UI pair, or for a layout that has
+   * since changed, is stale evidence no matter how well-formed it is.
+   */
+  const planProblems = checkPlanAgainst({
+    plan: approvedPlan,
+    pair,
+    layoutSha256: sha256OfFile(resolve(values.layout)),
+    composeSha256: sha256OfFile(
+      resolve(values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml')),
+    ),
+  })
+  if (planProblems.length > 0) {
+    return fail(`the approved plan does not describe this deployment: ${planProblems.join('; ')}`)
+  }
+  if (values.evidence) {
+    const evidenceSha = sha256OfFile(resolve(values.evidence))
+    if (evidenceSha !== approvedPlan.releaseEvidenceSha256) {
+      return fail(
+        `the evidence file is ${evidenceSha}, the plan was approved against ` +
+          `${approvedPlan.releaseEvidenceSha256}`,
+      )
+    }
+  }
+
+  /*
+   * And every image must be the one the approved plan names.
+   *
+   * Without this, the hash checks above prove that the images *you typed* are
+   * deployable — not that they are the images anyone reviewed. Both are true
+   * statements and only one of them is a deployment control. An argument that
+   * disagrees with the plan is refused rather than overridden, because a
+   * command line is not a review record.
+   */
+  const plannedByTransactionKey = planImages(approvedPlan)
+  const disagreements = []
+  for (const [key, planned] of Object.entries(plannedByTransactionKey)) {
+    const argumentKey = Object.entries(TRANSACTION_KEYS).find(([, value]) => value === key)?.[0]
+    const actual = images[argumentKey]
+    if (!actual) {
+      disagreements.push(`the plan names ${argumentKey}, no image was resolved for it`)
+      continue
+    }
+    if (actual.image !== planned) {
+      disagreements.push(`${argumentKey}: plan says ${planned}, argument says ${actual.image}`)
+    }
+  }
+  if (disagreements.length > 0) {
+    return fail(
+      `the images do not match the approved plan: ${disagreements.join('; ')}; ` +
+        'a deployment executes a reviewed plan, not an edited command line',
+    )
+  }
+  if (disagreements.length > 0) {
+    return fail(
+      `the images do not match the approved plan: ${disagreements.join('; ')}; ` +
+        'a deployment executes a reviewed plan, not an edited command line',
+    )
+  }
 
   const report = await runDeploymentTransaction({
     mode: 'online',
@@ -986,67 +1216,313 @@ async function stageProduction(values) {
  */
 async function stageRecover(values) {
   const stateDir = resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state'))
-  const reports = join(stateDir, 'reports')
-  if (!existsSync(reports)) return fail(`${reports} does not exist; there is nothing to recover`)
 
-  const latest = values.report
-    ? resolve(values.report)
-    : execFileSync('sh', ['-c', `ls -t ${JSON.stringify(reports)}/*.json 2>/dev/null | head -1`], {
-        encoding: 'utf8',
-      }).trim()
-  if (!latest || !existsSync(latest)) return fail('no transaction report found to recover from')
+  /*
+   * Recovery reads the **journal**, not the newest report.
+   *
+   * A report describes a deployment that finished — PASS, FAILED, ROLLED_BACK.
+   * Rolling one back undoes work nobody asked to undo, and it is the opposite
+   * of what "recover" means. The journal is written *before* each mutating
+   * step precisely so that a process killed mid-transaction leaves a record
+   * that says where it had got to.
+   *
+   * That distinction is the whole point of this function. The previous version
+   * took `ls -t reports/*.json | head -1` and rolled back the newest completed
+   * deployment.
+   */
+  const journals = listJournals(stateDir)
+  if (journals.length === 0) {
+    return fail(
+      `${stateDir} has no deployment journal; there is nothing an interrupted transaction left behind`,
+    )
+  }
 
-  const report = JSON.parse(readFileSync(latest, 'utf8'))
-  if (!report.deployId) return fail(`${latest} is not a transaction report`)
+  const wanted = values['deploy-id']
+  const unfinished = journals.filter(
+    journal => !isTerminalPhase(journal.phase) && journal.phase !== 'ROLLED_BACK',
+  )
 
-  const out = resolve(values.out ?? join(defaultOutput('recover'), report.deployId))
+  if (wanted) {
+    const journal = journals.find(entry => entry.deployId === wanted)
+    if (!journal) return fail(`no journal for deploy id ${JSON.stringify(wanted)} in ${stateDir}`)
+    if (isTerminalPhase(journal.phase)) {
+      console.log(`NOTHING_TO_RECOVER: ${wanted} is ${journal.phase}`)
+      return { decision: 'NOTHING_TO_RECOVER', journal }
+    }
+    return recoverFromJournal({ journal, stateDir, values })
+  }
+
+  if (unfinished.length === 0) {
+    /*
+     * Zero unfinished journals is a result, not an error. Reporting it as a
+     * failure would make "everything is fine" look like "recovery is broken",
+     * and an operator who sees that on every healthy host stops running it.
+     */
+    console.log(
+      `NOTHING_TO_RECOVER: ${journals.length} journal(s) in ${stateDir}, all terminal`,
+    )
+    return { decision: 'NOTHING_TO_RECOVER', journals: journals.map(entry => entry.deployId) }
+  }
+  if (unfinished.length > 1) {
+    /*
+     * Two unfinished transactions in one state directory means something is
+     * wrong with the lock, and guessing which one to recover is how a
+     * recovery makes things worse.
+     */
+    return fail(
+      `${unfinished.length} unfinished transactions in ${stateDir} ` +
+        `(${unfinished.map(entry => `${entry.deployId}=${entry.phase}`).join(', ')}); ` +
+        'pass --deploy-id to say which one',
+    )
+  }
+
+  return recoverFromJournal({ journal: unfinished[0], stateDir, values })
+}
+
+/** One interrupted transaction, brought back or reported precisely. */
+async function recoverFromJournal({ journal, stateDir, values }) {
+  const out = resolve(values.out ?? join(defaultOutput('recover'), journal.deployId))
   mkdirSync(out, { recursive: true })
 
+  /*
+   * Every input is verified against the journal before anything is touched.
+   * A recovery against the wrong layout or the wrong compose file would bring
+   * back containers that do not belong to this transaction.
+   */
+  const directory = transactionDirectory(stateDir, journal.deployId)
+  const previousFile = join(directory, 'previous-state.json')
+  const backupsFile = join(directory, 'backups.json')
+
+  const problems = []
+  if (!existsSync(previousFile)) problems.push(`missing ${previousFile}`)
+  const layoutFile = journal.layoutFile
+  if (!layoutFile || !existsSync(layoutFile)) {
+    problems.push(
+      `the journal records no readable layout (${layoutFile ?? 'none'}); ` +
+        'recovery cannot know the topology it deployed',
+    )
+  } else if (journal.layoutSha256 && sha256FileOrUndefined(layoutFile) !== journal.layoutSha256) {
+    problems.push(
+      `the layout at ${layoutFile} is not the one this transaction deployed ` +
+        `(recorded ${journal.layoutSha256}, found ${sha256FileOrUndefined(layoutFile)})`,
+    )
+  }
+
+  const mutating = isMutatingPhase(journal.phase)
+  if (problems.length > 0) {
+    const blocked = {
+      schema: 'zeus.ecosystem.deploy-recovery/v1',
+      checkedAt: new Date().toISOString(),
+      deployId: journal.deployId,
+      phase: journal.phase,
+      mutating,
+      problems,
+      decision: 'BLOCKED',
+    }
+    write(join(out, 'recovery.json'), blocked)
+    return fail(`cannot recover ${journal.deployId}: ${problems.join('; ')}`)
+  }
+
+  const previous = readPreviousState(previousFile)
+  const backups = existsSync(backupsFile) ? readBackupsManifest(backupsFile) : undefined
+  const layout = readLayout(resolve(layoutFile))
+
+  /*
+   * A phase that precedes the first mutation has nothing to undo.
+   *
+   * CRATED/VERIFIED/SNAPSHOTTED/BACKED_UP all mean the running system was never
+   * touched. The correct recovery is to mark the transaction abandoned, not to
+   * roll back a deployment that never happened.
+   */
+  if (!mutating) {
+    const report = {
+      schema: 'zeus.ecosystem.deploy-recovery/v1',
+      checkedAt: new Date().toISOString(),
+      deployId: journal.deployId,
+      phase: journal.phase,
+      mutating: false,
+      previous: Object.keys(previous.containers ?? {}),
+      backups: backups ?? null,
+      decision: 'NOTHING_TO_RECOVER',
+      reason:
+        `the transaction stopped at ${journal.phase}, before any container was changed; ` +
+        'the previous stack was never touched',
+    }
+    write(join(out, 'recovery.json'), report)
+    if (values['dry-run'] !== true) {
+      advanceJournal(stateDir, journal.deployId, 'ROLLED_BACK')
+    }
+    console.log(`${report.decision} ${out}`)
+    return report
+  }
+
   if (values['dry-run'] === true) {
+    /*
+     * The dry run answers "what would this do", from real state: which
+     * containers exist, running which image, against which previous set.
+     */
+    const actual = inspectDeploymentContainers(layout)
     const planned = {
-      schema: 'zeus.ecosystem.deploy-recovery-plan/v1',
-      report: latest,
-      deployId: report.deployId,
-      status: report.status,
-      previous: report.previous ?? null,
-      backups: report.backups ?? null,
+      schema: 'zeus.ecosystem.deploy-recovery/v1',
+      checkedAt: new Date().toISOString(),
+      deployId: journal.deployId,
+      phase: journal.phase,
+      mutating: true,
+      previous: previous.containers,
+      actual,
+      backups: backups ?? null,
       decision: 'DRY_RUN',
     }
-    write(join(out, 'recovery-plan.json'), planned)
-    console.log(`DRY_RUN ${out}/recovery-plan.json`)
+    write(join(out, 'recovery.json'), planned)
+    console.log(`DRY_RUN ${out}/recovery.json`)
     return planned
   }
 
   const pair = pairIdentity()
-  const layout = report.layoutFile ? readLayout(report.layoutFile) : undefined
-  if (!layout) return fail(`${latest} records no layout; recovery needs the topology it deployed`)
+  let restored
+  let failure
+  try {
+    restored = await rollbackDeployment(
+      {
+        containers: previous.containers,
+        buildInfos: previous.buildInfos,
+        renamed: previous.renamed ?? [],
+      },
+      layout,
+      backups ?? {},
+      {
+        mode: journal.mode,
+        stateDir,
+        artifactDir: out,
+        images: journal.images ?? previous.images,
+        coreCommit: pair.coreCommit,
+        uiCommit: pair.uiCommit,
+        tenant: journal.projectName ?? layout.environment ?? 'recovery',
+        /*
+         * The compose file and project name come from the journal, not from
+         * this process's arguments. A recovery runs after the original command
+         * is gone; assuming its flags is how the first attempt reached
+         * `docker compose -f undefined`.
+         */
+        composeFile: journal.composeFile,
+        projectName: journal.projectName,
+      },
+      resolve(values['env-file'] ?? join(stateDir, 'runtime.env')),
+    )
+  } catch (error) {
+    failure = error
+    restored = error.rollback
+  }
 
-  const restored = await rollbackDeployment(
-    report.previous,
-    layout,
-    report.backups ?? {},
-    {
-      mode: report.mode ?? 'local',
-      stateDir,
-      artifactDir: out,
-      images: report.images,
-      coreCommit: pair.coreCommit,
-      uiCommit: pair.uiCommit,
-      tenant: report.projectName ?? 'recovery',
-    },
-    resolve(values['env-file'] ?? join(out, 'runtime.env')),
-  )
-
+  /*
+   * The verdict keeps the four questions apart.
+   *
+   * A recovery that restored every container but lost the workspace is not the
+   * same as one that failed to restore the stack, and an `overall: COMPLETE`
+   * that covers both is the shape that lets a data loss disappear behind a
+   * green word.
+   */
+  const verdict = recoveryVerdict(restored)
   const result = {
     schema: 'zeus.ecosystem.deploy-recovery/v1',
     recoveredAt: new Date().toISOString(),
-    from: { report: latest, deployId: report.deployId, status: report.status },
-    result: restored,
-    decision: restored?.status ?? 'ROLLED_BACK',
+    deployId: journal.deployId,
+    phase: journal.phase,
+    mutating: true,
+    verdict,
+    ...(restored ? { result: restored } : {}),
+    ...(failure ? { error: failure instanceof Error ? failure.message : String(failure) } : {}),
   }
   write(join(out, 'recovery.json'), result)
-  console.log(`${result.decision} ${out}`)
+
+  advanceJournal(
+    stateDir,
+    journal.deployId,
+    verdict.overall === 'COMPLETE' ? 'ROLLED_BACK' : 'RECOVERY_REQUIRED',
+    verdict.overall === 'COMPLETE' ? {} : { recoveryReason: verdict.reason },
+  )
+
+  console.log(`${verdict.overall} ${out}`)
+  if (verdict.overall !== 'COMPLETE') process.exitCode = 1
   return result
+}
+
+/** Four independent questions, so one green word cannot cover four answers. */
+function recoveryVerdict(restored) {
+  if (!restored) {
+    return {
+      services: 'FAIL',
+      databases: 'NOT_APPLICABLE',
+      workspace: 'NOT_APPLICABLE',
+      acceptance: 'NOT_RUN',
+      overall: 'FAILED',
+      requiresManualIntervention: true,
+      reason: 'the rollback produced no summary',
+    }
+  }
+  /*
+   * `services` is its own answer, not a synonym for health.
+   *
+   * A stack can be healthy and still be the wrong stack: the candidate's
+   * containers answer just as readily as the previous ones. The transaction
+   * now verifies each service against the image it ran before the switch, and
+   * this reads that verdict rather than inferring it from a port.
+   */
+  const services =
+    restored.health === 'PASS' &&
+    restored.buildInfoVerified !== false &&
+    (restored.services ?? []).every(entry => entry.restored === true)
+      ? 'PASS'
+      : 'FAIL'
+  const databases = (restored.restoredDatabases ?? []).length > 0 ? 'PASS' : 'NOT_APPLICABLE'
+  const workspace =
+    restored.workspaceRestored === true
+      ? 'PASS'
+      : (restored.warnings ?? []).some(warning => /workspace/i.test(warning))
+        ? 'FAIL'
+        : 'NOT_APPLICABLE'
+  const overall =
+    services === 'FAIL'
+      ? 'FAILED'
+      : workspace === 'FAIL' || (restored.errors ?? []).length > 0
+        ? 'PARTIAL'
+        : 'COMPLETE'
+  return {
+    services,
+    databases,
+    workspace,
+    acceptance: 'NOT_RUN',
+    overall,
+    requiresManualIntervention:
+      restored.requiresManualIntervention === true || overall !== 'COMPLETE',
+    reason:
+      overall === 'COMPLETE'
+        ? undefined
+        : [
+            ...(restored.errors ?? []),
+            ...(restored.warnings ?? []),
+            ...(services === 'FAIL' ? ['the stack is not answering after recovery'] : []),
+          ].join('; '),
+  }
+}
+
+/** What is actually running under a layout's container names. */
+function inspectDeploymentContainers(layout) {
+  const out = {}
+  for (const [key, name] of Object.entries(layout.containers ?? {})) {
+    try {
+      const raw = JSON.parse(docker(['inspect', '--format', '{{json .}}', name]))
+      out[key] = {
+        name,
+        imageId: raw.Image,
+        running: raw.State?.Running === true,
+        health: raw.State?.Health?.Status ?? 'none',
+      }
+    } catch {
+      out[key] = { name, present: false }
+    }
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,6 +1633,13 @@ function main() {
       'dry-run': { type: 'boolean', default: false },
       confirm: { type: 'string' },
       report: { type: 'string' },
+      'deploy-id': { type: 'string' },
+      plan: { type: 'string' },
+      'plan-sha256': { type: 'string' },
+      evidence: { type: 'string' },
+      'ecosystem-commit': { type: 'string' },
+      candidate: { type: 'string' },
+      platform: { type: 'string' },
       ports: { type: 'string' },
       playground: { type: 'string' },
       admin: { type: 'string' },
@@ -1180,6 +1663,7 @@ function main() {
 
   const run = {
     plan: stagePlan,
+    approve: stageApprove,
     preflight: stagePreflight,
     simulate: stageSimulate,
     local: stageLocal,

@@ -239,9 +239,32 @@ export function isRealCrossVersion(report) {
     }
   }
 
+  /*
+   * The backward direction, read from the rehearsal's own steps.
+   *
+   * `adminCrossed` proves a row written under the baseline survived into the
+   * candidate. Whether a row written under the *candidate* can be read by the
+   * baseline is a separate question and the one that decides whether a rollback
+   * loses data: the admin rehearsal performs it as "the baseline reads the row
+   * the candidate modified" and "the baseline starts again on the upgraded
+   * database".
+   *
+   * Reported separately rather than folded into `real`, because a forward
+   * success and a backward success mean different things about a rollback.
+   */
+  const step = name => (report?.steps ?? []).find(entry => entry.name === name)
+  const backwardRead = step('the baseline reads the row the candidate modified')
+  const baselineRestartedOnUpgradedDatabase = step('the baseline starts again on the upgraded database')
+  const backward =
+    backwardRead?.ok === true && baselineRestartedOnUpgradedDatabase?.ok === true
+
   return {
     real: true,
+    backward,
     reason: `${baseline.length} baseline image(s) against ${candidate.length} candidate image(s), with data read across the boundary`,
+    ...(backward
+      ? { backwardReason: 'the baseline read the row the candidate modified, after a restart on the upgraded database' }
+      : {}),
   }
 }
 
@@ -1148,12 +1171,41 @@ export function buildCandidate(root, options = {}) {
   )
 
   /* ---- data compatibility -------------------------------------------- */
+  /*
+   * The cross-version dimension answers a narrower question than this one.
+   *
+   * `cross-version` asks "did a candidate read what a baseline wrote". This one
+   * asks the direction that decides a rollback strategy: after the candidate
+   * has written, can the *previous* version read it. A rehearsal that writes
+   * under the candidate and reads under the baseline — which is what the admin
+   * and Playground rehearsals do — answers it; one that only reads forward does
+   * not.
+   *
+   * The two are reported separately because they fail differently: a forward
+   * read failing means the upgrade is broken, and a backward read failing means
+   * a rollback would lose data.
+   */
+  const backwardReads = unitVerdicts
+    .filter(verdict => verdict.real.real && verdict.real.backward === true)
+    .map(verdict => verdict.unit)
+  const forwardOnly = unitVerdicts.filter(verdict => verdict.real.real && verdict.real.backward !== true)
+
   dimensions.push(
-    dimension(
-      'data-compatibility',
-      'INCOMPLETE',
-      'no evidence that the previous version reads what this one writes; a plan must say "unverified"',
-    ),
+    backwardReads.length > 0
+      ? dimension(
+          'data-compatibility',
+          'PASS',
+          `${backwardReads.join(', ')}: the previous version read what the candidate wrote`,
+          backwardReads,
+        )
+      : dimension(
+          'data-compatibility',
+          'INCOMPLETE',
+          forwardOnly.length > 0
+            ? `${forwardOnly.map(verdict => verdict.unit).join(', ')} read forward only; ` +
+              'no rehearsal wrote under the candidate and read under the baseline'
+            : 'no passing rehearsal, so nothing was read in either direction',
+        ),
   )
 
   /* ---- production authorization -------------------------------------- */

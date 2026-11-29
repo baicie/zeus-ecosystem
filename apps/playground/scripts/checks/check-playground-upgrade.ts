@@ -78,6 +78,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import type { BrowserContext, Page } from '@playwright/test'
+import { gateIdentity } from '../../../../scripts/release/gate-identity'
 
 import {
   browserContractFromEnv,
@@ -1326,8 +1327,18 @@ export const Counter = () => {
    * "did data actually cross the boundary" check.
    */
   const startedAt = steps.length > 0 ? new Date().toISOString() : new Date().toISOString()
+  /*
+   * The rehearsal is stamped like every other gate report.
+   *
+   * It is the one that proves data crosses a version boundary, and it was the
+   * one that could not be attributed: the aggregator saw a passing rehearsal
+   * and no commit, so it refused it once UNSTAMPED stopped counting. A
+   * cross-version claim about an unnamed tree is not evidence for any
+   * candidate.
+   */
   const report = {
     schema: 'zeus.playground-upgrade-rehearsal/v2',
+    ...gateIdentity(path.resolve(root, '../..')),
     checkedAt: new Date().toISOString(),
     baseline: {
       image: BASELINE,

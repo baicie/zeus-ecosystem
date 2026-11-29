@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { verifyProvenance } from './build-info.mjs';
-import { advanceJournal, createJournal, markRecoveryRequired, sha256FileOrUndefined, sha256Text, writeBackupsManifest, writeJsonAtomic, writePreviousState, transactionDirectory, } from './journal.mjs';
+import { advanceJournal, createJournal, listJournals, markRecoveryRequired, sha256FileOrUndefined, sha256Text, transactionDirectory, writeBackupsManifest, writeJsonAtomic, writePreviousState } from './journal.mjs';
 import { runDeploymentAcceptance } from './acceptance.mjs';
 import { createAiDeploymentEnvironment } from './ai-environment.mjs';
 import { createOnlineManifest, readLayout, resolveTrustedDeploymentFile, sha256File, validateLayout, verifyLayoutDigest, } from './layout.mjs';
@@ -50,6 +50,19 @@ export async function runDeploymentTransaction(options) {
     fs.mkdirSync(options.stateDir, { recursive: true, mode: 0o700 });
     const lock = acquireDeploymentLock(options.stateDir);
     /*
+     * A new deployment must not start on top of an unfinished one.
+     *
+     * The lock stops two processes at the same instant; this stops a second
+     * deployment starting after a crash left a transaction at `SWITCHING`. Both
+     * would write to the same containers, and the survivor would be whichever
+     * ran second — with a previous-state record that describes neither.
+     *
+     * The answer is `recover` first. `--abandon-journal` exists for the case
+     * where an operator has already cleaned up by hand and needs the record
+     * gone; it is explicit because guessing wrong here loses the only map back.
+     */
+    assertNoUnfinishedTransaction(options);
+    /*
      * Tracks whether the journal exists yet, so the failure path does not try
      * to advance a record that was never created — a failure during
      * verification has nothing to roll back and no journal to update.
@@ -74,6 +87,20 @@ export async function runDeploymentTransaction(options) {
             verifyLayoutDigest(options.layoutFile, options.layoutSha256);
         }
         const previous = capturePreviousState(layout, options);
+        /*
+         * The plan's expected current images must be what is actually running.
+         *
+         * Between approval and execution the host can change — an unrelated
+         * deployment, a manual `docker run`, a rollback from another incident.
+         * Without this check the plan would be applied to a machine it was not
+         * approved against, and its rollback target would be an image that is
+         * not the one it recorded.
+         *
+         * `PLAN_STALE` is its own outcome: the plan is not wrong, it is out of
+         * date, and the operator needs to look and produce a new one rather
+         * than see a generic failure.
+         */
+        assertPlanIsCurrent(options, layout, previous);
         assertPortOwnership(layout, previous);
         assertCaddyUpstreams(layout);
         loadAndVerifyImages(options.images);
@@ -688,6 +715,114 @@ export function productBuildInfoUrls(layout) {
         'ai-workbench': `http://127.0.0.1:${layout.ports.workbench}/build-info.json`,
     };
 }
+/**
+ * Refuses a plan whose recorded current images are not what is running.
+ *
+ * `expectedCurrentImages` is keyed by product id, which is not the transaction's
+ * key — `ai-host` is `aiHost` there. The mapping is explicit rather than
+ * camel-cased so a product that is not in the map is an error instead of a
+ * silently skipped check.
+ */
+const PLAN_PRODUCT_TO_CONTAINER = {
+    playground: 'playground',
+    admin: 'admin',
+    'ai-host': 'aiHost',
+    'ai-workbench': 'workbench',
+};
+function assertPlanIsCurrent(options, layout, previous) {
+    const expected = options.expectedCurrentImages;
+    if (!expected) {
+        /*
+         * A production deployment must carry one. A local simulation does not —
+         * it deploys onto nothing and has no approved plan.
+         */
+        if (options.mode === 'online') {
+            throw Object.assign(
+                new Error('the approved plan records no expectedCurrentImages; a production deployment cannot verify it is deploying onto the state it was approved for'),
+                { planStale: true },
+            );
+        }
+        return;
+    }
+    const drift = [];
+    for (const [product, plannedImage] of Object.entries(expected)) {
+        const key = PLAN_PRODUCT_TO_CONTAINER[product];
+        if (!key) {
+            drift.push(`${product}: not a known product`);
+            continue;
+        }
+        const container = previous.containers[key];
+        const actual = container?.imageId;
+        /*
+         * `"absent"` is a first deployment, stated rather than omitted.
+         *
+         * An empty map would skip the check altogether, which is how a plan
+         * approved for a host with nothing running gets applied to a host that
+         * has four services on it. A first deployment says so and matches only
+         * a host where nothing is running.
+         */
+        const recorded = plannedImage === 'absent' ? undefined : plannedImage;
+        if (actual !== recorded) {
+            drift.push(
+                `${product}: plan expects ${plannedImage}, container ${layout.containers[key]} runs ${actual ?? 'nothing'}`,
+            );
+        }
+    }
+    /*
+     * And the reverse: a service running that the plan does not mention. A
+     * partial plan that lists two products while four are up is not a plan for
+     * this host.
+     */
+    for (const [key, container] of Object.entries(previous.containers)) {
+        const product = Object.entries(PLAN_PRODUCT_TO_CONTAINER).find(([, value]) => value === key)?.[0];
+        if (product && !(product in expected)) {
+            drift.push(`${product}: running (${container.imageId}) but absent from the plan`);
+        }
+    }
+    if (drift.length > 0) {
+        throw Object.assign(
+            new Error(`PLAN_STALE: the host is not in the state this plan was approved for: ${drift.join('; ')}`),
+            { planStale: true },
+        );
+    }
+}
+/**
+ * Refuses to start when a previous transaction in this state directory has not
+ * finished.
+ *
+ * The journal is the authority, not the lock: a lock is gone when its process
+ * dies, and a journal is exactly what survives that.
+ */
+function assertNoUnfinishedTransaction(options) {
+    const unfinished = listJournals(options.stateDir).filter(
+        journal => !TERMINAL_JOURNAL_PHASES.has(journal.phase),
+    );
+    if (unfinished.length === 0)
+        return;
+    if (options.abandonJournal === unfinished[0].deployId) {
+        /*
+         * The operator named this exact transaction. Record the decision rather
+         * than deleting the evidence: a journal that simply disappears leaves
+         * no trace that anything was abandoned.
+         */
+        advanceJournal(options.stateDir, unfinished[0].deployId, 'ROLLED_BACK', {
+            abandoned: true,
+            abandonedAt: new Date().toISOString(),
+        });
+        return;
+    }
+    throw Object.assign(
+        new Error(
+            `an unfinished deployment is recorded in ${options.stateDir}: ` +
+                unfinished
+                    .map(journal => `${journal.deployId} at ${journal.phase}`)
+                    .join(', ') +
+                '. Run `pnpm deploy:recover` before starting a new deployment.',
+        ),
+        { unfinishedTransactions: unfinished.map(journal => journal.deployId) },
+    );
+}
+const TERMINAL_JOURNAL_PHASES = new Set(['COMMITTED', 'ROLLED_BACK']);
 function assertPortOwnership(layout, previous) {
     const owners = publishedPortOwners();
     const allowed = new Set(Object.values(previous.containers).map(container => container.name));
@@ -1714,6 +1849,7 @@ function writeDeploymentState(options, layout, deployId) {
         ])),
     }, null, 2)}\n`, { mode: 0o600 });
 }
+const LOCK_WRITE_GRACE_MS = 5_000;
 export function acquireDeploymentLock(stateDir) {
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const file = path.join(stateDir, 'deployment.lock');
@@ -1729,50 +1865,184 @@ export function acquireDeploymentLock(stateDir) {
     };
     let fd = acquire();
     if (fd === undefined) {
-        const stale = lockIsStale(file);
-        if (!stale) {
-            throw new Error('another deployment holds the lock; concurrent deployments are refused');
+        const verdict = lockIsStale(file);
+        if (!verdict.stale) {
+            throw new Error(
+                `another deployment holds the lock (${verdict.reason}); concurrent deployments are refused`,
+            );
         }
-        fs.rmSync(file, { force: true });
+        console.warn(`[stage2] taking over a stale deployment lock: ${verdict.reason}`);
+        /*
+         * Move it aside, then create — never delete.
+         *
+         * `rm` + `open(O_EXCL)` is two steps, and two processes doing them in
+         * the same window both succeed: A removes the stale file, B opens it
+         * before A does, A's `open` then fails and B holds a lock A has already
+         * declared its own. `rename` is atomic, so exactly one process can move
+         * the stale lock out of the way; the other finds `ENOENT` and retries
+         * the acquire, where it sees the winner's fresh file.
+         */
+        const aside = `${file}.stale.${process.pid}`;
+        try {
+            fs.renameSync(file, aside);
+            fs.rmSync(aside, { force: true });
+        }
+        catch (error) {
+            if (error.code !== 'ENOENT')
+                throw error;
+        }
         fd = acquire();
     }
     if (fd === undefined)
         throw new Error('failed to acquire the deployment lock');
-    fs.writeSync(fd, `${JSON.stringify({
+    /*
+     * The token is what proves ownership, and it is checked after the write.
+     *
+     * An inode comparison here looked appealing and is wrong: the legitimate
+     * take-over path renames the stale file aside and creates a new one, so the
+     * fd a winner holds never matches the path it just created. Writing the
+     * token and reading it back is the check that distinguishes "I hold this
+     * lock" from "someone else replaced it while I was acquiring".
+     */
+    /*
+     * A token, not just a pid.
+     *
+     * Two processes on one host can reuse a pid; a token cannot collide within
+     * the lifetime of a lock file. `release` checks it before removing the
+     * file, so a process whose lock was taken over cannot delete the one that
+     * took it over.
+     */
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const payload = `${JSON.stringify({
         pid: process.pid,
         hostname: os.hostname(),
         startedAt: new Date().toISOString(),
-    })}\n`);
+        token,
+    })}\n`;
+    fs.writeSync(fd, payload);
+    fs.fsyncSync(fd);
+    /*
+     * Read back. Two processes can both win a `rename`-aside + `open(O_EXCL)`
+     * sequence if the first one's create is not visible yet; the read-back is
+     * the only step that sees which payload the path actually holds.
+     */
+    try {
+        const observed = fs.readFileSync(file, 'utf8');
+        if (observed !== payload) {
+            fs.closeSync(fd);
+            throw new Error('another process replaced the deployment lock while it was being acquired');
+        }
+    }
+    catch (error) {
+        if (error?.message?.includes('replaced the deployment lock'))
+            throw error;
+    }
     let released = false;
     return {
+        token,
         release() {
             if (released)
                 return;
             released = true;
             fs.closeSync(fd);
+            /*
+             * Only remove the lock if it is still ours. An unconditional
+             * `rmSync` let a process that had lost its lock delete the lock its
+             * successor created — and then a third process could start.
+             */
+            try {
+                const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+                if (current.token !== token) {
+                    console.warn(
+                        '[stage2] the deployment lock was taken over; not removing it',
+                    );
+                    return;
+                }
+            }
+            catch {
+                return;
+            }
             fs.rmSync(file, { force: true });
         },
     };
 }
+/*
+ * Whether the holder of a lock is gone.
+ *
+ * The previous version returned true for any lock older than two hours,
+ * regardless of whether its process was still running. A long deployment is
+ * exactly the one that must not be preempted: it is the one most likely to be
+ * mid-switch, and stealing its lock lets a second process start against a
+ * half-moved stack.
+ *
+ * Age is not evidence of death. Only two things are:
+ *
+ *   same host, pid not alive        -> stale, with certainty
+ *   other host, or unreadable file  -> stale, because nothing can be confirmed
+ *
+ * The second is fail-closed in the sense that matters: assuming a live lock on
+ * another host would block forever with no way to tell, so it is treated as
+ * stale *and* reported, which is what `acquireDeploymentLock` does.
+ */
 function lockIsStale(file) {
+    let value;
     try {
-        const stat = fs.statSync(file);
-        if (Date.now() - stat.mtimeMs > 2 * 60 * 60 * 1000)
-            return true;
-        const value = JSON.parse(fs.readFileSync(file, 'utf8'));
-        if (value.hostname !== os.hostname() || typeof value.pid !== 'number') {
-            return false;
-        }
-        try {
-            process.kill(value.pid, 0);
-            return false;
-        }
-        catch {
-            return true;
-        }
+        value = JSON.parse(fs.readFileSync(file, 'utf8'));
     }
     catch {
-        return false;
+        /*
+         * An unreadable lock file is not a running deployment: the writer
+         * failed before finishing the write, or the file was truncated. Leaving
+         * it would block every future deployment with no diagnosis.
+         */
+        return { stale: true, reason: 'the lock file is unreadable' };
+    }
+    if (typeof value.pid !== 'number') {
+        /*
+         * An empty or partial lock file is the window between `open(O_EXCL)`
+         * and the write that follows it. Treating it as stale immediately lets
+         * a second process delete a lock that is one instruction old — which is
+         * exactly what the two-process race in the concurrency tests produced
+         * (`ACQUIRED, ACQUIRED`).
+         *
+         * A lock file that has not been written and is not brand new really is
+         * abandoned: the writer died between the two steps.
+         */
+        try {
+            const stat = fs.statSync(file);
+            if (Date.now() - stat.mtimeMs < LOCK_WRITE_GRACE_MS) {
+                return {
+                    stale: false,
+                    reason: 'another process is writing the lock right now',
+                };
+            }
+        }
+        catch {
+            return { stale: true, reason: 'the lock disappeared while being read' };
+        }
+        return { stale: true, reason: 'the lock records no pid and is not new' };
+    }
+    if (value.hostname !== os.hostname()) {
+        /*
+         * Another machine holds it. Nothing here can prove that process is
+         * gone, and nothing can prove it is alive, so the answer is "cannot
+         * confirm" — which the caller refuses on unless it is told otherwise.
+         */
+        return {
+            stale: false,
+            reason: `the lock is held by pid ${value.pid} on ${String(value.hostname)}, which this process cannot inspect`,
+            unverifiable: true,
+        };
+    }
+    try {
+        process.kill(value.pid, 0);
+        /*
+         * Alive. Age is irrelevant: a six-hour deployment is still a deployment.
+         */
+        return { stale: false, reason: `pid ${value.pid} is still running` };
+    }
+    catch {
+        return { stale: true, reason: `pid ${value.pid} is not running` };
     }
 }
 function assertSafeStateDirectory(options) {

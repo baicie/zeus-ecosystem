@@ -10,6 +10,7 @@ import http from 'node:http'
 import path from 'node:path'
 
 import { chromium, type CDPSession, type Page } from '@playwright/test'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const dist = path.join(root, 'dist')
@@ -129,7 +130,7 @@ async function main(): Promise<void> {
     await fs.mkdir(path.join(root, 'temp/playground-performance'), { recursive: true })
     await fs.writeFile(
       path.join(root, 'temp/playground-performance/report.json'),
-      `${JSON.stringify(gateReport, null, 2)}\n`,
+      `${JSON.stringify(withGateIdentity(path.resolve(root, "../.."), gateReport), null, 2)}\n`,
     )
     await fs.writeFile(
       path.join(output, 'performance.json'),

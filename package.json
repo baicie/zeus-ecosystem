@@ -34,7 +34,8 @@
     "deploy:production": "node scripts/deploy.mjs production",
     "deploy:recover": "node scripts/deploy.mjs recover",
     "deploy:acceptance": "node scripts/deploy.mjs acceptance",
-    "check:fault-matrix": "bash scripts/deployment/fault-matrix.sh"
+    "check:fault-matrix": "bash scripts/deployment/fault-matrix.sh",
+    "deploy:evidence": "node scripts/deploy.mjs evidence"
   },
   "devDependencies": {
     "@playwright/test": "catalog:",

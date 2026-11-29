@@ -51,12 +51,14 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import { parseArgs } from 'node:util'
 
 import {
@@ -65,6 +67,7 @@ import {
   validateDeploymentManifest,
 } from './deployment/acceptance.mjs'
 import { collectArtifactFiles, computeArtifactDigest } from './deployment/build-info.mjs'
+import { acquireDeploymentLock } from './deployment/transaction.mjs'
 import {
   advanceJournal,
   isMutatingPhase,
@@ -75,6 +78,10 @@ import {
   sha256FileOrUndefined,
   transactionDirectory,
 } from './deployment/journal.mjs'
+import {
+  checkBundleAgainst,
+  buildBundle,
+} from './deployment/release-evidence.mjs'
 import {
   PLAN_SCHEMA,
   checkPlanAgainst,
@@ -102,6 +109,7 @@ import {
   readProducts,
   validatePlan,
 } from './release/deployment-plan.mjs'
+import { candidateIdentity } from './release/release-candidate.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -120,6 +128,7 @@ const MANIFEST_PRODUCTS = ['webc-studio', 'native-lab', 'admin', 'ai-workbench']
 
 const STAGES = [
   'plan',
+  'evidence',
   'approve',
   'preflight',
   'simulate',
@@ -917,6 +926,192 @@ async function stageLocal(values) {
 }
 
 // ---------------------------------------------------------------------------
+// evidence
+
+/**
+ * Builds the release evidence bundle a production deployment must carry.
+ *
+ * It indexes reports that already exist rather than restating them: each entry
+ * is an id, a path, a digest and the verdict the report itself records. The
+ * digest is computed here, so a report that changes after the bundle is written
+ * makes the bundle stale rather than silently different.
+ *
+ * The verdict is read from each report, not supplied on the command line. A
+ * caller who could type `--verdict PASS` would be able to authorise a
+ * deployment by asserting success, which is the one thing an evidence bundle
+ * exists to prevent.
+ */
+async function stageEvidence(values) {
+  const out = resolve(values.out ?? join(defaultOutput('evidence'), 'release-evidence.json'))
+
+  const pair = pairIdentity()
+  const ecosystemCommit = values['ecosystem-commit'] ?? git('rev-parse', 'HEAD')
+  const lockfileSha256 = readLockfileDigest()
+  /*
+   * The images come from the delivery records, which the build writes. No
+   * images means no delivery candidate, and `buildBundle` refuses it rather
+   * than producing a bundle that names nothing.
+   */
+  const images = {}
+  for (const product of PRODUCT_ORDER) {
+    const record = readJson(join(root, 'temp', 'deploy', 'local', `image-${product}.json`))
+    if (record?.imageId) {
+      images[product] = record.imageId
+    }
+  }
+
+  /*
+   * `candidateIdentity` reads the pair nested — `{ core: { commit } }` — because
+   * that is how the contract stores it. `pairIdentity()` flattens it for the
+   * rest of this file, so the shape is rebuilt here rather than changed in two
+   * places.
+   */
+  const identity = candidateIdentity({
+    commit: ecosystemCommit,
+    lockfileSha256,
+    pair: {
+      core: { commit: pair.coreCommit, version: pair.coreVersion },
+      ui: { commit: pair.uiCommit, version: pair.uiVersion },
+    },
+    images,
+  })
+
+  /*
+   * Each required check, read from the report it names.
+   *
+   * `findReport` returns the first report that exists for an id, and the
+   * verdict is the report's own. A report that exists but did not pass yields
+   * `FAIL`, and the bundle then does not authorise anything — which is the
+   * correct outcome and not something to work around here.
+   */
+  const sources = [
+    { id: 'unit-tests', kind: 'engineering', path: 'temp/release/unit-tests.json' },
+    { id: 'browser-gates', kind: 'product', path: 'temp/release-candidate.json', field: 'browser-gates' },
+    { id: 'cross-version', kind: 'product', path: 'temp/release-candidate.json', field: 'cross-version' },
+    { id: 'fault-matrix', kind: 'deployment', path: 'temp/deploy/fault-matrix.json', glob: true },
+    { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery/recovery.json', glob: true },
+    { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
+    { id: 'data-compatibility', kind: 'product', path: 'temp/release/data-compatibility.json' },
+    { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
+  ]
+
+  const evidence = []
+  const absent = []
+  for (const source of sources) {
+    const file = source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
+    if (!file || !existsSync(file)) {
+      absent.push(source.id)
+      continue
+    }
+    const report = readJson(file)
+    evidence.push({
+      id: source.id,
+      kind: source.kind,
+      path: relative(root, file),
+      verdict: reportVerdict(report, source),
+    })
+  }
+
+  /*
+   * A delivery bundle needs registry identities, and there is no way around it.
+   *
+   * The images recorded here are local config digests (`sha256:<id>`), which
+   * name bytes on this machine and nothing else. A bundle built from them would
+   * validate and then authorise a deployment whose rollback target cannot be
+   * pulled anywhere but here.
+   *
+   * So this stops with a sentence that names the missing step, rather than
+   * producing a document that looks complete.
+   */
+  const localOnly = Object.entries(images).filter(
+    ([, image]) => !/@sha256:[0-9a-f]{64}$/.test(image),
+  )
+  if (localOnly.length > 0) {
+    return fail(
+      `the images are local digests, not registry identities: ${localOnly.map(([product]) => product).join(', ')}. ` +
+        'Publish them first (`bash scripts/release/publish-images.sh --confirm <sha>`), ' +
+        'then rebuild the delivery records from the pushed digests.',
+    )
+  }
+
+  const bundle = buildBundle({
+    root,
+    identity,
+    evidence,
+    verdict: absent.length === 0 && evidence.every(entry => entry.verdict === 'PASS') ? 'PASS' : 'INCOMPLETE',
+  })
+  if (absent.length > 0) {
+    bundle.absent = absent
+  }
+  write(out, bundle)
+  console.log(`EVIDENCE ${out}`)
+  console.log(`  candidate: ${bundle.candidateId.slice(0, 26)}`)
+  console.log(`  verdict:   ${bundle.verdict}`)
+  for (const entry of bundle.evidence) {
+    console.log(`  ${entry.verdict.padEnd(11)} ${entry.id} (${entry.path})`)
+  }
+  if (absent.length > 0) {
+    console.log(`  missing:   ${absent.join(', ')}`)
+  }
+  if (bundle.verdict !== 'PASS') process.exitCode = 1
+  return bundle
+}
+
+/** The verdict a report records, under whichever name it uses. */
+function reportVerdict(report, source) {
+  if (!report) return 'UNREADABLE'
+  /*
+   * The aggregator's dimension summary is one document with many dimensions:
+   * read the one this entry names, so a passing `browser-gates` cannot stand in
+   * for a failing `cross-version`.
+   */
+  if (source.field) {
+    const dimension = (report.dimensions ?? []).find(entry => entry.name === source.field)
+    return dimension?.verdict ?? 'MISSING'
+  }
+  if (report.passed === true) return 'PASS'
+  if (report.decision === 'PASS' || report.decision === 'MATCH' || report.decision === 'COMPLETE') return 'PASS'
+  if (report.verdict === 'PASS' || report.verdict === 'MATCH' || report.verdict === 'COMPLETE') return 'PASS'
+  if (report.passed === false) return 'FAIL'
+  if (report.decision) return report.decision
+  if (report.verdict) return report.verdict
+  return 'UNKNOWN'
+}
+
+/** The newest file matching a path that may contain a `*` segment. */
+function findNewest(pattern) {
+  const directory = dirname(pattern)
+  const base = basename(pattern)
+  if (!existsSync(directory)) return undefined
+  if (!base.includes('*')) return pattern
+  const prefix = base.replace(/\*.*$/, '')
+  const candidates = readdirSync(directory)
+    .filter(name => name.startsWith(prefix))
+    .map(name => join(directory, name))
+    .sort()
+  return candidates.at(-1)
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/** The lockfile digest, as `candidateIdentity` expects it. */
+function readLockfileDigest() {
+  for (const name of ['pnpm-lock.yaml', 'package-lock.json']) {
+    const file = join(root, name)
+    if (existsSync(file)) {
+      return createHash('sha256').update(readFileSync(file)).digest('hex')
+    }
+  }
+  return undefined
+}
+
+// ---------------------------------------------------------------------------
 // approve
 
 /**
@@ -937,6 +1132,12 @@ async function stageApprove(values) {
 
   if (!/^[0-9a-f]{40}$/.test(ecosystemCommit)) {
     return fail('--ecosystem-commit must be a full 40-character commit')
+  }
+  if (values.candidate) {
+    return fail(
+      '--candidate is not accepted: the candidate id comes from the evidence bundle, ' +
+        'so a plan cannot name a candidate that no evidence describes',
+    )
   }
   if (!values.layout) return fail('approve requires --layout <approved layout file>')
   if (!values.evidence) {
@@ -988,9 +1189,41 @@ async function stageApprove(values) {
   const composeFile = resolve(
     values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml'),
   )
+  /*
+   * The candidate id comes from the evidence bundle, and nowhere else.
+   *
+   * `--candidate` used to let the caller name any string, and the fallback
+   * invented `candidate-<sha>-<unit>`. Both produce a plan that is bound to
+   * nothing: the id would not match the evidence the deployment is supposed to
+   * be justified by, and a reviewer comparing them would find two identifiers
+   * with no relation.
+   *
+   * A plan id, when one is needed to distinguish units, is derived from the
+   * candidate and the unit — a name, not a second identity.
+   */
+  let evidenceBundle
+  try {
+    evidenceBundle = JSON.parse(readFileSync(resolve(values.evidence), 'utf8'))
+  } catch (error) {
+    return fail(`the evidence file is not JSON: ${error.message}`)
+  }
+  if (typeof evidenceBundle.candidateId !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(evidenceBundle.candidateId)) {
+    return fail(
+      'the evidence bundle carries no candidateId; build it with `deploy:evidence` ' +
+        'so the plan can name the candidate it deploys',
+    )
+  }
+  if (evidenceBundle.identity?.ecosystemCommit !== ecosystemCommit) {
+    return fail(
+      `the evidence is for ${String(evidenceBundle.identity?.ecosystemCommit).slice(0, 8)}, ` +
+        `this tree is ${ecosystemCommit.slice(0, 8)}`,
+    )
+  }
+
   const plan = {
     schema: PLAN_SCHEMA,
-    candidateId: values.candidate ?? `candidate-${ecosystemCommit.slice(0, 12)}-${unit}`,
+    candidateId: evidenceBundle.candidateId,
+    planId: `${evidenceBundle.candidateId.slice(0, 19)}-${unit}`,
     ecosystemCommit,
     coreRelease: { version: pair.coreVersion, commit: pair.coreCommit },
     uiRelease: { version: pair.uiVersion, commit: pair.uiCommit },
@@ -1044,6 +1277,12 @@ async function stageProduction(values) {
     return fail('production requires --layout-sha256; an unpinned layout is a guess')
   }
   if (!values['env-file']) return fail('production requires --env-file <secrets file>')
+  if (values['fail-at'] && values['fail-at'] !== 'none') {
+    return fail(
+      '--fail-at is not available in production: it stops live containers to ' +
+        'exercise rollback. Use deploy:simulate for fault injection.',
+    )
+  }
   /*
    * A production run executes an approved plan. There is no mode in which it
    * executes a command line.
@@ -1120,6 +1359,26 @@ async function stageProduction(values) {
    * images. A plan approved for another Core/UI pair, or for a layout that has
    * since changed, is stale evidence no matter how well-formed it is.
    */
+  /*
+   * Only the full stack can be deployed to production today.
+   *
+   * `deploy:approve --unit` can name one unit, and the plan it writes is
+   * coherent. The transaction cannot execute it: `compose.yml` declares four
+   * services and `compose up` reconciles all of them, so an admin-only plan
+   * still stops and restarts the AI unit and the Playground. `--remove-orphans`
+   * is gone from the rollback path, but "not replaced" is not "not stopped".
+   *
+   * Refusing here is the honest option. A unit-scoped deployment that silently
+   * touches the other three is worse than one that says it cannot.
+   */
+  if (approvedPlan.deploymentUnit !== 'full-stack') {
+    return fail(
+      `this plan deploys only ${approvedPlan.deploymentUnit}, and the transaction ` +
+        'reconciles all four services: a unit-scoped production deployment is not ' +
+        'implemented. Approve a full-stack plan, or deploy that unit by hand.',
+    )
+  }
+
   const planProblems = checkPlanAgainst({
     plan: approvedPlan,
     pair,
@@ -1131,14 +1390,40 @@ async function stageProduction(values) {
   if (planProblems.length > 0) {
     return fail(`the approved plan does not describe this deployment: ${planProblems.join('; ')}`)
   }
-  if (values.evidence) {
-    const evidenceSha = sha256OfFile(resolve(values.evidence))
-    if (evidenceSha !== approvedPlan.releaseEvidenceSha256) {
-      return fail(
-        `the evidence file is ${evidenceSha}, the plan was approved against ` +
-          `${approvedPlan.releaseEvidenceSha256}`,
-      )
-    }
+  /*
+   * The evidence is mandatory, and its hash is the least of what is checked.
+   *
+   * `if (values.evidence)` made the whole release proof optional: a production
+   * deployment could run with no evidence at all. Even when it was given, the
+   * only check was sha256 — which says the bytes did not change, not that they
+   * describe a passing candidate. A bundle whose verdict is `BLOCKED` would
+   * have matched its own hash perfectly.
+   */
+  if (!values.evidence) {
+    return fail(
+      'production requires --evidence <release evidence bundle>; ' +
+        'a deployment without one has no record of what the candidate proved',
+    )
+  }
+  const evidenceFile = resolve(values.evidence)
+  const evidenceSha = sha256OfFile(evidenceFile)
+  if (evidenceSha !== approvedPlan.releaseEvidenceSha256) {
+    return fail(
+      `the evidence file is ${evidenceSha}, the plan was approved against ` +
+        `${approvedPlan.releaseEvidenceSha256}; it changed after approval`,
+    )
+  }
+  let bundle
+  try {
+    bundle = JSON.parse(readFileSync(evidenceFile, 'utf8'))
+  } catch (error) {
+    return fail(`the evidence file is not JSON: ${error.message}`)
+  }
+  const bundleProblems = checkBundleAgainst({ bundle, plan: approvedPlan, root })
+  if (bundleProblems.length > 0) {
+    return fail(
+      `the release evidence does not authorise this deployment: ${bundleProblems.join('; ')}`,
+    )
   }
 
   /*
@@ -1184,6 +1469,7 @@ async function stageProduction(values) {
     images: toTransactionImages(images),
     composeFile: resolve(values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml')),
     layoutFile: resolve(values.layout),
+    expectedCurrentImages: approvedPlan.expectedCurrentImages,
     layoutSha256: values['layout-sha256'],
     envFile: resolve(values['env-file']),
     stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
@@ -1192,7 +1478,15 @@ async function stageProduction(values) {
     acceptEmail: values.email,
     acceptPassword: values.password,
     browsers: (values.browsers ?? 'chromium').split(','),
-    failureInjection: values['fail-at'] ?? 'none',
+    /*
+     * No failure injection in production, ever.
+     *
+     * `--fail-at` exists to exercise rollback against a stack that is allowed
+     * to break. On a real host it would stop production containers on purpose
+     * to see what happens. There is no operator input that makes that a
+     * reasonable thing to do, so the flag is refused rather than ignored.
+     */
+    failureInjection: 'none',
     expectedEnvironment: values.environment ?? 'production',
   })
 
@@ -1378,6 +1672,17 @@ async function recoverFromJournal({ journal, stateDir, values }) {
     return planned
   }
 
+  /*
+   * The same lock a deployment takes, for the same reason.
+   *
+   * Recovery changes containers and data. A recovery running beside a live
+   * deployment would move the stack twice, and the second mover would win with
+   * a previous-state record describing neither. The lock is what serialises
+   * them; it is taken here, after the journal has been read, so a concurrent
+   * deployment cannot slip in between the decision and the action.
+   */
+  const recoveryLock = acquireDeploymentLock(stateDir)
+
   const pair = pairIdentity()
   let restored
   let failure
@@ -1412,6 +1717,8 @@ async function recoverFromJournal({ journal, stateDir, values }) {
   } catch (error) {
     failure = error
     restored = error.rollback
+  } finally {
+    recoveryLock.release()
   }
 
   /*
@@ -1634,6 +1941,7 @@ function main() {
       confirm: { type: 'string' },
       report: { type: 'string' },
       'deploy-id': { type: 'string' },
+      'abandon-journal': { type: 'string' },
       plan: { type: 'string' },
       'plan-sha256': { type: 'string' },
       evidence: { type: 'string' },
@@ -1663,6 +1971,7 @@ function main() {
 
   const run = {
     plan: stagePlan,
+    evidence: stageEvidence,
     approve: stageApprove,
     preflight: stagePreflight,
     simulate: stageSimulate,

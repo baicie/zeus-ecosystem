@@ -134,7 +134,17 @@ test('build-info keeps the three identities distinct', () => {
   const info = createBuildInfo({ product: 'ai-workbench' })
   const appCommit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
 
-  assert.equal(info.schema, 'zeus.ecosystem.build-info/v1')
+  /*
+   * The deployed artifact's schema, which is what every reader verifies.
+   *
+   * It was `zeus.ecosystem.build-info/v1` for one release cycle. Every image
+   * actually serving in the wild carries `zeus.build-info/v1`, and
+   * `verifyDeployedBuildInfo` requires exactly that — so the rename made the
+   * artifact and its verifier disagree while this assertion kept the build
+   * green. The regression is pinned here: a future rename has to change this
+   * line and the deployment verifier together.
+   */
+  assert.equal(info.schema, 'zeus.build-info/v1')
   assert.equal(info.app.commit, appCommit)
   assert.notEqual(info.core.commit, info.app.commit)
   assert.notEqual(info.ui.commit, info.app.commit)

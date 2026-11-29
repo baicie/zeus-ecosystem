@@ -1,0 +1,1207 @@
+/**
+ * `zeus-deploy` — one entry point for every stage of a product deployment.
+ *
+ * ## Why this file exists
+ *
+ * When deployment moved here from Core, the machinery came with it but the
+ * *entry points* did not. `transaction.mjs` can run a full deployment and roll
+ * it back; `acceptance.mjs` can judge a running stack; `layout.mjs` can prove a
+ * topology; `deployment-plan.mjs` can write a plan that names digests. Between
+ * them there are nineteen required options, and the previous CLIs that filled
+ * them in were deleted with Core's `deploy/`. What was left is a library with
+ * no way to call it that a person could remember.
+ *
+ * That is not a cosmetic gap. A deployment entry point that must be typed from
+ * memory is one that gets typed differently each time, and the differences are
+ * exactly the ones that matter: which mode, which image, which state
+ * directory.
+ *
+ * ## Stages are separate, and each says what it is
+ *
+ *   plan        write a plan; touch nothing
+ *   preflight   answer "could this deploy?" from the plan and the images
+ *   simulate    the full transaction with a local layout and no public access
+ *   local       build the four images from this checkout, run them, accept them
+ *   production  the online transaction; requires an approved layout and secrets
+ *   recover     resume a transaction that stopped mid-flight
+ *   acceptance  judge a stack that is already running
+ *
+ * Each stage prints a single verdict word and writes a report. A stage that
+ * could not run says why and exits non-zero; none of them degrade to a pass
+ * because a prerequisite was missing. `simulate` in particular is not a dry
+ * run — it starts containers — and its report says `LOCAL_VALIDATED`, not
+ * `ONLINE_ACCEPTED`, so nobody can read it as production evidence.
+ *
+ * ## What this will not do
+ *
+ * There is no default for `--mode` on `production`, no environment variable
+ * that supplies a missing digest, and no path where a failed acceptance is
+ * reported as success. Production additionally refuses to start unless the
+ * layout digest, the secrets file's permissions and the credential separation
+ * all pass first — those are the three checks whose absence turns a bad
+ * deployment into somebody else's incident.
+ *
+ * Usage:
+ *   node scripts/deploy.mjs <stage> [options]
+ *   node scripts/deploy.mjs --help
+ */
+import { execFileSync } from 'node:child_process'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+
+import {
+  DEPLOYMENT_ACCEPTANCE_SCHEMA,
+  runDeploymentAcceptance,
+  validateDeploymentManifest,
+} from './deployment/acceptance.mjs'
+import { collectArtifactFiles, computeArtifactDigest } from './deployment/build-info.mjs'
+import { readLayout, validateLayout } from './deployment/layout.mjs'
+import {
+  assertCredentialSeparation,
+  createLocalLayout,
+  readProductionSecrets,
+  rollbackDeployment,
+  runDeploymentTransaction,
+} from './deployment/transaction.mjs'
+import {
+  buildProduct,
+  readImageBuildInfo,
+  staticTarget,
+} from './release/build-image.mjs'
+import {
+  createPlan,
+  parseImageAssignment,
+  readProducts,
+  validatePlan,
+} from './release/deployment-plan.mjs'
+
+const root = resolve(import.meta.dirname, '..')
+
+/** The four products, in the order a stack should start them. */
+const PRODUCT_ORDER = ['playground', 'admin', 'ai-host', 'ai-workbench']
+
+/**
+ * The products a deployment manifest names, in the acceptance's own terms.
+ *
+ * The Playground image serves two manifest products — the trusted host and the
+ * untrusted sandbox share one build — which is why this list is not the same
+ * as `PRODUCT_ORDER`. Both lists are needed and neither derives from the
+ * other: one is what has to be built, the other is what has to be accepted.
+ */
+const MANIFEST_PRODUCTS = ['webc-studio', 'native-lab', 'admin', 'ai-workbench']
+
+const STAGES = [
+  'plan',
+  'preflight',
+  'simulate',
+  'local',
+  'production',
+  'recover',
+  'acceptance',
+]
+
+/** Where a stage writes, when the caller does not say. */
+const defaultOutput = stage => join(root, 'temp/deploy', stage)
+
+function fail(message) {
+  console.error(`REFUSED: ${message}`)
+  process.exitCode = 1
+  return undefined
+}
+
+function docker(args, options = {}) {
+  return execFileSync('docker', args, {
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    ...options,
+  }).trim()
+}
+
+/**
+ * Reads the images a stack will run, from whatever the caller has.
+ *
+ * A locally built image has no `RepoDigests` at all, so its identity is the
+ * config digest `sha256:<id>` — which is what `docker run` accepts and what
+ * the transaction's `runtimeImage()` binds. A pushed image has a manifest
+ * digest and that is preferred. Recording which of the two was used is not
+ * pedantry: `imageDigest` from a local build means "this daemon built these
+ * bytes" and nothing more, and a report that conflates the two would let a
+ * local build read as a published one.
+ */
+function resolveImages({ explicit = {}, tags = {} } = {}) {
+  const images = {}
+  for (const product of PRODUCT_ORDER) {
+    const wanted = explicit[product] ?? tags[product]
+    if (!wanted) throw new Error(`no image for ${product}`)
+    let raw
+    try {
+      raw = JSON.parse(docker(['image', 'inspect', wanted, '--format', '{{json .}}']))
+    } catch {
+      throw new Error(`image ${wanted} is not in the local daemon; build or pull it first`)
+    }
+    const repoDigest = (raw.RepoDigests ?? [])[0]
+    /*
+     * `Id` is a config digest, not a manifest digest, but for an image that
+     * was never pushed it is the only immutable name there is — and the
+     * transaction intentionally binds by it. What must not happen is calling a
+     * local ID a registry digest, so `digestKind` says which one this is.
+     */
+    const digest = repoDigest?.split('@')[1]
+    images[product] = {
+      image: wanted,
+      imageId: raw.Id,
+      imageDigest: digest ?? raw.Id,
+      digestKind: digest ? 'registry' : 'local-config',
+      revision: raw.Config?.Labels?.['org.opencontainers.image.revision'] ?? 'UNKNOWN',
+      platform: `${raw.Os}/${raw.Architecture}`,
+    }
+  }
+  return images
+}
+
+/**
+ * Maps the four product IDs onto the keys the transaction uses internally.
+ *
+ * The two vocabularies are not the same and both are older than this file:
+ * `products.json` names `ai-host` and `ai-workbench`, while the transaction
+ * addresses them as `aiHost` and `workbench`. Passing the product IDs through
+ * unchanged produced `Cannot read properties of undefined (reading
+ * 'imageDigest')` — at the point where the transaction writes the compose
+ * environment, long after the images had been read and reported as present.
+ *
+ * The mapping is written out rather than derived by camel-casing, because a
+ * derivation would silently accept a product that is not in this list.
+ */
+const TRANSACTION_KEYS = {
+  playground: 'playground',
+  admin: 'admin',
+  'ai-host': 'aiHost',
+  'ai-workbench': 'workbench',
+}
+
+/**
+ * The hash of the files an image serves, computed from the image itself.
+ *
+ * `computeArtifactDigest` is defined over `{path, sha256}` records sorted by
+ * byte order, so extracting the same directory the Dockerfile copies into the
+ * runtime stage and hashing it reproduces what the build would have written.
+ * The `build-info.json` inside is excluded by `collectArtifactFiles`, which is
+ * what makes the value stable across two builds of the same sources.
+ */
+function artifactDigestFromImage(productId, declaration, reference) {
+  const target = staticTarget(declaration)
+  if (!target) {
+    throw new Error(
+      `${productId} declares static files but its Dockerfile has no recognisable dist COPY`,
+    )
+  }
+  const scratch = mkdtempSync(join(tmpdir(), `zeus-artifact-${productId}-`))
+  const container = execFileSync('docker', ['create', reference], { encoding: 'utf8' }).trim()
+  try {
+    /*
+     * `docker export` + `tar`, not `docker cp`.
+     *
+     * `docker cp <container>:/app/dist <dir>` silently dropped `index.html`
+     * from this image: the exported filesystem has it, the copied directory
+     * did not, and the digest computed over the copy therefore described a
+     * tree the container does not serve. The acceptance caught it as
+     * `HTTP 401/404` on Admin's root, and the trail led back here — a
+     * verification tool that disagreed with the artifact it was verifying.
+     *
+     * Exporting the whole rootfs and extracting the one directory is the
+     * mechanical operation with no per-file special cases.
+     */
+    const archive = join(scratch, 'rootfs.tar')
+    execFileSync('docker', ['export', container, '-o', archive], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const relative = target.replace(/^\/+/, '')
+    const extracted = join(scratch, 'root')
+    mkdirSync(extracted, { recursive: true })
+    execFileSync('tar', ['-xf', archive, '-C', extracted, relative], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const dist = join(extracted, relative)
+    const files = collectArtifactFiles(dist)
+    if (files.length === 0) throw new Error(`${productId} serves no files at ${target}`)
+    return computeArtifactDigest(files)
+  } finally {
+    try {
+      execFileSync('docker', ['rm', container], { stdio: ['pipe', 'pipe', 'pipe'] })
+    } catch {
+      // the container is already gone
+    }
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+function toTransactionImages(images) {
+  const out = {}
+  for (const [product, key] of Object.entries(TRANSACTION_KEYS)) {
+    const image = images[product]
+    if (!image) throw new Error(`no image resolved for ${product}`)
+    out[key] = image
+  }
+  return out
+}
+
+/** The platform half of the identity, so a mixed-architecture stack is visible. */
+function assertOnePlatform(images) {
+  const platforms = new Set(Object.values(images).map(image => image.platform))
+  if (platforms.size !== 1) {
+    throw new Error(
+      `the stack mixes platforms (${[...platforms].join(', ')}); ` +
+        'a deployment must run one architecture on one host',
+    )
+  }
+  return [...platforms][0]
+}
+
+function git(...args) {
+  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+}
+
+function pairIdentity() {
+  const file = join(root, 'infra/contracts/published-pair.json')
+  if (!existsSync(file)) throw new Error(`${file} is missing`)
+  const pair = JSON.parse(readFileSync(file, 'utf8'))
+  return {
+    coreCommit: pair.core.commit,
+    uiCommit: pair.ui.commit,
+    coreVersion: pair.core.version,
+    uiVersion: pair.ui.version,
+  }
+}
+
+function write(file, value) {
+  mkdirSync(resolve(file, '..'), { recursive: true })
+  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`)
+}
+
+// ---------------------------------------------------------------------------
+// plan
+
+async function stagePlan(values) {
+  const out = resolve(values.out ?? join(defaultOutput('plan'), 'deployment-plan.json'))
+  const declaration = readProducts(root)
+  const units = Object.keys(declaration.deploymentUnits)
+
+  /*
+   * `--unit all` expands to every unit, and each unit gets a plan of its own.
+   *
+   * A unit is all-or-nothing: the AI workbench and its host share a proxy
+   * contract and a token, so planning them at different versions is a broken
+   * deployment rather than a degraded one. Three units therefore means three
+   * plans, not one merged document — merging them would let a caller satisfy
+   * one unit's completeness check with the other's images.
+   */
+  const requested = values.unit ?? 'all'
+  const selected =
+    requested === 'all'
+      ? units
+      : requested.split(',').map(name => {
+          if (!(name in declaration.deploymentUnits)) {
+            throw new Error(
+              `unknown unit ${JSON.stringify(name)}; known: ${units.join(', ')}`,
+            )
+          }
+          return name
+        })
+
+  const targets = collectAssignments(values.target).map(entry => parseImageAssignment(entry))
+  const previous = collectAssignments(values.previous).map(entry => parseImageAssignment(entry))
+
+  const plans = []
+  for (const deploymentUnit of selected) {
+    const plan = createPlan(root, {
+      deploymentUnit,
+      environment: values.environment ?? 'local',
+      targets,
+      previous,
+      evidence: values.evidence ?? [],
+      dataCompatibility: values['data-compatibility'],
+      allowRestart: values['allow-restart'] === true,
+    })
+    const checked = validatePlan(root, {
+      deploymentUnit,
+      environment: values.environment ?? 'local',
+      targets,
+      previous,
+    })
+    if (checked.errors.length > 0) {
+      return fail(`the ${deploymentUnit} plan does not validate: ${checked.errors.join('; ')}`)
+    }
+    plans.push(plan)
+  }
+
+  const document = {
+    schema: 'zeus.ecosystem.deploy-plans/v1',
+    createdAt: new Date().toISOString(),
+    environment: values.environment ?? 'local',
+    plans,
+  }
+  write(out, document)
+  console.log(`PLANNED ${out}`)
+  for (const plan of plans) {
+    console.log(
+      `  ${plan.deploymentUnit}: ${plan.changeKind}, ${plan.services.length} service(s), ` +
+        `rollback restores ${plan.rollback.restores.join(', ') || 'nothing'}`,
+    )
+  }
+  return { out, document }
+}
+
+/**
+ * `--target playground=ref@sha256:…` → `['playground=ref@sha256:…']`, de-duped.
+ *
+ * A repeated product is an error rather than last-wins: two targets for one
+ * service is a plan that cannot mean what its author intended, and silently
+ * keeping one of them is how a deployment ships a version nobody chose.
+ */
+function collectAssignments(list = []) {
+  const seen = new Set()
+  for (const entry of list) {
+    const key = entry.slice(0, entry.indexOf('='))
+    if (seen.has(key)) throw new Error(`product ${key} is named twice`)
+    seen.add(key)
+  }
+  return list
+}
+
+// ---------------------------------------------------------------------------
+// preflight
+
+async function stagePreflight(values) {
+  const out = resolve(values.out ?? join(defaultOutput('preflight'), 'preflight.json'))
+  const checks = []
+  const check = (id, ok, detail) => checks.push({ id, ok, detail })
+
+  const pair = pairIdentity()
+  check('published-pair-present', true, `Core ${pair.coreVersion} / UI ${pair.uiVersion}`)
+
+  let images
+  try {
+    images = resolveImages({
+      tags: {
+        playground: values.playground ?? `zeus-playground:${values.tag ?? 'local'}`,
+        admin: values.admin ?? `zeus-admin:${values.tag ?? 'local'}`,
+        'ai-host': values['ai-host'] ?? `zeus-ai-host:${values.tag ?? 'local'}`,
+        'ai-workbench': values['ai-workbench'] ?? `zeus-ai-workbench:${values.tag ?? 'local'}`,
+      },
+    })
+    check(
+      'all-four-images-present',
+      true,
+      PRODUCT_ORDER.map(product => `${product}=${images[product].imageDigest.slice(0, 19)}`).join(' '),
+    )
+  } catch (error) {
+    check('all-four-images-present', false, error.message)
+    images = undefined
+  }
+
+  if (images) {
+    try {
+      const platform = assertOnePlatform(images)
+      check('one-platform', true, platform)
+    } catch (error) {
+      check('one-platform', false, error.message)
+    }
+
+    /*
+     * A revision mismatch between the four images is not automatically fatal —
+     * a deliberate partial rollout exists — but it must be visible, because
+     * the common cause is a forgotten rebuild and the symptom is a stack whose
+     * halves disagree about the API.
+     */
+    const revisions = new Set(Object.values(images).map(image => image.revision))
+    check(
+      'images-share-one-revision',
+      revisions.size === 1,
+      revisions.size === 1 ? [...revisions][0] : `${[...revisions].join(', ')} — rebuild before deploying`,
+    )
+  }
+
+  if (values.layout) {
+    try {
+      const layout = readLayout(resolve(values.layout))
+      const result = validateLayout(layout, {
+        mode: values.mode ?? 'online',
+        environment: values.environment ?? 'production',
+        coreCommit: pair.coreCommit,
+        uiCommit: pair.uiCommit,
+      })
+      check('layout-valid', Boolean(result.layout), result.errors.join('; ') || 'ok')
+    } catch (error) {
+      check('layout-valid', false, error.message)
+    }
+  } else {
+    check('layout-valid', false, 'no --layout given; production needs an approved layout file')
+  }
+
+  if (values['env-file']) {
+    try {
+      const secrets = readProductionSecrets(resolve(values['env-file']))
+      check('secrets-readable', true, Object.keys(secrets).sort().join(', '))
+    } catch (error) {
+      check('secrets-readable', false, error.message)
+    }
+  } else {
+    check('secrets-readable', false, 'no --env-file given')
+  }
+
+  const failed = checks.filter(entry => !entry.ok)
+  const report = {
+    schema: 'zeus.ecosystem.deploy-preflight/v1',
+    checkedAt: new Date().toISOString(),
+    pair,
+    images: images
+      ? Object.fromEntries(
+          Object.entries(images).map(([key, image]) => [
+            key,
+            { image: image.image, imageDigest: image.imageDigest, digestKind: image.digestKind, revision: image.revision },
+          ]),
+        )
+      : null,
+    checks,
+    decision: failed.length === 0 ? 'READY' : 'NOT_READY',
+  }
+  write(out, report)
+  for (const entry of checks) {
+    console.log(`${entry.ok ? 'ok  ' : 'FAIL'} ${entry.id}: ${entry.detail}`)
+  }
+  console.log(`${report.decision} ${out}`)
+  if (failed.length > 0) process.exitCode = 1
+  return report
+}
+
+// ---------------------------------------------------------------------------
+// simulate
+
+/**
+ * The full transaction against a local layout, with no public exposure.
+ *
+ * This is not a dry run. It writes databases, starts containers, runs the
+ * browser acceptance and — deliberately — can be told to fail at a chosen
+ * point so the rollback path is exercised rather than described. Its verdict
+ * is `LOCAL_VALIDATED`; `ONLINE_ACCEPTED` is reserved for a real host.
+ */
+async function stageSimulate(values) {
+  const out = resolve(values.out ?? defaultOutput('simulate'))
+  mkdirSync(out, { recursive: true })
+  const pair = pairIdentity()
+  const images = resolveImages({
+    tags: {
+      playground: values.playground ?? `zeus-playground:${values.tag ?? 'local'}`,
+      admin: values.admin ?? `zeus-admin:${values.tag ?? 'local'}`,
+      'ai-host': values['ai-host'] ?? `zeus-ai-host:${values.tag ?? 'local'}`,
+      'ai-workbench': values['ai-workbench'] ?? `zeus-ai-workbench:${values.tag ?? 'local'}`,
+    },
+  })
+  const platform = assertOnePlatform(images)
+
+  /*
+   * The transaction loads image archives rather than trusting local tags.
+   *
+   * That is the right instinct — a tag can be moved between capture and
+   * `compose up`, and loading from a recorded archive pins the bytes — but it
+   * means this stage has to produce them. `docker save` per image, written
+   * into the artifact directory the transaction treats as its bundle, and the
+   * archive path recorded on each image entry.
+   *
+   * The alternative was to loosen the transaction's check. That would make the
+   * local path behave differently from the production path on the one property
+   * production cares about most, so the archive is produced instead.
+   */
+  for (const [product, image] of Object.entries(images)) {
+    const archive = join(out, `image-${product}.tar`)
+    if (!existsSync(archive)) {
+      execFileSync('docker', ['save', '--output', archive, image.imageDigest], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+    }
+    image.ociArchive = archive
+
+    /*
+     * The manifest the acceptance reads requires an `artifactDigest` — the
+     * hash of the deployed static files, which the image itself carries in
+     * its `build-info.json`. Reading it from the image means the value in the
+     * manifest is the one the build actually recorded. The transaction's
+     * `fetchJsonDigest` can only obtain it over HTTP once a product is already
+     * serving, which is too late for the manifest it writes first, and
+     * inventing a digest here would make the acceptance compare a number
+     * nobody produced.
+     */
+    const declaration = readProducts(root).products.find(entry => entry.productId === product)
+    const buildInfo = readImageBuildInfo(declaration, image.imageDigest)
+    if (buildInfo.present) {
+      image.buildInfo = buildInfo.info
+      /*
+       * `artifactDigest` is preferred from the record when the build wrote it,
+       * and otherwise computed from the files the image actually serves.
+       *
+       * Today no product writes it: `scripts/release/build-info.mjs` emits the
+       * identity (app/core/ui commits, lockfile, toolchain) and stops there,
+       * while the deployment side's `createBuildInfo` emits the digest. The
+       * acceptance then requires a digest the artifact does not carry, and the
+       * first full simulate failed with four `artifactDigest must be
+       * sha256:<64 hex>` blockers — which is the acceptance doing its job.
+       *
+       * Computing it here from the extracted `dist` is not a workaround: the
+       * digest is defined as the hash of exactly those files, so reading them
+       * back out of the image produces the same value the build would have.
+       * Both sides are recorded so a future reader can see which one this is.
+       */
+      image.artifactDigest =
+        typeof buildInfo.info.artifactDigest === 'string'
+          ? buildInfo.info.artifactDigest
+          : artifactDigestFromImage(product, declaration, image.imageDigest)
+      image.artifactDigestSource =
+        typeof buildInfo.info.artifactDigest === 'string'
+          ? 'build-info'
+          : 'computed-from-image'
+    } else if (declaration.staticArtifact) {
+      /*
+       * A product that ships static files must be able to name them. This is
+       * the case where failing is correct: the manifest would otherwise carry
+       * a digest for a bundle nobody could identify.
+       */
+      throw new Error(
+        `${product} ships static files but carries no readable build-info (${buildInfo.reason})`,
+      )
+    } else {
+      /*
+       * `ai-host` is a server, not a bundle, and declares no `buildInfoPath`.
+       * Its identity is the image digest alone — and it is deliberately not
+       * one of the four products the deployment manifest enumerates
+       * (`webc-studio`, `native-lab`, `admin`, `ai-workbench`), so no
+       * `artifactDigest` is ever asked of it. Recording how it is identified,
+       * rather than borrowing the workbench's digest, keeps the report honest
+       * about which product has what.
+       */
+      image.artifactDigest = image.imageDigest
+      image.artifactIdentity = 'image-only'
+    }
+  }
+
+  const tenant = values.tenant ?? 'simulate-local'
+  const layout = createLocalLayout({
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    tenant,
+    localPorts: values.ports ? values.ports.split(',').map(Number) : undefined,
+  })
+
+  /*
+   * The compose template, the env file and the manifest are written here
+   * rather than expected from a previous stage, so one command reproduces a
+   * whole simulated deployment. They live in the artifact directory the
+   * transaction treats as its bundle.
+   */
+  /*
+   * The bind-mounted data directories must exist and be writable by the
+   * container user *before* compose starts.
+   *
+   * Docker creates a missing bind source as a root-owned empty directory, and
+   * both products run as a non-root user — admin as `zeus`, the AI host as its
+   * own. The symptom is `ERR_SQLITE_ERROR: unable to open database file` at
+   * startup, which names the database rather than the directory. The layout
+   * says where the data goes; creating it is the caller's job, and this is the
+   * caller.
+   */
+  /*
+   * A simulation starts from an empty data directory, deliberately.
+   *
+   * The transaction generates fresh random credentials every run while the
+   * Admin's database persists between runs, and the server refuses to start
+   * when the configured administrator is not an already-active one:
+   *
+   *   Admin database has users but the configured administrator is not an
+   *   active admin; refusing to seed or reset it
+   *
+   * That refusal is correct — it is what stops an operator's password from
+   * being silently reset — but it means a second simulation against the same
+   * directory can never start. `--keep` exists for inspecting one run; a new
+   * run is a new deployment.
+   */
+  if (values.keep !== true) {
+    rmSync(layout.dataDirs.admin, { recursive: true, force: true })
+    rmSync(layout.dataDirs.ai, { recursive: true, force: true })
+  }
+  for (const directory of [layout.dataDirs.admin, layout.dataDirs.ai]) {
+    mkdirSync(directory, { recursive: true })
+    /*
+     * The products run as non-root users (`admin` as uid 10001 `zeus`), and
+     * Docker creates a missing bind source as root-owned. The failure is
+     * `ERR_SQLITE_ERROR: unable to open database file` — which names the
+     * database and says nothing about the directory that is actually wrong.
+     *
+     * Opened to 0777 rather than chowned: this is a directory under the OS
+     * temp root that only this run and its containers touch, and the owner of
+     * the container process is an image detail this script should not have to
+     * know. A production deployment uses an operator-provided directory whose
+     * permissions are that operator's decision, not this default.
+     */
+    chmodSync(directory, 0o777)
+  }
+
+  const composeFile = join(out, 'compose.yml')
+  const envFile = join(out, 'runtime.env')
+  const layoutFile = join(out, 'layout.json')
+  const manifestFile = join(out, 'deployment.local.json')
+  writeFileSync(composeFile, renderLocalCompose(layout))
+  write(layoutFile, layout)
+  write(manifestFile, {
+    schema: 'zeus.deployment-manifest/v2',
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    allowedHosts: ['127.0.0.1'],
+    products: [
+      {
+        productId: 'playground',
+        url: layout.products['native-lab'],
+        healthUrl: `${layout.products['native-lab']}healthz`,
+        coreCommit: pair.coreCommit,
+        uiCommit: pair.uiCommit,
+        imageDigest: images.playground.imageDigest,
+        deploymentUnit: 'playground',
+        persistence: 'browser-storage',
+      },
+      {
+        productId: 'admin',
+        url: layout.products.admin,
+        healthUrl: `${layout.products.admin}healthz`,
+        coreCommit: pair.coreCommit,
+        uiCommit: pair.uiCommit,
+        imageDigest: images.admin.imageDigest,
+        deploymentUnit: 'admin',
+        persistence: 'sqlite',
+      },
+      {
+        productId: 'ai-workbench',
+        url: layout.products['ai-workbench'],
+        healthUrl: `${layout.products['ai-workbench']}ai-host/health`,
+        coreCommit: pair.coreCommit,
+        uiCommit: pair.uiCommit,
+        imageDigest: images['ai-workbench'].imageDigest,
+        deploymentUnit: 'ai',
+        persistence: 'sqlite',
+      },
+    ],
+  })
+
+  /*
+   * The transaction copies a provenance file into its acceptance directory
+   * before it writes any manifest, so the caller has to have one. For a local
+   * run it is assembled from the four images' own build-info — the same
+   * numbers the manifest will carry — rather than being a placeholder that
+   * exists only to satisfy a copy.
+   */
+  const provenanceFile = join(out, 'provenance.json')
+  write(provenanceFile, {
+    schema: 'zeus.provenance/v1',
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    runId: process.env.GITHUB_RUN_ID ?? 'simulate-local',
+    runUrl:
+      process.env.GITHUB_RUN_ID && process.env.GITHUB_REPOSITORY
+        ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+        : 'local://simulate',
+    createdAt: new Date().toISOString(),
+    /*
+     * Only the four products the manifest enumerates. `ai-host` is part of the
+     * AI deployment unit but is not a manifest entry — it serves the workbench
+     * rather than being accepted on its own — and `verifyProvenance` walks the
+     * manifest and requires a matching record for each product it finds. A
+     * provenance record for something the manifest cannot name would be an
+     * entry no verifier reads.
+     */
+    products: MANIFEST_PRODUCTS.map(product => {
+      const source = product === 'ai-workbench' ? 'ai-workbench' : product === 'admin' ? 'admin' : 'playground'
+      const image = images[source]
+      if (!image.buildInfo) {
+        throw new Error(`${source} has no build-info; the provenance would be unverifiable`)
+      }
+      return {
+        product,
+        repository: product === 'ai-workbench' ? 'baicie/zeus-ui' : 'baicie/zeus',
+        commit: product === 'ai-workbench' ? pair.uiCommit : pair.coreCommit,
+        imageDigest: image.imageDigest,
+        artifactDigest: image.artifactDigest,
+        buildInfo: image.buildInfo,
+      }
+    }),
+  })
+
+  const report = await runDeploymentTransaction({
+    mode: 'local',
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    tenant,
+    images: toTransactionImages(images),
+    provenanceFile,
+    composeFile,
+    layoutFile,
+    envFile,
+    stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
+    projectName: values.project ?? `zeus-simulate-${tenant}`,
+    artifactDir: out,
+    acceptEmail: values.email ?? 'acceptance@example.test',
+    acceptPassword: values.password ?? 'simulate-acceptance-password',
+    browsers: (values.browsers ?? 'chromium').split(','),
+    keepLocal: values.keep === true,
+    failureInjection: values['fail-at'] ?? 'none',
+    expectedEnvironment: 'local',
+  })
+
+  write(join(out, 'transaction.json'), report)
+  /*
+   * The verdict is read from the transaction, never assumed. A `PASS` from a
+   * local transaction is `LOCAL_VALIDATED`; calling it anything else would let
+   * a simulation stand in for a production acceptance.
+   */
+  const verdict =
+    report.status === 'PASS' || report.status === 'ALREADY_DEPLOYED'
+      ? 'LOCAL_VALIDATED'
+      : report.status
+  console.log(`${verdict} ${out}`)
+  if (verdict !== 'LOCAL_VALIDATED') process.exitCode = 1
+  return { report, verdict, platform, out }
+}
+
+/**
+ * The simulated stack is the production template, with only its bindings
+ * changed.
+ *
+ * The first version of this file wrote its own compose document, and that was
+ * wrong in a way worth recording: the hand-written version set four
+ * environment variables while the template sets the twelve the products
+ * actually read. The acceptance then failed with `AI workspace reference is not
+ * the acceptance tenant` and `HTTP 401` on Admin — neither a product defect,
+ * both the consequence of a stack that had been started without the identity
+ * the transaction had just generated for it.
+ *
+ * The transaction writes `ZEUS_AI_TOKENS`, `ZEUS_AI_TENANTS`,
+ * `ZEUS_AI_UPSTREAM_TOKEN` and the Admin acceptance account into the env file
+ * it passes to compose. A template that does not consume them silently
+ * produces a stack nobody authenticated. Using the template means the simulated
+ * path and the production path cannot drift: there is one document, and the
+ * only thing this function changes is where each listener is published.
+ */
+function renderLocalCompose(layout) {
+  const template = readFileSync(
+    join(root, 'infra/deployment/host-validation/compose.yml'),
+    'utf8',
+  )
+  /*
+   * Rewrite only the published bindings. Every `:?`-guarded environment value
+   * is left exactly as the template has it, so a missing input fails loudly
+   * here too, rather than being masked by a local default.
+   */
+  const portMap = {
+    80: layout.ports.playgroundHost,
+    81: layout.ports.playgroundSandbox,
+    8787: layout.ports.admin,
+    8788: null, // the AI host is deliberately not published
+  }
+  return template
+    .replace(/^name: .*$/m, `name: ${layout.projectName ?? 'zeus-simulate'}`)
+    .replace(
+      /^(\s*-\s*'?\$\{ZEUS_PLAYGROUND_BIND:-127\.0\.0\.1\}:\$\{ZEUS_PLAYGROUND_HOST_PORT:-8080\}:80'?)$/m,
+      `      - '127.0.0.1:${portMap[80]}:80'`,
+    )
+    .replace(
+      /^(\s*-\s*'?\$\{ZEUS_PLAYGROUND_BIND:-127\.0\.0\.1\}:\$\{ZEUS_PLAYGROUND_SANDBOX_PORT:-8081\}:81'?)$/m,
+      `      - '127.0.0.1:${portMap[81]}:81'`,
+    )
+    .replace(
+      /^(\s*-\s*'?\$\{ZEUS_ADMIN_BIND:-127\.0\.0\.1\}:\$\{ZEUS_ADMIN_PORT:-8082\}:8787'?)$/m,
+      `      - '127.0.0.1:${portMap[8787]}:8787'`,
+    )
+    .replace(
+      /^(\s*-\s*'?\$\{ZEUS_AI_WORKBENCH_BIND:-127\.0\.0\.1\}:\$\{ZEUS_AI_WORKBENCH_PORT:-8083\}:80'?)$/m,
+      `      - '127.0.0.1:${layout.ports.workbench}:80'`,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// local
+
+/**
+ * Builds the four images from this checkout and rehearses them.
+ *
+ * This is Stage 1, which Core used to have. It never reads a production
+ * secret and never binds a public interface: every port is loopback, and the
+ * stack is torn down unless `--keep` is given.
+ */
+async function stageLocal(values) {
+  const out = resolve(values.out ?? defaultOutput('local'))
+  mkdirSync(out, { recursive: true })
+  const pair = pairIdentity()
+  const tag = values.tag ?? 'local'
+  const evidence = []
+
+  for (const productId of PRODUCT_ORDER) {
+    console.log(`building ${productId}…`)
+    const result = await buildProduct({
+      root,
+      productId,
+      tag,
+      push: false,
+      skipHealth: values['skip-health'] === true,
+    })
+    const file = join(out, `image-${productId}.json`)
+    write(file, result)
+    evidence.push({ productId, imageId: result.imageId, file })
+  }
+
+  /*
+   * The simulation runs against what was just built, not against whatever the
+   * tag happened to point at before. That distinction is the whole reason to
+   * chain the two stages in one command.
+   */
+  const simulated = await stageSimulate({
+    ...values,
+    tag,
+    out: join(out, 'simulate'),
+    tenant: values.tenant ?? 'stage1-local-acceptance',
+  })
+
+  const report = {
+    schema: 'zeus.ecosystem.local-deployment/v1',
+    builtAt: new Date().toISOString(),
+    pair,
+    images: evidence,
+    simulation: simulated.verdict,
+    decision: simulated.verdict === 'LOCAL_VALIDATED' ? 'LOCAL_VALIDATED' : 'FAILED',
+  }
+  write(join(out, 'local-deployment.json'), report)
+  console.log(`${report.decision} ${out}`)
+  if (report.decision !== 'LOCAL_VALIDATED') process.exitCode = 1
+  return report
+}
+
+// ---------------------------------------------------------------------------
+// production
+
+/**
+ * The online transaction. There is no local fallback and no default layout.
+ *
+ * Every refusal below corresponds to a way a production deployment has gone
+ * wrong before: a layout applied without its digest, a secrets file the whole
+ * machine can read, and an acceptance account that is the administrator.
+ */
+async function stageProduction(values) {
+  if (values.confirm !== 'production') {
+    return fail('production requires --confirm production; there is no default')
+  }
+  if (!values.layout) return fail('production requires --layout <approved layout file>')
+  if (!values['layout-sha256']) {
+    return fail('production requires --layout-sha256; an unpinned layout is a guess')
+  }
+  if (!values['env-file']) return fail('production requires --env-file <secrets file>')
+
+  const out = resolve(values.out ?? defaultOutput('production'))
+  mkdirSync(out, { recursive: true })
+  const pair = pairIdentity()
+
+  const secrets = readProductionSecrets(resolve(values['env-file']))
+  assertCredentialSeparation({
+    adminPassword: secrets.ZEUS_ADMIN_PASSWORD,
+    viewerPassword: secrets.ZEUS_ADMIN_VIEWER_PASSWORD,
+    acceptanceEmail: values.email ?? '',
+    acceptancePassword: values.password ?? '',
+    adminEmail: secrets.ZEUS_ADMIN_EMAIL,
+  })
+
+  const images = resolveImages({
+    explicit: {
+      playground: values.playground,
+      admin: values.admin,
+      'ai-host': values['ai-host'],
+      'ai-workbench': values['ai-workbench'],
+    },
+  })
+  /*
+   * Production demands registry digests. A local config digest names bytes on
+   * this daemon and nothing else, so deploying one would produce a stack whose
+   * identity cannot be reproduced or rolled back to from anywhere but the
+   * machine that built it.
+   */
+  const local = Object.entries(images).filter(([, image]) => image.digestKind !== 'registry')
+  if (local.length > 0) {
+    return fail(
+      `production needs registry digests: ${local.map(([key]) => key).join(', ')} were built locally`,
+    )
+  }
+  assertOnePlatform(images)
+
+  const report = await runDeploymentTransaction({
+    mode: 'online',
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    tenant: values.tenant ?? 'production-acceptance',
+    images: toTransactionImages(images),
+    composeFile: resolve(values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml')),
+    layoutFile: resolve(values.layout),
+    layoutSha256: values['layout-sha256'],
+    envFile: resolve(values['env-file']),
+    stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
+    projectName: values.project ?? 'zeus-host-validation',
+    artifactDir: out,
+    acceptEmail: values.email,
+    acceptPassword: values.password,
+    browsers: (values.browsers ?? 'chromium').split(','),
+    failureInjection: values['fail-at'] ?? 'none',
+    expectedEnvironment: values.environment ?? 'production',
+  })
+
+  write(join(out, 'transaction.json'), report)
+  console.log(`${report.status} ${out}`)
+  if (report.status !== 'PASS' && report.status !== 'ALREADY_DEPLOYED') process.exitCode = 1
+  return report
+}
+
+// ---------------------------------------------------------------------------
+// recover
+
+/**
+ * Resumes a transaction that stopped mid-flight.
+ *
+ * A process killed between `SWITCHING` and `HEALTHY` leaves containers from
+ * two versions running against one set of data. The state directory records
+ * what the transaction had reached, so this reads that, restores the backups
+ * it names and brings the previous images back — it does not invent a new
+ * deployment.
+ */
+async function stageRecover(values) {
+  const stateDir = resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state'))
+  const reports = join(stateDir, 'reports')
+  if (!existsSync(reports)) return fail(`${reports} does not exist; there is nothing to recover`)
+
+  const latest = values.report
+    ? resolve(values.report)
+    : execFileSync('sh', ['-c', `ls -t ${JSON.stringify(reports)}/*.json 2>/dev/null | head -1`], {
+        encoding: 'utf8',
+      }).trim()
+  if (!latest || !existsSync(latest)) return fail('no transaction report found to recover from')
+
+  const report = JSON.parse(readFileSync(latest, 'utf8'))
+  if (!report.deployId) return fail(`${latest} is not a transaction report`)
+
+  const out = resolve(values.out ?? join(defaultOutput('recover'), report.deployId))
+  mkdirSync(out, { recursive: true })
+
+  if (values['dry-run'] === true) {
+    const planned = {
+      schema: 'zeus.ecosystem.deploy-recovery-plan/v1',
+      report: latest,
+      deployId: report.deployId,
+      status: report.status,
+      previous: report.previous ?? null,
+      backups: report.backups ?? null,
+      decision: 'DRY_RUN',
+    }
+    write(join(out, 'recovery-plan.json'), planned)
+    console.log(`DRY_RUN ${out}/recovery-plan.json`)
+    return planned
+  }
+
+  const pair = pairIdentity()
+  const layout = report.layoutFile ? readLayout(report.layoutFile) : undefined
+  if (!layout) return fail(`${latest} records no layout; recovery needs the topology it deployed`)
+
+  const restored = await rollbackDeployment(
+    report.previous,
+    layout,
+    report.backups ?? {},
+    {
+      mode: report.mode ?? 'local',
+      stateDir,
+      artifactDir: out,
+      images: report.images,
+      coreCommit: pair.coreCommit,
+      uiCommit: pair.uiCommit,
+      tenant: report.projectName ?? 'recovery',
+    },
+    resolve(values['env-file'] ?? join(out, 'runtime.env')),
+  )
+
+  const result = {
+    schema: 'zeus.ecosystem.deploy-recovery/v1',
+    recoveredAt: new Date().toISOString(),
+    from: { report: latest, deployId: report.deployId, status: report.status },
+    result: restored,
+    decision: restored?.status ?? 'ROLLED_BACK',
+  }
+  write(join(out, 'recovery.json'), result)
+  console.log(`${result.decision} ${out}`)
+  return result
+}
+
+// ---------------------------------------------------------------------------
+// acceptance
+
+/**
+ * Judges a stack that is already running.
+ *
+ * Separate from the transaction on purpose: an operator who did not deploy the
+ * stack still needs to ask whether it passes, and a gate should be runnable
+ * against production without the ability to change it.
+ */
+async function stageAcceptance(values) {
+  if (!values.manifest) return fail('acceptance requires --manifest <deployment manifest>')
+  const out = resolve(values.out ?? defaultOutput('acceptance'))
+  mkdirSync(out, { recursive: true })
+  const pair = pairIdentity()
+  const mode = values.mode ?? 'local'
+  if (mode !== 'local' && mode !== 'online') {
+    return fail(`--mode must be local or online, not ${JSON.stringify(mode)}`)
+  }
+
+  const manifest = JSON.parse(readFileSync(resolve(values.manifest), 'utf8'))
+  const validated = validateDeploymentManifest(manifest, pair.coreCommit, pair.uiCommit, mode)
+  if (!validated.ok) {
+    return fail(`the manifest does not validate for ${mode}: ${validated.errors.join('; ')}`)
+  }
+
+  const report = await runDeploymentAcceptance({
+    manifestFile: resolve(values.manifest),
+    mode,
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    engines: (values.browsers ?? 'chromium').split(','),
+    writeMode: values['write-mode'] ?? 'isolated',
+    tenant: values.tenant ?? 'acceptance',
+  })
+
+  write(join(out, 'acceptance.json'), report)
+  console.log(`${report.decision} ${out}`)
+  if (report.decision !== 'LOCAL_VALIDATED' && report.decision !== 'ONLINE_ACCEPTED') {
+    process.exitCode = 1
+  }
+  return report
+}
+
+// ---------------------------------------------------------------------------
+// entry
+
+const HELP = `zeus-deploy — product deployment for the four Zeus applications
+
+  plan        write a plan naming image digests; touches nothing
+  preflight   answer "could this deploy?" from images, layout and secrets
+  simulate    full transaction on a local layout; starts containers
+  local       build the four images from this checkout, then simulate
+  production  online transaction; needs an approved layout and secrets
+  recover     resume a transaction that stopped mid-flight
+  acceptance  judge a stack that is already running
+
+Common options:
+  --out <dir>          where to write the report (default temp/deploy/<stage>)
+  --tag <tag>          image tag for simulate/local (default local)
+  --tenant <id>        acceptance tenant
+  --browsers <list>    comma-separated engines (default chromium)
+  --fail-at <point>    simulate/recover: inject a failure (after-backup,
+                       before-up, after-up, after-health, after-acceptance)
+
+Production only:
+  --confirm production --layout <file> --layout-sha256 <sha256>
+  --env-file <file> --playground/--admin/--ai-host/--ai-workbench <ref@sha256:…>
+
+The stages are separate on purpose. A plan is not a verification, a simulate
+is not a production acceptance, and this command has no path that reports one
+as the other.
+`
+
+function main() {
+  const { values, positionals } = parseArgs({
+    args: process.argv.slice(2),
+    allowPositionals: true,
+    options: {
+      help: { type: 'boolean', default: false },
+      out: { type: 'string' },
+      unit: { type: 'string' },
+      environment: { type: 'string' },
+      target: { type: 'string', multiple: true },
+      previous: { type: 'string', multiple: true },
+      evidence: { type: 'string', multiple: true },
+      'data-compatibility': { type: 'string' },
+      'allow-restart': { type: 'boolean', default: false },
+      tag: { type: 'string' },
+      tenant: { type: 'string' },
+      project: { type: 'string' },
+      browsers: { type: 'string' },
+      email: { type: 'string' },
+      password: { type: 'string' },
+      layout: { type: 'string' },
+      'layout-sha256': { type: 'string' },
+      'env-file': { type: 'string' },
+      'state-dir': { type: 'string' },
+      compose: { type: 'string' },
+      manifest: { type: 'string' },
+      mode: { type: 'string' },
+      'write-mode': { type: 'string' },
+      'fail-at': { type: 'string' },
+      'skip-health': { type: 'boolean', default: false },
+      keep: { type: 'boolean', default: false },
+      'dry-run': { type: 'boolean', default: false },
+      confirm: { type: 'string' },
+      report: { type: 'string' },
+      ports: { type: 'string' },
+      playground: { type: 'string' },
+      admin: { type: 'string' },
+      'ai-host': { type: 'string' },
+      'ai-workbench': { type: 'string' },
+    },
+  })
+
+  if (values.help || positionals.length === 0) {
+    process.stdout.write(HELP)
+    if (positionals.length === 0 && !values.help) process.exitCode = 2
+    return
+  }
+
+  const stage = positionals[0]
+  if (!STAGES.includes(stage)) {
+    console.error(`unknown stage ${JSON.stringify(stage)}; expected one of ${STAGES.join(', ')}`)
+    process.exitCode = 2
+    return
+  }
+
+  const run = {
+    plan: stagePlan,
+    preflight: stagePreflight,
+    simulate: stageSimulate,
+    local: stageLocal,
+    production: stageProduction,
+    recover: stageRecover,
+    acceptance: stageAcceptance,
+  }[stage]
+
+  /*
+   * A rejection is reported with its own message and a non-zero code. The
+   * alternative — letting the stack trace print and exiting 1 — reads the same
+   * as a crash, and a refusal that looks like a crash gets retried.
+   */
+  Promise.resolve()
+    .then(() => run(values))
+    .catch(error => {
+      console.error(`FAILED: ${error instanceof Error ? error.message : String(error)}`)
+      if (process.env.ZEUS_DEPLOY_TRACE === '1' && error instanceof Error) {
+        console.error(error.stack)
+      }
+      process.exitCode = 1
+    })
+}
+
+main()

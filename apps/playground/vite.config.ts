@@ -1,10 +1,14 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath, URL } from 'node:url'
 
 import zeus from '@zeus-js/vite-plugin'
 import { defineConfig, type Plugin } from 'vite'
 
-import { createBuildInfo } from '../../scripts/release/build-info.mjs'
+import {
+  collectArtifactFiles,
+  createBuildInfo,
+} from '../../scripts/release/build-info.mjs'
 
 /*
  * The application's whole package identity, read from its own manifest once.
@@ -72,23 +76,42 @@ function buildInfoPlugin(): Plugin {
   return {
     name: 'zeus-build-info',
     apply: 'build',
-    generateBundle() {
+    writeBundle(options) {
       // The repository root: the release contract and the lockfile both live
       // there, and passing the app directory made a present contract look
       // missing the first time this was written for the workbench.
       const root = fileURLToPath(new URL('../..', import.meta.url))
 
+      /*
+       * Read from disk, after Vite wrote it.
+       *
+       * `generateBundle` runs before minification is finalised and before the
+       * files are written, so hashing the in-memory chunks recorded sizes that
+       * did not match what nginx served — the first simulated deployment failed
+       * with `served file assets/index-CXOtI2Bs.js has the wrong byte length`,
+       * 73 bytes recorded against 1635 served. `writeBundle` runs after the
+       * output is on disk, and the digest is defined over exactly those bytes.
+       *
+       * `build-info.json` is excluded by `collectArtifactFiles`: including the
+       * file that carries the digest would make the value depend on itself.
+       */
+      const outDir = options.dir ?? resolve(fileURLToPath(import.meta.url), '..', 'dist')
+      const files = collectArtifactFiles(outDir)
+
       const info = createBuildInfo({
         root,
         product: 'playground',
         allowSynthetic: process.env.ZEUS_ALLOW_SYNTHETIC_IDENTITY === '1',
+        artifactFiles: files,
       })
 
-      this.emitFile({
-        type: 'asset',
-        fileName: 'build-info.json',
-        source: `${JSON.stringify(info, null, 2)}\n`,
-      })
+      /*
+       * Written, not emitted. `writeBundle` runs after Vite has finished its
+       * asset pipeline, so a file registered here would never be flushed; and
+       * the record has to be written *after* the files it hashes are on disk,
+       * because it excludes only itself.
+       */
+      writeFileSync(join(outDir, 'build-info.json'), `${JSON.stringify(info, null, 2)}\n`)
     },
   }
 }

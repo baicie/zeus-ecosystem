@@ -163,6 +163,17 @@ const UNITS = {
   playground: {
     port: 80,
     healthPath: '/',
+    /*
+     * No server-side data. Projects live in the browser's IndexedDB, settings
+     * in LocalStorage, both keyed by the host origin — there is nothing on the
+     * server to migrate, back up or roll back.
+     *
+     * Without this flag the shared flow dereferenced `wrote.user.id` on a unit
+     * that never writes a user, and reported "Cannot read properties of
+     * undefined (reading 'id')" as the rehearsal result. The contract for this
+     * unit was already written three paragraphs up; the flow did not read it.
+     */
+    persists: false,
     env: extra => [...extra],
     async run(base) {
       const entry = await get(`${base}/`)
@@ -324,6 +335,131 @@ function containerImageId(name) {
   return docker(['inspect', name, '--format', '{{.Image}}'])
 }
 
+/**
+ * Upgrade and roll back a unit that keeps no server-side data.
+ *
+ * The Playground's upgrade risk is not a database migration — projects live in
+ * the browser — but that the candidate stops serving one of the three assets
+ * whose absence produces a page that loads and then does nothing: the entry,
+ * the sandbox document, and a compiler bundle.
+ *
+ * What this proves is narrower than the database path and states it: the two
+ * images differ, the candidate serves the same three assets, and the sandbox
+ * still arrives with an opaque-origin policy. It cannot prove that a project
+ * written under the baseline opens under the candidate, because that project
+ * lives in a browser this script does not own.
+ *
+ * The candidate container is started here rather than inherited: the shared
+ * flow starts it in step 5, which this path never reaches.
+ */
+async function rehearseStatelessUnit({
+  unit, baseA, portA, portB, containerA, step, candidateImage,
+}) {
+  /*
+   * `sandboxOn` is the second origin, not the same one under a path.
+   *
+   * Fetching `/sandbox.html` from the host origin returns whatever the host
+   * server block says, which for an image that predates the split is the host
+   * policy — a `PASS` that measured the wrong document.
+   */
+  const assets = async (base, sandboxOn) => {
+    const entry = await get(`${base}/`)
+    const sandbox = await get(`${sandboxOn}/sandbox.html`)
+    const html = entry.ok ? await entry.text() : ''
+    const scripts = [...html.matchAll(/<script[^>]+src="([^"]+)"/g)].map(m => m[1])
+    const bundle = scripts.length > 0 ? await get(`${base}${scripts[0]}`) : null
+
+    return {
+      entry: entry.ok,
+      sandbox: sandbox.ok,
+      sandboxCsp: sandbox.ok ? sandbox.headers.get('content-security-policy') ?? '' : '',
+      bundle: bundle?.ok === true,
+    }
+  }
+
+  const before = await assets(baseA, `http://127.0.0.1:${portA + 1}`)
+  step(
+    'the baseline serves its entry, sandbox and bundle',
+    before.entry && before.sandbox && before.bundle,
+    `entry=${before.entry} sandbox=${before.sandbox} bundle=${before.bundle}`,
+  )
+  /*
+   * Recorded, not asserted. An older image may predate the split that gives
+   * the sandbox its own origin — `r20f` is one: its `:81` still serves the
+   * host policy. That is a fact about the baseline, and asserting it would
+   * fail the rehearsal on history rather than on the candidate. The candidate
+   * below is held to the contract, which is the direction that matters: an
+   * upgrade must not lose the isolation.
+   */
+  step(
+    'the baseline sandbox policy is recorded',
+    true,
+    /sandbox\s+allow-scripts/.test(before.sandboxCsp)
+      ? 'opaque-origin policy present'
+      : 'none (baseline predates the split)',
+  )
+
+  docker(['stop', containerA])
+  const state = docker(['ps', '-a', '--filter', `name=${containerA}`, '--format', '{{.State}}'])
+  step('the baseline is stopped before the candidate starts', !/running/.test(state), state || 'absent')
+
+  const containerB = `zeus-rehearsal-${unit.port === 80 ? 'playground' : 'unit'}-candidate-${Date.now().toString(36)}`
+  docker([
+    'run', '-d',
+    '--name', containerB,
+    '-p', `127.0.0.1:${portB}:${unit.port}`,
+    /*
+     * The sandbox listens on `:81` inside the image. Publishing only `:80`
+     * leaves the second origin unreachable from the host, so `frame-src` names
+     * an address nothing answers on and the preview is blocked — the exact
+     * defect the split exists to make visible.
+     */
+    '-p', `127.0.0.1:${portB + 1}:81`,
+    '--read-only',
+    '--tmpfs', '/var/cache/nginx',
+    '--tmpfs', '/var/run',
+    '--tmpfs', '/tmp',
+    '--tmpfs', '/etc/nginx/conf.d',
+    '--security-opt', 'no-new-privileges:true',
+    /*
+     * The two origins are a deployment input, not a build constant.
+     *
+     * `nginx.conf` interpolates `ZEUS_PLAYGROUND_HOST_ORIGIN` into the sandbox
+     * `frame-ancestors` and `ZEUS_SANDBOX_ORIGIN` into the host `frame-src`.
+     * Started without them the template resolves them empty and `:81` falls
+     * back to the host server block — the frame loads, the policy is the wrong
+     * one, and the isolation the split exists for is silently absent. The
+     * rehearsal is exactly the place that must not start the container that
+     * way.
+     */
+    '-e', `ZEUS_PLAYGROUND_HOST_ORIGIN=http://127.0.0.1:${portB}`,
+    '-e', `ZEUS_SANDBOX_ORIGIN=http://127.0.0.1:${portB + 1}`,
+    ...unit.env([]),
+    candidateImage,
+  ])
+  try {
+    const baseB = `http://127.0.0.1:${portB}`
+    /* `waitHealthy` probes the container by name, not by URL. */
+    const health = await waitHealthy(containerB)
+    const healthy = health.healthy
+    step('the candidate starts and reports healthy', healthy, health.why ?? 'healthy')
+
+    const after = healthy ? await assets(baseB, `http://127.0.0.1:${portB + 1}`) : { entry: false, sandbox: false, bundle: false, sandboxCsp: '' }
+    step(
+      'the candidate serves the same three assets',
+      after.entry && after.sandbox && after.bundle,
+      `entry=${after.entry} sandbox=${after.sandbox} bundle=${after.bundle}`,
+    )
+    step(
+      'the candidate sandbox keeps the opaque-origin policy',
+      /sandbox\s+allow-scripts/.test(after.sandboxCsp),
+      after.sandboxCsp ? after.sandboxCsp.slice(0, 80) : '<no CSP header>',
+    )
+  } finally {
+    docker(['rm', '-f', containerB])
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2)
   const value = flag => {
@@ -422,6 +558,16 @@ async function main() {
       '-v', `${volume}:/data`,
       '-e', 'ZEUS_ADMIN_DB=/data/admin.sqlite',
       '-p', `127.0.0.1:${portA}:${containerPortA}`,
+      /* The Playground's second origin has to be reachable to be checked. */
+      ...(unit.persists === false
+        ? ['-p', `127.0.0.1:${portA + 1}:81`]
+        : []),
+      ...(unit.persists === false
+        ? [
+            '-e', `ZEUS_PLAYGROUND_HOST_ORIGIN=http://127.0.0.1:${portA}`,
+            '-e', `ZEUS_SANDBOX_ORIGIN=http://127.0.0.1:${portA + 1}`,
+          ]
+        : []),
       ...unit.env([]),
       baselineImage,
     ])
@@ -431,8 +577,22 @@ async function main() {
     step('baseline starts and reports healthy', healthA.healthy, healthA.why)
     if (!healthA.healthy) throw new Error('baseline never became healthy')
 
-    /* 2. write business data through the product API. */
     const baseA = `http://127.0.0.1:${portA}`
+
+    /*
+     * Everything from step 2 to the rollback reads and writes server-side
+     * data. A unit that keeps none takes the other path, which is narrower and
+     * says so.
+     */
+    if (unit.persists === false) {
+      await rehearseStatelessUnit({
+        unit, baseA, portA, portB, containerA, step, candidateImage,
+      })
+      report.passed = report.failed === 0
+      return report
+    }
+
+    /* 2. write business data through the product API. */
     wrote = await unit.run(baseA)
 
     step(

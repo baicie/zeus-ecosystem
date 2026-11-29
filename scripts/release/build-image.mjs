@@ -247,8 +247,18 @@ export function readImageBuildInfo(product, tag) {
 
     const info = JSON.parse(raw)
 
-    if (info.schema !== 'zeus.ecosystem.build-info/v1') {
+    /*
+     * The acceptance's schema, which is what a deployed artifact must carry.
+     * The identity-only variant is refused here on purpose: an image whose
+     * `build-info.json` cannot bind its own bytes is exactly the image the
+     * deployment gate has to reject, so reading it as "present" would move the
+     * failure to a place with less context.
+     */
+    if (info.schema !== 'zeus.build-info/v1') {
       return { present: false, reason: `${inside} has schema ${String(info.schema)}` }
+    }
+    if (typeof info.artifactDigest !== 'string') {
+      return { present: false, reason: `${inside} carries no artifactDigest` }
     }
 
     return { present: true, info }

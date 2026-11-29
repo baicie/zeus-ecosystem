@@ -28,7 +28,7 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -118,6 +118,79 @@ export function readContract(root) {
  * `synthetic` marks every field whose value did not come from a verified
  * upstream. A record with `synthetic: true` is test-only by construction.
  */
+/**
+ * The manifest product names a given app image serves.
+ *
+ * The Playground serves two — the trusted host and the untrusted sandbox are
+ * one build — while the other apps serve one each. `products.json` records the
+ * app; the manifest's vocabulary is different, so the mapping is written out
+ * rather than derived, and an app with no entry is an error instead of an
+ * empty list that would verify trivially.
+ */
+const MANIFEST_PRODUCTS = {
+  playground: ['native-lab', 'webc-studio'],
+  admin: ['admin'],
+  'ai-workbench': ['ai-workbench'],
+}
+
+function readManifestProducts(root, product) {
+  const names = MANIFEST_PRODUCTS[product]
+  if (names) return [...names].sort()
+
+  /*
+   * A server product has no manifest entry because the acceptance never reads
+   * its document — `ai-host` serves the workbench rather than being accepted on
+   * its own, and `build-image.mjs` only asks for an identity record so it can
+   * record the lockfile hash. Returning an empty list lets that caller work
+   * while keeping the deployment side honest: nothing verifies an empty
+   * `products` array, because nothing fetches this product's `build-info.json`
+   * in the first place.
+   *
+   * The distinction matters. Throwing here broke `build-image.mjs` for
+   * `ai-host` — a product that ships no static files and therefore has no
+   * document to be wrong about.
+   */
+  return []
+}
+
+/** Every deployed file with its digest, in byte order. */
+function collectArtifactFiles(directory) {
+  const files = []
+  const walk = (current, prefix) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const relative = prefix ? `${prefix}/${entry.name}` : entry.name
+      // The record itself is excluded: including it would make the digest
+      // depend on its own value.
+      if (relative === 'build-info.json') continue
+      const absolute = join(current, entry.name)
+      if (entry.isDirectory()) walk(absolute, relative)
+      else if (entry.isFile()) {
+        const content = readFileSync(absolute)
+        files.push({
+          path: relative,
+          sha256: createHash('sha256').update(content).digest('hex'),
+          bytes: content.byteLength,
+        })
+      }
+    }
+  }
+  walk(directory, '')
+  /*
+   * Byte order, not `localeCompare`: the digest is over this sequence, so a
+   * locale-dependent sort would give two machines different digests for one
+   * tree.
+   */
+  return files.sort((left, right) => (left.path < right.path ? -1 : left.path > right.path ? 1 : 0))
+}
+
+function computeArtifactDigest(files) {
+  const hash = createHash('sha256')
+  for (const file of files) hash.update(`${file.path}\0${file.sha256}\n`)
+  return `sha256:${hash.digest('hex')}`
+}
+
+export { collectArtifactFiles, computeArtifactDigest }
+
 export function createBuildInfo(options) {
   const {
     root = process.cwd(),
@@ -130,6 +203,20 @@ export function createBuildInfo(options) {
     contract = readContract(root),
     allowSynthetic = false,
     now = () => new Date().toISOString(),
+    /*
+     * The files the artifact serves, when the caller has them.
+     *
+     * A Vite plugin runs `generateBundle` before anything is written to disk,
+     * so the only accurate way for it to describe the artifact is to hand over
+     * the bundle it is holding. A caller with a directory on disk passes
+     * `distDir` instead. When neither is given the deployment fields are
+     * omitted rather than guessed — a digest over "whatever was on disk at the
+     * time" is worse than no digest, because it looks binding.
+     */
+    artifactFiles,
+    distDir,
+    sourceTree,
+    uiSources,
   } = options
 
   const products = readProducts(root)
@@ -186,17 +273,78 @@ export function createBuildInfo(options) {
     )
   }
 
+  /*
+   * The deployment fields, in the shape the acceptance reads.
+   *
+   * `scripts/deployment/build-info.mjs` verifies a served `build-info.json`
+   * with `schema: 'zeus.build-info/v1'`, a `products` array, flat
+   * `coreCommit`/`uiCommit`, and an `artifactDigest` over a `files` list.
+   * Every published image serves exactly that. When this module replaced the
+   * Core version it emitted only the identity — a nested `core`/`ui`, no
+   * `products`, no digest — and the first full deployment simulation failed
+   * with four `artifactDigest must be sha256:<64 hex>` blockers, because the
+   * acceptance was reading a document nothing produced any more.
+   *
+   * Both shapes are emitted from one record on purpose. The nested form is
+   * what `build-image.mjs`, the delivery evidence and the published-pair
+   * contract tests consume; the flat form is what a deployed artifact must
+   * carry. Dropping either would break a reader that exists.
+   */
+  const files = artifactFiles ?? (distDir ? collectArtifactFiles(distDir) : undefined)
+  const deployment =
+    files && files.length > 0
+      ? {
+          schema: 'zeus.build-info/v1',
+          products: readManifestProducts(root, product),
+          coreCommit: (core ?? {}).commit,
+          uiCommit: (ui ?? {}).commit,
+          version: (core ?? {}).version,
+          builtAt: now(),
+          artifactDigest: computeArtifactDigest(files),
+          files,
+          ...(sourceTree ? { sourceTree } : {}),
+          ...(uiSources ? { uiSources } : {}),
+        }
+      : {}
+
   return {
-    schema: 'zeus.ecosystem.build-info/v1',
+    /*
+     * The same schema the published images and the deployment acceptance use,
+     * with the identity fields beside the deployment ones.
+     *
+     * A second schema name was the actual regression: every image already
+     * serving in the wild carries `zeus.build-info/v1`, and
+     * `verifyDeployedBuildInfo` requires exactly that. Renaming the document
+     * made the artifact and its verifier disagree, and nothing failed at build
+     * time because the build never reads the document it writes.
+     */
+    schema: 'zeus.build-info/v1',
+    products: deployment.products ?? readManifestProducts(root, product),
+    coreCommit: (core ?? {}).commit ?? appCommit,
+    uiCommit: (ui ?? {}).commit ?? appCommit,
+    version: (core ?? {}).version ?? 'unknown',
+    builtAt: deployment.builtAt ?? now(),
+    /*
+     * Deliberately absent when the caller supplied no bundle.
+     *
+     * `writeBuildInfo(createBuildInfo({ root, product }))` — the standalone
+     * CLI path — has no artifact to hash, and inventing one would produce a
+     * record that looks binding and is not. `artifactDigest` therefore exists
+     * only when there are files behind it.
+     */
+    ...(deployment.artifactDigest ? { artifactDigest: deployment.artifactDigest } : {}),
+    ...(deployment.files ? { files: deployment.files } : {}),
+    // The identity, under the names this repository's own tooling reads.
     product,
     app: { repository: 'baicie/zeus-ecosystem', commit: appCommit },
     core: core ?? { version: 'unknown', commit: appCommit, tag: 'synthetic' },
     ui: ui ?? { version: 'unknown', commit: appCommit, tag: 'synthetic' },
     lockfileSha256: lockfileSha256(root) ?? 'unknown',
-    builtAt: now(),
     // Present only when the record is not release evidence.
     ...(errors.length > 0 ? { synthetic: true, syntheticReasons: errors } : {}),
     toolchain: { node: process.version },
+    ...(sourceTree ? { sourceTree } : {}),
+    ...(uiSources ? { uiSources } : {}),
   }
 }
 

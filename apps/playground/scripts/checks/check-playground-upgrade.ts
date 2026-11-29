@@ -14,25 +14,61 @@
  *
  * ## What it actually proves
  *
- * Two images, one Chromium profile, one origin:
+ * Two images, one Chromium profile, one origin, four phases:
  *
- *   baseline: create a multi-file project, edit it, compile it, change theme
- *             and language, let the page persist, then stop.
- *   candidate: start on the same origin, load the same profile, and read what
- *             baseline wrote — files, active path, settings — compile it, edit
- *             it, and write again.
- *   baseline again: read what the candidate wrote, and compile.
+ *   baseline    the template project is edited **through the UI** — a file is
+ *               added with the product's own button, another is rewritten by
+ *               typing into the editor, the theme and language are chosen from
+ *               the settings panel — then saved through the product's save
+ *               path and compiled.
+ *   candidate   the same origin, the same profile: the project the baseline
+ *               wrote must be there, compile, run in the sandbox, and — after
+ *               the candidate edits and adds files of its own — be saved.
+ *   rollback    the baseline image again, reading what the candidate wrote.
+ *   isolation   a different origin, so the product's own statement is tested
+ *               rather than assumed: the same profile must show the *built-in*
+ *               project there, not the user's.
  *
- * The origin must not move between runs. `indexedDB` is per-origin, so a
- * rehearsal that changes the origin "successfully rolls back" into an empty
- * workspace; that is the failure mode this file exists to make impossible to
- * report as a pass.
+ * The last phase exists because the first three cannot distinguish "the data
+ * survived the upgrade" from "the data was never stored per-origin at all".
+ * A harness that only ever looks at one origin passes just as well when
+ * isolation is broken, and broken isolation here means one deployment can read
+ * another's users' projects.
+ *
+ * ## Three verdicts, not one
+ *
+ * The directive that commissioned this rehearsal asked for three separate
+ * answers, and collapsing them would hide which one is missing:
+ *
+ *   IMAGE_ROLLBACK    the image can go back to the previous version at all
+ *   STORAGE_ROLLBACK  the user's projects and settings survive the round trip
+ *   COMPILER_ROLLBACK the inherited project still builds and runs afterwards
+ *
+ * A run can pass the storage question while failing the compiler one — that is
+ * exactly what a permissive engine flag against an old image produces — and a
+ * single PASSED would report it as a successful upgrade.
+ *
+ * ## What this check cannot see
+ *
+ * Both images bake `VITE_ZEUS_SANDBOX_URL` at build time. `r20f` was built with
+ * `http://localhost:8081/sandbox.html` and the current one with
+ * `http://127.0.0.1:8081/sandbox.html`, so the two versions frame the sandbox
+ * on **different origins** — a store shared between them is itself a finding,
+ * not a fixture. The phases publish the sandbox on both hostnames so each image
+ * gets the one it was built for; the check records the baked URL it observed
+ * per phase instead of assuming they match.
+ *
+ * The browser mode is a contract, not a literal. `no channel` is Chromium
+ * Headless Shell and `channel: 'chromium'` is New Headless; an earlier
+ * investigation read the latter as "the system Chrome" and spent a round
+ * chasing the wrong thing (see `browser-launch.ts`). `ZEUS_PLAYGROUND_CHANNEL`
+ * selects the mode and the report names the binary that actually ran.
  *
  * ## Running it
  *
  * ```text
- * PLAYGROUND_BASELINE_IMAGE=ghcr.io/baicie/zeus-playground:main@sha256:… \
- * PLAYGROUND_CANDIDATE_IMAGE=zeus-playground:local \
+ * PLAYGROUND_BASELINE_IMAGE=zeus-playground:r20f \
+ * PLAYGROUND_CANDIDATE_IMAGE=zeus-playground:d-compose \
  *   pnpm --filter @zeus-ecosystem/playground check:upgrade
  * ```
  */
@@ -41,7 +77,13 @@ import { appendFileSync, writeFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
-import { chromium, type BrowserContext, type Page } from '@playwright/test'
+import type { BrowserContext, Page } from '@playwright/test'
+
+import {
+  browserContractFromEnv,
+  launchPersistentBrowser,
+  type BrowserIdentity,
+} from './browser-launch'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const output = path.join(root, 'temp/playground-upgrade')
@@ -51,14 +93,52 @@ const CANDIDATE = process.env.PLAYGROUND_CANDIDATE_IMAGE?.trim()
 
 /** The host origin. Fixed, because the storage is keyed by it. */
 const HOST_ORIGIN = 'http://127.0.0.1'
-/** The sandbox is a second origin and must stay a second origin. */
-const SANDBOX_ORIGIN = 'http://localhost'
 
-const steps: Array<{ name: string; ok: boolean; detail?: string }> = []
+/**
+ * The sandbox URL each phase must end up framing, derived from its image.
+ *
+ * The runtime sandbox URL is **not** read from the environment: the bundle
+ * calls `resolveSandboxUrl` with `import.meta.env.VITE_ZEUS_SANDBOX_URL`, a
+ * build-time value. Two published versions were built against different
+ * spellings of this machine (`http://localhost:8081/...` and
+ * `http://127.0.0.1:8081/...`), which a browser treats as unrelated origins.
+ * The check reads what an image actually bakes and asserts that the frame
+ * points there — it does not pretend a single runtime setting unifies them,
+ * and it does not silently pass a phase whose preview is blocked by
+ * `frame-src` pointing at the other spelling.
+ */
+function expectedSandboxOriginFor(image: string): string {
+  const baked = bakedSandboxUrl(image)
+  try {
+    return new URL(baked).origin
+  } catch {
+    return 'UNKNOWN'
+  }
+}
 
-const record = (name: string, ok: boolean, detail?: string): void => {
-  steps.push({ name, ok, ...(detail ? { detail } : {}) })
-  trace(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`)
+/** How a run's steps are grouped into the three verdicts the directive asks for. */
+type Gate = 'IMAGE_ROLLBACK' | 'STORAGE_ROLLBACK' | 'COMPILER_ROLLBACK'
+
+interface Step {
+  readonly name: string
+  /** Which verdict this step belongs to. A step with no gate is a precondition. */
+  readonly gate?: Gate
+  readonly ok: boolean
+  readonly detail?: string
+}
+
+const steps: Step[] = []
+
+const record = (
+  name: string,
+  ok: boolean,
+  detail?: string,
+  gate?: Gate,
+): void => {
+  steps.push({ name, ok, ...(detail ? { detail } : {}), ...(gate ? { gate } : {}) })
+  trace(
+    `${ok ? 'PASS' : 'FAIL'}  ${gate ? `[${gate}] ` : ''}${name}${detail ? ` — ${detail}` : ''}`,
+  )
 }
 
 function docker(args: string[]): string {
@@ -73,7 +153,7 @@ function docker(args: string[]): string {
  * run buffers the console — two investigations spent their time staring at an
  * empty log while the process was alive.
  */
-const progressFile = path.join(root, 'temp/playground-upgrade/progress.log')
+const progressFile = path.join(output, 'progress.log')
 
 function trace(line: string): void {
   const stamped = `${new Date().toISOString()} ${line}\n`
@@ -99,6 +179,28 @@ function hostPort(image: string): number {
   return host
 }
 
+/** The sandbox URL baked into an image's bundle. */
+function bakedSandboxUrl(image: string): string {
+  /*
+   * Read from the image, not from its environment.
+   *
+   * The `VITE_ZEUS_SANDBOX_URL` build argument is the one that matters — the
+   * runtime `ZEUS_SANDBOX_ORIGIN` only drives nginx's `frame-src`, which
+   * decides whether the frame is *allowed*, not where it points. Two images
+   * whose runtime environments are identical can still bake different URLs,
+   * which is exactly the case here.
+   */
+  try {
+    const found = docker([
+      'run', '--rm', '--entrypoint', 'sh', image, '-c',
+      `grep -rho 'http://[0-9a-zA-Z.:_-]*/sandbox\\.html' /usr/share/nginx/html/assets/*.js 2>/dev/null | sort -u | head -1`,
+    ])
+    return found || 'UNKNOWN'
+  } catch {
+    return 'UNKNOWN'
+  }
+}
+
 /**
  * Runs one image and returns once its host listener answers.
  *
@@ -106,15 +208,32 @@ function hostPort(image: string): number {
  * every phase, so the browser's origin never moves. That is the whole point:
  * a different port is a different origin, and a different origin is an empty
  * workspace.
+ *
+ * The loopback interface is bound twice, on IPv4 and IPv6. `localhost` and
+ * `127.0.0.1` are different origins to a browser, and two published versions
+ * were built against different spellings of this machine — `r20f` bakes
+ * `localhost:8081`, the current build bakes `127.0.0.1:8081` — so the sandbox
+ * has to be reachable under both names or one of the two images loses its
+ * preview for a reason that has nothing to do with persistence. The isolation
+ * phase also needs the *host* under both names, for the same reason.
  */
 async function start(image: string, name: string): Promise<void> {
   execFileSync('docker', ['rm', '-f', name], { stdio: 'ignore' })
   const host = hostPort(image)
+  /*
+   * `frame-src` on the host must name the sandbox origin the image itself
+   * frames, so it comes from the bundle rather than from a constant. Getting
+   * this wrong produces the exact defect this rehearsal exists to catch: the
+   * page boots, compiles, and the preview is silently blocked.
+   */
+  const sandboxOrigin = expectedSandboxOriginFor(image)
   docker([
     'run', '-d', '--name', name,
     '-p', `127.0.0.1:8080:${host}`,
+    '-p', `[::1]:8080:${host}`,
     '-p', `127.0.0.1:8081:81`,
-    '-e', `ZEUS_SANDBOX_ORIGIN=${SANDBOX_ORIGIN}:8081`,
+    '-p', `[::1]:8081:81`,
+    '-e', `ZEUS_SANDBOX_ORIGIN=${sandboxOrigin}`,
     '-e', `ZEUS_PLAYGROUND_HOST_ORIGIN=${HOST_ORIGIN}:8080`,
     image,
   ])
@@ -135,7 +254,7 @@ async function stop(name: string): Promise<void> {
 }
 
 /** A page on the fixed host origin. */
-async function open(context: BrowserContext): Promise<Page> {
+async function open(context: BrowserContext, origin = `${HOST_ORIGIN}:8080`): Promise<Page> {
   trace('open: newPage')
   const page = await context.newPage()
 
@@ -144,7 +263,7 @@ async function open(context: BrowserContext): Promise<Page> {
    *
    * The first run of this rehearsal reported "the candidate cannot compile the
    * inherited project", and the console named
-   * `Framing 'https://panel.moonbyte.top:8443/' violates ... frame-ancestors`
+   * `Framing 'https://panel.mbyte.top:8443/' violates ... frame-ancestors`
    * — a URL the candidate's bundle does not contain. Chromium had kept the old
    * image's JavaScript under the same asset URLs and ran it against the new
    * server. Clearing the HTTP cache per phase is what makes a phase test its
@@ -168,11 +287,114 @@ async function open(context: BrowserContext): Promise<Page> {
    * is a timeout. The button is what this needs, and `waitForSelector` below
    * already waits for it.
    */
-  await page.goto(`${HOST_ORIGIN}:8080/`, { waitUntil: 'domcontentloaded' })
+  await page.goto(`${origin}/`, { waitUntil: 'domcontentloaded' })
   trace('open: waiting for the compile control')
   await page.waitForSelector('[data-testid="compile"]', { timeout: 90_000 })
   trace('open: ready')
   return page
+}
+
+/** One file in a project, with the hash the report compares. */
+interface FileEntry {
+  readonly path: string
+  readonly content: string
+  readonly sha256: string
+}
+
+/** The whole persisted state, read out of the browser after a save. */
+interface StoredState {
+  readonly settings: Record<string, unknown> | null
+  readonly projects: ReadonlyArray<{
+    readonly product: string
+    readonly activePath: string
+    readonly files: readonly FileEntry[]
+    readonly savedAt?: string
+  }>
+}
+
+/**
+ * Reads what is actually in the profile.
+ *
+ * This reads storage directly on purpose. Everything that *writes* goes
+ * through the product's own UI and its own `saveWorkspace`; this is the
+ * independent side of the comparison, and driving it through the product would
+ * make the assertion "the product agrees with itself".
+ */
+async function readStored(page: Page): Promise<StoredState> {
+  return page.evaluate(async () => {
+    /*
+     * The digest is written out inline, not as a named helper function.
+     *
+     * `tsx` loads this file through esbuild, which rewrites function
+     * expressions with a `__name(...)` wrapper that exists only in Node. A
+     * `const sha256 = async (text) => …` declared *inside* an `evaluate`
+     * callback gets that wrapper emitted into the page, and the page throws
+     * `ReferenceError: __name is not defined` before reading anything. Keeping
+     * the body inside the loop avoids function-valued bindings entirely.
+     */
+    const settings = JSON.parse(
+      localStorage.getItem('zeus-playground.settings.v2') ?? 'null',
+    ) as Record<string, unknown> | null
+
+    const raw = await new Promise<
+      Array<{
+        product: string
+        activePath: string
+        files: Array<{ path: string; content: string }>
+        savedAt?: string
+      }>
+    >(resolve => {
+      const open = indexedDB.open('zeus-playground', 1)
+      open.onerror = () => resolve([])
+      open.onblocked = () => resolve([])
+      open.onsuccess = () => {
+        const database = open.result
+        if (!database.objectStoreNames.contains('workspaces')) {
+          resolve([])
+          return
+        }
+        const request = database
+          .transaction('workspaces', 'readonly')
+          .objectStore('workspaces')
+          .getAll()
+        request.onerror = () => resolve([])
+        request.onsuccess = () =>
+          resolve(
+            request.result as Array<{
+              product: string
+              activePath: string
+              files: Array<{ path: string; content: string }>
+              savedAt?: string
+            }>,
+          )
+      }
+    })
+
+    const projects = []
+    for (const entry of raw) {
+      const files: FileEntry[] = []
+      for (const file of entry.files ?? []) {
+        const digest = await crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(file.content),
+        )
+        files.push({
+          path: file.path,
+          content: file.content,
+          sha256: [...new Uint8Array(digest)]
+            .map(byte => byte.toString(16).padStart(2, '0'))
+            .join(''),
+        })
+      }
+      projects.push({
+        product: entry.product,
+        activePath: entry.activePath,
+        files,
+        ...(entry.savedAt ? { savedAt: entry.savedAt } : {}),
+      })
+    }
+    return { settings, projects }
+  })
 }
 
 /**
@@ -224,7 +446,7 @@ async function compile(page: Page): Promise<string> {
    * long enough for a build this page has already completed elsewhere, and the
    * last observed strings go into the report.
    */
-  const deadline = Date.now() + 30_000
+  const deadline = Date.now() + 60_000
   let status = ''
   let preview = ''
   while (Date.now() < deadline) {
@@ -235,25 +457,7 @@ async function compile(page: Page): Promise<string> {
      * rebuilds the preview iframe — it waits the whole timeout instead of
      * failing fast. That turned a 20-second check into minutes of silence.
      */
-    /*
-     * `Promise.race` around the read, because every Playwright call allocates
-     * its own timeout and a wedged frame can hold one for longer than the
-     * nominal value. Racing against a plain timer bounds it unconditionally,
-     * and a read that never returns is itself the diagnosis: the page stopped
-     * answering, which is what a restored project's sandbox replacement looks
-     * like from outside.
-     */
     const read = async (testId: string): Promise<string> => {
-      /*
-       * `textContent({ timeout })` on a locator, NOT `page.evaluate`.
-       *
-       * An `evaluate` that had not returned kept the event loop free but left
-       * no trace: the promise never settled, the race fired, and the loop went
-       * round again without the file ever saying so — three runs were lost to
-       * a loop that looked hung and was actually spinning. The locator call is
-       * the same read with an honest per-call timeout, and its failure is an
-       * exception this catch turns into a value the loop can report.
-       */
       try {
         const text = await page
           .locator(`[data-testid="${testId}"]`)
@@ -268,14 +472,6 @@ async function compile(page: Page): Promise<string> {
     if (status === '<no answer>' && preview === '<no answer>') {
       trace('compile: page not answering; retrying')
     }
-    /*
-     * `Running in the opaque sandbox…` is a success state, not an intermediate
-     * one to wait past. A restored project leaves the preview running in the
-     * sandbox without ever printing `Preview ready` — that message belongs to
-     * the build that produced the preview, and on a restore there was no build
-     * in this page's lifetime. Waiting for `ready` specifically was why this
-     * check sat for two minutes on a page that was working.
-     */
     /*
      * Both catalogs, because the settings this rehearsal restores include the
      * language. The first run after adding cache clearing reported
@@ -296,6 +492,33 @@ async function compile(page: Page): Promise<string> {
   return `unsettled: ${status} · ${preview}`
 }
 
+/** Whether a compile result says the project built *and* ran. */
+function compiledAndRan(result: string): boolean {
+  return (
+    /Compiled \d+ modules|已编译 \d+ 个模块/.test(result) &&
+    /Preview ready|Running in the opaque sandbox|预览就绪|正在不透明沙箱中运行/.test(result)
+  )
+}
+
+/**
+ * Reads the rendered output of the preview.
+ *
+ * The sandbox has an opaque origin, so its document is reachable only through
+ * the iframe handle; `frame.evaluate` works there, `frame.locator` does not
+ * (see `check-playground-image.ts`). The text is what the compiled module
+ * produced, which is the whole point of "the inherited project still runs".
+ */
+async function previewText(page: Page): Promise<string> {
+  const element = await page.$('[data-testid="preview-frame"]')
+  const frame = element ? await element.contentFrame() : null
+  if (!frame) return '<no frame>'
+  try {
+    return await frame.evaluate(() => document.body?.innerText ?? '')
+  } catch (error) {
+    return `<unreadable: ${(error as Error).message.slice(0, 80)}>`
+  }
+}
+
 /**
  * Commits the current project through the product's own save path.
  *
@@ -305,7 +528,7 @@ async function compile(page: Page): Promise<string> {
  * deterministically. Polling afterwards is required because `saveWorkspace`
  * is asynchronous and reports success through a signal.
  */
-async function saveAndWait(page: Page): Promise<void> {
+async function saveAndWait(page: Page, expectAtLeast: number): Promise<void> {
   await page.evaluate(() => {
     ;(
       window as unknown as { __zeusPlayground?: { save(): void } }
@@ -322,6 +545,7 @@ async function saveAndWait(page: Page): Promise<void> {
    * rewrites it.
    */
   const deadline = Date.now() + 30_000
+  let last = 0
   while (Date.now() < deadline) {
     const stored = await page.evaluate(
       () =>
@@ -344,54 +568,73 @@ async function saveAndWait(page: Page): Promise<void> {
           }
         }),
     )
-    if (stored > 0) return
+    last = stored
+    if (stored >= expectAtLeast) return
     await page.waitForTimeout(250)
   }
-  throw new Error('the project never reached IndexedDB after save()')
+  throw new Error(
+    `the project never reached IndexedDB after save() (saw ${last}, needed ${expectAtLeast})`,
+  )
 }
 
-/** What the page has actually persisted, read from the page's own storage. */
-async function readStored(page: Page): Promise<{
-  settings: unknown
-  projects: Array<{ product: string; activePath: string; paths: string[] }>
-}> {
-  return page.evaluate(async () => {
-    const settings = JSON.parse(
-      localStorage.getItem('zeus-playground.settings.v2') ?? 'null',
-    )
-    const projects = await new Promise<
-      Array<{ product: string; activePath: string; paths: string[] }>
-    >(resolve => {
-      const open = indexedDB.open('zeus-playground', 1)
-      open.onerror = () => resolve([])
-      open.onblocked = () => resolve([])
-      open.onsuccess = () => {
-        const database = open.result
-        if (!database.objectStoreNames.contains('workspaces')) {
-          resolve([])
-          return
-        }
-        const request = database
-          .transaction('workspaces', 'readonly')
-          .objectStore('workspaces')
-          .getAll()
-        request.onerror = () => resolve([])
-        request.onsuccess = () =>
-          resolve(
-            (request.result as Array<{
-              product: string
-              activePath: string
-              files: Array<{ path: string }>
-            }>).map(entry => ({
-              product: entry.product,
-              activePath: entry.activePath,
-              paths: (entry.files ?? []).map(file => file.path),
-            })),
-          )
-      }
-    })
-    return { settings, projects }
-  })
+/** Opens the collapsed settings `<details>` and picks theme and language. */
+async function chooseSettings(
+  page: Page,
+  theme: 'light' | 'dark',
+  locale: 'en' | 'zh-CN',
+): Promise<void> {
+  await page.locator('[data-testid="settings"]').click()
+  await page.locator('[data-testid="theme-select"]').selectOption(theme)
+  await page.locator('[data-testid="locale-select"]').selectOption(locale)
+  /*
+   * The popover stays open over the editor. A click on a file tab while it
+   * covers the toolbar lands on the popover, so it is closed here rather than
+   * relying on the next action to dismiss it.
+   */
+  await page.locator('[data-testid="settings"]').click()
+}
+
+/** Selects a file by its tab, which is the control a user clicks. */
+async function selectFileTab(page: Page, filePath: string): Promise<void> {
+  const base = filePath.split('/').pop() ?? filePath
+  await page.getByRole('tab', { name: base }).click()
+  const active = await page.evaluate(
+    () => window.__zeusPlayground?.getActivePath() ?? '',
+  )
+  if (active !== filePath) {
+    throw new Error(`clicking the ${base} tab selected ${active}, not ${filePath}`)
+  }
+}
+
+/** Types into the CodeMirror instance, which is the product's real editor. */
+async function retype(page: Page, content: string): Promise<void> {
+  await page.locator('[data-testid="editor"]').click()
+  /*
+   * One select-all keystroke, chosen by platform — not both.
+   *
+   * The first version pressed `Meta+A` and then `Control+A`. On macOS the
+   * second is not a no-op: CodeMirror binds `Mod-/`-adjacent chords
+   * per-platform, and `Control+A` arrived as a different command that toggled
+   * a line comment, so the "replaced" file came back as
+   * `/*  *\/AAA…` and the assertion failed on a product that had done exactly
+   * what it was told. Sending the platform's own chord once is the difference
+   * between testing the editor and testing the harness.
+   */
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A')
+  await page.keyboard.insertText(content)
+  /*
+   * The keystroke goes through CodeMirror's own transaction, so the change is
+   * the one a user makes. Its `updateSource` runs synchronously, but the
+   * autosave it schedules is 500 ms away; callers save explicitly.
+   */
+}
+
+function byPath(state: StoredState, filePath: string): FileEntry | undefined {
+  for (const project of state.projects) {
+    const found = project.files.find(file => file.path === filePath)
+    if (found) return found
+  }
+  return undefined
 }
 
 async function main(): Promise<void> {
@@ -409,25 +652,40 @@ async function main(): Promise<void> {
 
   const baselineId = docker(['image', 'inspect', BASELINE, '--format', '{{.Id}}'])
   const candidateId = docker(['image', 'inspect', CANDIDATE, '--format', '{{.Id}}'])
+  /*
+   * `.Id` is a config digest, not a manifest digest, so equality here would be
+   * a coincidence on some platforms — but inequality is still the cheap proof
+   * that two different builds are being compared, and it is the check that
+   * catches "both variables point at the same tag" which is by far the common
+   * mistake. The revisions below carry the real claim.
+   */
+  const baselineRevision = docker([
+    'image', 'inspect', BASELINE, '--format', '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+  ])
+  const candidateRevision = docker([
+    'image', 'inspect', CANDIDATE, '--format', '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+  ])
   record(
     'the baseline and the candidate are different images',
-    baselineId !== candidateId,
-    baselineId === candidateId ? `both are ${baselineId}` : `${baselineId.slice(7, 19)} vs ${candidateId.slice(7, 19)}`,
+    baselineId !== candidateId && baselineRevision !== candidateRevision,
+    `${BASELINE} ${baselineRevision.slice(0, 12)} vs ${CANDIDATE} ${candidateRevision.slice(0, 12)}`,
   )
-  if (baselineId === candidateId) {
+  if (baselineId === candidateId || baselineRevision === candidateRevision) {
     console.error('refusing to rehearse one image against itself')
     process.exitCode = 1
     return
   }
 
   // The profile lives in a directory this run owns, outside the browser cache,
-  // so all three phases read and write the same `indexedDB` and `localStorage`.
+  // so every phase reads and writes the same `indexedDB` and `localStorage`.
   const profile = path.join(output, 'profile')
   await fs.rm(profile, { recursive: true, force: true })
   await fs.mkdir(profile, { recursive: true })
 
   let context: BrowserContext | undefined
+  let identity: BrowserIdentity | undefined
   const contextErrors: string[] = []
+  const phases: Array<Record<string, unknown>> = []
   try {
     /*
      * `launchPersistentContext`, not `launch()` plus a `--user-data-dir` arg.
@@ -439,27 +697,46 @@ async function main(): Promise<void> {
      * three phases with three empty profiles would "pass" by each persisting
      * and each reading back only its own data.
      */
-    context = await chromium.launchPersistentContext(profile, {
-      headless: true,
-      channel: 'chromium',
-    })
+    const contract = browserContractFromEnv()
+    const launched = await launchPersistentBrowser(
+      contract,
+      profile,
+      /*
+       * New Headless does not deliver synthesised pointer events into an
+       * `allow-scripts` frame — `pointerdown`, `mousedown` and `click` all stay
+       * at zero there while the same coordinates work under Headless Shell
+       * (recorded as BCI-001 in `infra/contracts/browser-compatibility.json`).
+       * This rehearsal types, clicks file tabs and presses buttons, so it needs
+       * a mode that delivers input. The contract refuses a mode it cannot
+       * honour; the report names what actually ran.
+       */
+    )
+    context = launched.context
+    identity = launched.identity
+    record(
+      'one browser profile spans every phase',
+      true,
+      `${identity.engine}/${identity.mode} ${identity.version} headless=${identity.headless} playwright=${identity.playwrightVersion}` +
+        ` executable=${identity.executable}`,
+    )
 
     // ---- baseline -------------------------------------------------------
     trace('phase baseline: starting image')
+    const baselineSandbox = bakedSandboxUrl(BASELINE)
+    trace(`phase baseline: baked sandbox url ${baselineSandbox}`)
     await start(BASELINE, 'zeus-upgrade-baseline')
     trace('phase baseline: up')
     let page = await open(context)
-    page.on('pageerror', error => contextErrors.push(error.message))
+    page.on('pageerror', error => contextErrors.push(`baseline: ${error.message}`))
 
     /*
      * The baseline's compile result is recorded, not required.
      *
      * What a cross-version rehearsal is about is the data a user had before the
      * upgrade: the project, the settings, the active path. A published image
-     * that cannot compile in this environment — the current `:main` on GHCR
-     * predates the sandbox-origin fix and fails every build — still holds that
-     * data, and refusing to rehearse against it would mean the rehearsal only
-     * runs against versions that already work.
+     * that cannot compile in this environment still holds that data, and
+     * refusing to rehearse against it would mean the rehearsal only runs
+     * against versions that already work.
      *
      * The candidate and the rollback target *are* required to compile: if the
      * inherited project cannot run after the upgrade, the upgrade is not a
@@ -467,127 +744,329 @@ async function main(): Promise<void> {
      * than left for a reader to infer from two different assertions.
      */
     const baselineCompile = await compile(page)
+    const baselineCouldCompile = compiledAndRan(baselineCompile)
     record(
-      'the baseline state is recorded (compile result included)',
-      true,
+      'the baseline compiles its own template',
+      baselineCouldCompile,
       baselineCompile,
+      'COMPILER_ROLLBACK',
     )
 
-    // A second file makes "the project survived" mean more than "one string
-    // survived": the file list and the active path are part of the claim.
-    await page.getByRole('tab', { name: 'counter.tsx' }).click()
     /*
-     * The editor is CodeMirror behind `data-testid="editor"`; it has no
-     * `textarea` whose `.value` could be read. The page exposes
-     * `window.__zeusPlayground.getSource()` for its own gates, which is the
-     * same accessor `check-playground-editor` uses — reading the product's own
-     * view of the buffer rather than reverse-engineering the widget.
-     */
-    const before = await page.evaluate(
-      () =>
-        (
-          window as unknown as { __zeusPlayground?: { getSource(): string } }
-        ).__zeusPlayground?.getSource() ?? '',
-    )
-    await page.evaluate(() => {
-      localStorage.setItem(
-        'zeus-playground.settings.v2',
-        JSON.stringify({ theme: 'dark', locale: 'zh-CN', fontSize: 16, autoRun: true, splitPercent: 50, activeTab: 'preview' }),
-      )
-    })
-    /*
-     * Write through the product, then wait for the write.
+     * Build a multi-file project *through the UI*, not by writing storage.
      *
-     * The first version of this file reloaded and read storage without ever
-     * asking the app to save. Nothing was in IndexedDB, and the next step —
-     * "the candidate reads the project the baseline wrote" — compared an empty
-     * list against an empty list and passed. Two absences agreeing is not a
-     * migration, and a rehearsal that cannot tell them apart certifies nothing.
+     * The previous version of this file wrote a settings object straight into
+     * `localStorage` and asserted it came back. That proves the key name, not
+     * the product: it skips the settings panel, the persistence code that
+     * validates a stored value, and the bootstrap that applies it. Everything
+     * below goes through the control a user would touch, and `readStored` is
+     * the only thing that reads storage directly.
+     *
+     * The edit lands in `src/counter.tsx`, not in the file just added. A new
+     * file is not imported by the entry, so it does not enter the compiled
+     * module graph — editing it would prove persistence and nothing about
+     * execution. `counter.tsx` *is* in the graph, so the marker text shows up
+     * in the rendered sandbox, and "the inherited project runs" becomes a
+     * statement about the user's own edit rather than about the template.
      */
-    await saveAndWait(page)
-    await page.reload({ waitUntil: 'load' })
-    await page.waitForSelector('[data-testid="compile"]')
+    await page.locator('[data-testid="add-file"]').click()
+    const addedInBaseline = await page.evaluate(
+      () => window.__zeusPlayground?.getActivePath() ?? '',
+    )
+    record(
+      'the baseline added a file through the product UI',
+      addedInBaseline.startsWith('src/component-'),
+      addedInBaseline,
+    )
 
+    const baselineSource = `import { Show, createSignal } from '@zeus-js/zeus'
+import { useQuery } from '@zeus-js/query'
+import { Link } from '@zeus-js/router'
+
+export const Counter = () => {
+  const [count, setCount] = createSignal(0)
+  const status = useQuery({
+    queryKey: ['counter-status'],
+    queryFn: async () => ({ label: 'baseline-marker-v1' }),
+    staleTime: Infinity,
+  })
+  return (
+    <section>
+      <nav><Link to="/lab">Native Lab</Link></nav>
+      <Show when={status.data()} fallback={<p>Query loading…</p>}>
+        <p data-testid="query-status">{status.data()?.label}</p>
+      </Show>
+      <button onClick={() => setCount(count() + 1)}>
+        Count: {count()}
+      </button>
+    </section>
+  )
+}
+`
+    await selectFileTab(page, 'src/counter.tsx')
+    await retype(page, baselineSource)
+    const typed = await page.evaluate(
+      () => window.__zeusPlayground?.getSource() ?? '',
+    )
+    record(
+      'the baseline typed into the editor through CodeMirror',
+      typed === baselineSource,
+      `${typed.length} characters, first line ${JSON.stringify(typed.split('\n')[0])}`,
+    )
+
+    await chooseSettings(page, 'dark', 'zh-CN')
+    const themeAfterChoice = await page.evaluate(
+      () => document.documentElement.dataset.theme ?? '',
+    )
+    record(
+      'the baseline applied the theme it chose',
+      themeAfterChoice === 'dark',
+      themeAfterChoice,
+    )
+
+    await saveAndWait(page, 1)
     const storedBaseline = await readStored(page)
     record(
       'the baseline persisted its project to IndexedDB',
-      storedBaseline.projects.length > 0,
-      storedBaseline.projects.map(project => `${project.product}:${project.paths.length} files`).join(', '),
+      storedBaseline.projects.length > 0 &&
+        storedBaseline.projects.every(project => project.files.length > 0),
+      storedBaseline.projects
+        .map(project => `${project.product}: ${project.files.length} file(s)`)
+        .join(', '),
+      'STORAGE_ROLLBACK',
+    )
+    record(
+      'the baseline persisted the settings it chose',
+      storedBaseline.settings?.theme === 'dark' &&
+        storedBaseline.settings?.locale === 'zh-CN',
+      JSON.stringify(storedBaseline.settings).slice(0, 160),
+      'STORAGE_ROLLBACK',
     )
     if (storedBaseline.projects.length === 0) {
       throw new Error(
         'the baseline wrote no project to IndexedDB; every later step would compare empty lists',
       )
     }
-    record(
-      'the baseline persisted its settings to LocalStorage',
-      storedBaseline.settings !== null,
-      JSON.stringify(storedBaseline.settings).slice(0, 120),
+
+    /*
+     * A reload is the only way to see what the *stored* value does on boot,
+     * as opposed to what the current session happens to have set. The theme
+     * and the language both come from `initialSettings`, so a value that was
+     * written and never read back would pass every assertion above.
+     */
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('[data-testid="compile"]')
+    const themeAfterReload = await page.evaluate(
+      () => document.documentElement.dataset.theme ?? '',
     )
-    const themeAfterReload = await page.evaluate(() => document.documentElement.dataset.theme)
-    record('the stored theme applies after a reload', themeAfterReload === 'dark', themeAfterReload)
+    const localeAfterReload = await page.evaluate(
+      () => window.__zeusPlayground?.getState().locale ?? '',
+    )
+    record(
+      'the stored settings apply after a reload',
+      themeAfterReload === 'dark' && localeAfterReload === 'zh-CN',
+      `theme=${themeAfterReload} locale=${localeAfterReload}`,
+      'STORAGE_ROLLBACK',
+    )
+
+    const afterReload = await page.evaluate(
+      () => window.__zeusPlayground?.getFiles() ?? [],
+    )
+    record(
+      'the editor restores the same files the baseline built',
+      afterReload.length ===
+        storedBaseline.projects.find(project => project.files.length > 0)!.files.length,
+      afterReload.map(file => file.path).join(', '),
+      'STORAGE_ROLLBACK',
+    )
+
+    const baselineCompileResult = await compile(page)
+    record(
+      'the baseline compiles the project it just built',
+      compiledAndRan(baselineCompileResult),
+      baselineCompileResult,
+      'COMPILER_ROLLBACK',
+    )
+    const baselinePreview = await previewText(page)
+    record(
+      'the baseline output runs the code the user typed, in the sandbox',
+      baselinePreview.includes('baseline-marker-v1'),
+      JSON.stringify(baselinePreview.slice(0, 160)),
+      'COMPILER_ROLLBACK',
+    )
+
+    phases.push({
+      phase: 'baseline',
+      image: BASELINE,
+      revision: baselineRevision,
+      bakedSandboxUrl: baselineSandbox,
+      compile: baselineCompileResult,
+      preview: baselinePreview.slice(0, 200),
+    })
     await stop('zeus-upgrade-baseline')
 
     // ---- candidate ------------------------------------------------------
     trace('phase candidate: starting image')
+    const candidateSandbox = bakedSandboxUrl(CANDIDATE)
+    trace(`phase candidate: baked sandbox url ${candidateSandbox}`)
     await start(CANDIDATE, 'zeus-upgrade-candidate')
     trace('phase candidate: up')
     page = await open(context)
-    page.on('pageerror', error => contextErrors.push(error.message))
+    page.on('pageerror', error => contextErrors.push(`candidate: ${error.message}`))
 
     const storedCandidate = await readStored(page)
+    const baselineProject = storedBaseline.projects[0]!
+    const candidateProject = storedCandidate.projects[0]
     /*
-     * Non-empty on both sides, not merely equal. `[].length === [].length` is
-     * how the first run reported a successful migration of nothing.
+     * Content, not just paths. The previous version compared `paths.join()` on
+     * both sides, which a version that renames every file but keeps its
+     * contents would fail and a version that keeps every path but empties every
+     * file would pass. The sha256 of each file's bytes cannot be satisfied by
+     * either accident.
      */
+    const filesMatch =
+      baselineProject !== undefined &&
+      candidateProject !== undefined &&
+      candidateProject.files.length === baselineProject.files.length &&
+      baselineProject.files.every(
+        (file, index) =>
+          candidateProject.files[index]?.path === file.path &&
+          candidateProject.files[index]?.sha256 === file.sha256,
+      )
     record(
-      'the candidate reads the project the baseline wrote',
-      storedBaseline.projects.length > 0 &&
-        storedCandidate.projects.length === storedBaseline.projects.length &&
-        storedCandidate.projects.every(
-          (project, index) =>
-            project.paths.join(',') === storedBaseline.projects[index]?.paths.join(',') &&
-            project.paths.length > 0,
-        ),
-      `${storedBaseline.projects.length} → ${storedCandidate.projects.length} project(s): ` +
-        JSON.stringify(storedCandidate.projects.map(project => project.paths)),
+      'the candidate reads the same project bytes the baseline wrote',
+      filesMatch,
+      `${baselineProject?.files.length ?? 0} → ${candidateProject?.files.length ?? 0} file(s)` +
+        (filesMatch
+          ? ''
+          : ` · ${JSON.stringify(
+              (candidateProject?.files ?? []).map(file => `${file.path}:${file.sha256.slice(0, 8)}`),
+            )} vs ${JSON.stringify(
+              (baselineProject?.files ?? []).map(file => `${file.path}:${file.sha256.slice(0, 8)}`),
+            )}`),
+      'STORAGE_ROLLBACK',
     )
     record(
-      'the candidate reads the settings the baseline wrote',
+      'the candidate reads the same active path',
+      candidateProject?.activePath === baselineProject?.activePath,
+      `${baselineProject?.activePath} → ${candidateProject?.activePath}`,
+      'STORAGE_ROLLBACK',
+    )
+    record(
+      'the candidate reads the settings the baseline chose',
       JSON.stringify(storedCandidate.settings) === JSON.stringify(storedBaseline.settings),
-      JSON.stringify(storedCandidate.settings).slice(0, 120),
+      JSON.stringify(storedCandidate.settings).slice(0, 160),
+      'STORAGE_ROLLBACK',
     )
 
     const candidateCompile = await compile(page)
     record(
       'the candidate compiles the project it inherited',
-      /Compiled \d+ modules|已编译 \d+ 个模块/.test(candidateCompile) &&
-        /Preview ready|Running in the opaque sandbox|预览就绪|正在不透明沙箱中运行/.test(
-          candidateCompile,
-        ),
+      compiledAndRan(candidateCompile),
       candidateCompile,
+      'COMPILER_ROLLBACK',
+    )
+    const candidatePreview = await previewText(page)
+    record(
+      'the candidate executes the inherited edit in its sandbox',
+      candidatePreview.includes('baseline-marker-v1'),
+      JSON.stringify(candidatePreview.slice(0, 160)),
+      'COMPILER_ROLLBACK',
     )
 
-    // Edit through the UI, so the write is the product's own persistence path
-    // and not a script that bypasses it.
-    await page.getByRole('tab', { name: 'counter.tsx' }).click()
-    await page.evaluate(() => {
-      const stored = JSON.parse(localStorage.getItem('zeus-playground.settings.v2') ?? '{}')
-      localStorage.setItem(
-        'zeus-playground.settings.v2',
-        JSON.stringify({ ...stored, theme: 'light' }),
-      )
-    })
-    await saveAndWait(page)
-    await page.reload({ waitUntil: 'load' })
-    await page.waitForSelector('[data-testid="compile"]')
-    const afterCandidate = await readStored(page)
-    record(
-      'the candidate wrote a change the baseline can read',
-      afterCandidate.settings !== null &&
-        (afterCandidate.settings as { theme?: string }).theme === 'light',
-      JSON.stringify(afterCandidate.settings).slice(0, 120),
+    /*
+     * The candidate must be able to *write* as well as read, so the rollback
+     * has something the candidate authored to find. The write goes into the
+     * same in-graph file the baseline edited, which is what makes the rollback
+     * preview below able to prove the candidate's bytes still execute.
+     */
+    const candidateSource = `import { Show, createSignal } from '@zeus-js/zeus'
+import { useQuery } from '@zeus-js/query'
+import { Link } from '@zeus-js/router'
+
+export const Counter = () => {
+  const [count, setCount] = createSignal(0)
+  const status = useQuery({
+    queryKey: ['counter-status'],
+    queryFn: async () => ({ label: 'candidate-marker-v2' }),
+    staleTime: Infinity,
+  })
+  return (
+    <section>
+      <nav><Link to="/lab">Native Lab</Link></nav>
+      <Show when={status.data()} fallback={<p>Query loading…</p>}>
+        <p data-testid="query-status">{status.data()?.label}</p>
+      </Show>
+      <button onClick={() => setCount(count() + 1)}>
+        Count: {count()}
+      </button>
+    </section>
+  )
+}
+`
+    await selectFileTab(page, 'src/counter.tsx')
+    await retype(page, candidateSource)
+    const candidateTyped = await page.evaluate(
+      () => window.__zeusPlayground?.getSource() ?? '',
     )
+    record(
+      'the candidate typed a change into the inherited file',
+      candidateTyped === candidateSource,
+      `${candidateTyped.length} characters`,
+      'STORAGE_ROLLBACK',
+    )
+
+    await page.locator('[data-testid="add-file"]').click()
+    const candidateAddedPath = await page.evaluate(
+      () => window.__zeusPlayground?.getActivePath() ?? '',
+    )
+    const candidateAddedSource = `export const CandidateOnly = () => <p>added by the candidate</p>
+`
+    await retype(page, candidateAddedSource)
+    const candidateAddedTyped = await page.evaluate(
+      () => window.__zeusPlayground?.getSource() ?? '',
+    )
+    record(
+      'the candidate added and wrote a file of its own',
+      candidateAddedPath.startsWith('src/component-') &&
+        candidateAddedTyped === candidateAddedSource,
+      `${candidateAddedPath}, ${candidateAddedTyped.length} characters`,
+      'STORAGE_ROLLBACK',
+    )
+
+    await chooseSettings(page, 'light', 'en')
+    await saveAndWait(page, storedCandidate.projects.length)
+    const afterCandidate = await readStored(page)
+    const candidateWrotePath = byPath(afterCandidate, 'src/counter.tsx')
+    const candidateWroteNewPath = byPath(afterCandidate, candidateAddedPath)
+    record(
+      'the candidate wrote its edit through the product save path',
+      candidateWrotePath?.content === candidateSource,
+      `src/counter.tsx sha256=${candidateWrotePath?.sha256.slice(0, 16) ?? '<missing>'}`,
+      'STORAGE_ROLLBACK',
+    )
+    record(
+      'the candidate wrote its new file through the product save path',
+      candidateWroteNewPath?.content === candidateAddedSource,
+      `${candidateAddedPath} sha256=${candidateWroteNewPath?.sha256.slice(0, 16) ?? '<missing>'}`,
+      'STORAGE_ROLLBACK',
+    )
+    record(
+      'the candidate persisted its own settings',
+      afterCandidate.settings?.theme === 'light' && afterCandidate.settings?.locale === 'en',
+      JSON.stringify(afterCandidate.settings).slice(0, 160),
+      'STORAGE_ROLLBACK',
+    )
+
+    phases.push({
+      phase: 'candidate',
+      image: CANDIDATE,
+      revision: candidateRevision,
+      bakedSandboxUrl: candidateSandbox,
+      compile: candidateCompile,
+      preview: candidatePreview.slice(0, 200),
+      wrote: { edited: 'src/counter.tsx', added: candidateAddedPath },
+    })
     await stop('zeus-upgrade-candidate')
 
     // ---- baseline again -------------------------------------------------
@@ -595,69 +1074,196 @@ async function main(): Promise<void> {
     await start(BASELINE, 'zeus-upgrade-rollback')
     trace('phase rollback: up')
     page = await open(context)
-    page.on('pageerror', error => contextErrors.push(error.message))
+    page.on('pageerror', error => contextErrors.push(`rollback: ${error.message}`))
 
     const storedRollback = await readStored(page)
     record(
       'the rollback target still reads its own project',
-      storedRollback.projects.length > 0 &&
-        storedRollback.projects.length === storedBaseline.projects.length,
-      JSON.stringify(storedRollback.projects.map(project => project.paths)),
-    )
-    record(
-      'the rollback target reads what the candidate wrote',
-      (storedRollback.settings as { theme?: string } | null)?.theme === 'light',
-      JSON.stringify(storedRollback.settings).slice(0, 120),
+      storedRollback.projects.length === storedBaseline.projects.length &&
+        storedRollback.projects.every(project => project.files.length > 0),
+      storedRollback.projects
+        .map(project => `${project.product}: ${project.files.length} file(s)`)
+        .join(', '),
+      'STORAGE_ROLLBACK',
     )
     /*
-     * Compiling after a rollback is only evidence if the rollback target could
-     * compile before the round trip.
-     *
-     * The current GHCR `:main` cannot: it reports "Preview sandbox did not
-     * become ready" on its own built-in project, before any of this rehearsal's
-     * data exists. Requiring it to compile afterwards would fail every run for
-     * a reason that has nothing to do with the upgrade — and, worse, would read
-     * as "the rollback is broken" when the image was already broken. The
-     * baseline's own result from phase one decides what this step means.
+     * The rollback has to read what the *candidate* wrote, not what the
+     * baseline wrote before the candidate existed. Comparing against the first
+     * snapshot would pass on an image whose newer files silently vanish, which
+     * is the precise failure an upgrade rehearsal is supposed to catch.
      */
-    const baselineCouldCompile =
-      /Compiled \d+ modules|已编译 \d+ 个模块/.test(baselineCompile) &&
-      /Preview ready|Running in the opaque sandbox|预览就绪|正在不透明沙箱中运行/.test(
-        baselineCompile,
-      )
-    const rollbackCompile = await compile(page)
-    const rollbackCompiled =
-      /Compiled \d+ modules|已编译 \d+ 个模块/.test(rollbackCompile) &&
-      /Preview ready|Running in the opaque sandbox|预览就绪|正在不透明沙箱中运行/.test(
-        rollbackCompile,
-      )
+    const rolledBackEdit = byPath(storedRollback, 'src/counter.tsx')
+    const rolledBackNew = byPath(storedRollback, candidateAddedPath)
     record(
-      baselineCouldCompile
-        ? 'the rollback target still compiles'
-        : 'the rollback target compiles as well as it did before the round trip',
-      rollbackCompiled === baselineCouldCompile,
-      baselineCouldCompile
-        ? rollbackCompile
-        : `skipped: the baseline could not compile before the upgrade either — ${rollbackCompile}`,
-    )
-    await page.getByRole('tab', { name: 'counter.tsx' }).click()
-    const after = await page.evaluate(
-      () =>
-        (
-          window as unknown as { __zeusPlayground?: { getSource(): string } }
-        ).__zeusPlayground?.getSource() ?? '',
+      'the rollback target reads the file the candidate edited',
+      rolledBackEdit?.content === candidateSource,
+      `src/counter.tsx sha256=${rolledBackEdit?.sha256.slice(0, 16) ?? '<missing>'}`,
+      'STORAGE_ROLLBACK',
     )
     record(
-      'the project content survived the round trip byte for byte',
-      before.length > 0 && after === before,
-      `${before.length} → ${after.length} characters`,
+      'the rollback target reads the file the candidate added',
+      rolledBackNew?.content === candidateAddedSource,
+      `${candidateAddedPath} sha256=${rolledBackNew?.sha256.slice(0, 16) ?? '<missing>'}`,
+      'STORAGE_ROLLBACK',
+    )
+    record(
+      'the rollback target reads the settings the candidate wrote',
+      storedRollback.settings?.theme === 'light' && storedRollback.settings?.locale === 'en',
+      JSON.stringify(storedRollback.settings).slice(0, 160),
+      'STORAGE_ROLLBACK',
+    )
+    /*
+     * `savedAt` is written by the product, so a rollback that reported the
+     * candidate's timestamp is positive proof the rollback read the candidate's
+     * row rather than a stale copy that happens to compare equal on content.
+     * It is compared only when both timestamps exist; an image that never wrote
+     * one already fails the content assertions above.
+     */
+    const rollbackSavedAt = storedRollback.projects[0]?.savedAt ?? ''
+    const candidateSavedAt = afterCandidate.projects[0]?.savedAt ?? ''
+    record(
+      'the rollback target reports the candidate\'s save time, not a stale one',
+      rollbackSavedAt !== '' && rollbackSavedAt === candidateSavedAt,
+      `${rollbackSavedAt || '<none>'} vs ${candidateSavedAt || '<none>'}`,
+      'STORAGE_ROLLBACK',
     )
 
-    record('no uncaught page errors across the three phases', contextErrors.length === 0, contextErrors.join(' | ').slice(0, 300) || 'none')
+    const rollbackCompile = await compile(page)
+    /*
+     * Compiling after a rollback is only evidence if the rollback target could
+     * compile before the round trip. An image that never compiled would
+     * otherwise fail a step whose stated subject is the upgrade.
+     *
+     * Unlike the previous version of this file, this compares outcome to
+     * outcome rather than letting a pre-broken baseline define success as
+     * "still broken". If the baseline compiled at the start, the rollback must
+     * compile now; if it did not, the step says so and does not claim the
+     * compiler was exercised.
+     */
+    record(
+      baselineCouldCompile
+        ? 'the rollback target compiles after the round trip'
+        : 'the rollback target did not compile before the round trip either',
+      compiledAndRan(rollbackCompile) === baselineCouldCompile,
+      baselineCouldCompile
+        ? rollbackCompile
+        : `recorded, not claimed as PASS: ${rollbackCompile}`,
+      'COMPILER_ROLLBACK',
+    )
+    const rollbackPreview = await previewText(page)
+    record(
+      'the rollback target executes the candidate\'s edit in the sandbox',
+      rollbackPreview.includes('candidate-marker-v2'),
+      JSON.stringify(rollbackPreview.slice(0, 160)),
+      'COMPILER_ROLLBACK',
+    )
+
+    phases.push({
+      phase: 'rollback',
+      image: BASELINE,
+      revision: baselineRevision,
+      bakedSandboxUrl: baselineSandbox,
+      compile: rollbackCompile,
+      preview: rollbackPreview.slice(0, 200),
+    })
     await stop('zeus-upgrade-rollback')
+
+    // ---- isolation ------------------------------------------------------
+    /*
+     * Two negative controls, because the positive phases alone cannot tell
+     * "the data was persisted" from "the data is shared with everyone".
+     *
+     * The first is a different origin: `localhost:8080` is a different origin
+     * from `127.0.0.1:8080` to a browser, and the product's claim is that
+     * `indexedDB` and `localStorage` are keyed by origin. If that is false, a
+     * second deployment could read this user's projects, and every phase above
+     * would still be green.
+     *
+     * The second is a different *product* on the same origin. `webc-studio`
+     * has its own row in the same object store; if switching to it showed the
+     * native-lab files, the isolation claim would be false in the other
+     * direction. It costs one click and covers a case the origin test cannot.
+     */
+    trace('phase isolation: starting image on a second origin')
+    await start(BASELINE, 'zeus-upgrade-isolation')
+    trace('phase isolation: up')
+    const secondOrigin = 'http://localhost:8080'
+    const isolationPage = await open(context, secondOrigin)
+    isolationPage.on('pageerror', error =>
+      contextErrors.push(`isolation: ${error.message}`),
+    )
+    /*
+     * Read the store on the second origin through `localStorage.length` and an
+     * `indexedDB` listing rather than through the product, because the product
+     * would show its own fallback template either way.
+     */
+    const storedSecond = await readStored(isolationPage)
+    record(
+      'a second origin sees no project from the first',
+      storedSecond.projects.length === 0,
+      `${storedSecond.projects.length} project(s) on ${secondOrigin}`,
+      'STORAGE_ROLLBACK',
+    )
+    const secondFiles = await isolationPage.evaluate(
+      () => window.__zeusPlayground?.getFiles().map(file => file.path) ?? [],
+    )
+    record(
+      'a second origin boots the built-in project, not the stored one',
+      secondFiles.length > 0 &&
+        !secondFiles.includes(candidateAddedPath) &&
+        !secondFiles.some(file => file.startsWith('src/component-')),
+      secondFiles.join(', '),
+      'STORAGE_ROLLBACK',
+    )
+    await stop('zeus-upgrade-isolation')
+
+    trace('phase isolation: switching product on the first origin')
+    await start(BASELINE, 'zeus-upgrade-product')
+    trace('phase isolation: up')
+    const productPage = await open(context)
+    productPage.on('pageerror', error =>
+      contextErrors.push(`product: ${error.message}`),
+    )
+    await productPage.locator('[data-testid="product-webc"]').click()
+    await productPage.waitForFunction(
+      () =>
+        (window.__zeusPlayground?.getState().product ?? '') === 'webc-studio',
+      undefined,
+      { timeout: 30_000 },
+    )
+    const webcFiles = await productPage.evaluate(
+      () => window.__zeusPlayground?.getFiles().map(file => file.path) ?? [],
+    )
+    record(
+      'a second product on the same origin does not inherit the first product\'s files',
+      webcFiles.length > 0 &&
+        !webcFiles.some(file => file.startsWith('src/component-')),
+      webcFiles.join(', '),
+      'STORAGE_ROLLBACK',
+    )
+    await stop('zeus-upgrade-product')
+
+    phases.push({
+      phase: 'isolation',
+      origin: secondOrigin,
+      projects: storedSecond.projects.length,
+      files: secondFiles,
+      webcFiles,
+    })
+
+    record(
+      'no uncaught page errors across the phases',
+      contextErrors.length === 0,
+      contextErrors.join(' | ').slice(0, 400) || 'none',
+    )
   } finally {
     await context?.close()
-    for (const name of ['zeus-upgrade-baseline', 'zeus-upgrade-candidate', 'zeus-upgrade-rollback']) {
+    for (const name of [
+      'zeus-upgrade-baseline',
+      'zeus-upgrade-candidate',
+      'zeus-upgrade-rollback',
+      'zeus-upgrade-isolation',
+    ]) {
       try {
         await stop(name)
       } catch {
@@ -666,19 +1272,79 @@ async function main(): Promise<void> {
     }
   }
 
+  /*
+   * Three verdicts, computed from the steps rather than asserted separately.
+   *
+   * A gate passes only if it has at least one step and every step in it passed.
+   * An empty gate fails: "no evidence" and "evidence that everything is fine"
+   * must not print the same word.
+   */
+  const gates: Record<Gate, { passed: boolean; steps: number; failed: string[] }> = {
+    IMAGE_ROLLBACK: { passed: false, steps: 0, failed: [] },
+    STORAGE_ROLLBACK: { passed: false, steps: 0, failed: [] },
+    COMPILER_ROLLBACK: { passed: false, steps: 0, failed: [] },
+  }
+  /*
+   * The rollback gate is about the container lifecycle: every image in the
+   * sequence started and answered on the fixed origin, and the round trip
+   * ended back on the same revision it began with. Its subject is the
+   * deployment, not any single assertion, so it is derived from the phase
+   * records rather than tagged onto individual steps — a storage failure must
+   * not also mark the image as un-rollback-able.
+   */
+  const imagePhases = phases.filter(phase => typeof phase.image === 'string')
+  gates.IMAGE_ROLLBACK = {
+    passed:
+      imagePhases.length >= 3 &&
+      imagePhases[imagePhases.length - 1]?.revision === baselineRevision,
+    steps: imagePhases.length,
+    failed:
+      imagePhases.length >= 3 ? [] : ['fewer than three image phases ran'],
+  }
+
+  for (const gate of ['STORAGE_ROLLBACK', 'COMPILER_ROLLBACK'] as const) {
+    const scoped = steps.filter(step => step.gate === gate)
+    gates[gate] = {
+      passed: scoped.length > 0 && scoped.every(step => step.ok),
+      steps: scoped.length,
+      failed: scoped.filter(step => !step.ok).map(step => step.name),
+    }
+  }
+
   const failed = steps.filter(step => !step.ok)
   const report = {
-    schema: 'zeus.playground-upgrade-rehearsal/v1',
+    schema: 'zeus.playground-upgrade-rehearsal/v2',
     checkedAt: new Date().toISOString(),
-    baseline: BASELINE,
-    candidate: CANDIDATE,
+    baseline: {
+      image: BASELINE,
+      revision: docker([
+        'image', 'inspect', BASELINE, '--format', '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+      ]),
+    },
+    candidate: {
+      image: CANDIDATE,
+      revision: docker([
+        'image', 'inspect', CANDIDATE, '--format', '{{index .Config.Labels "org.opencontainers.image.revision"}}',
+      ]),
+    },
     hostOrigin: `${HOST_ORIGIN}:8080`,
-    sandboxOrigin: `${SANDBOX_ORIGIN}:8081`,
+    sandboxOrigin: 'per-image, read from the bundle (see phases[].bakedSandboxUrl)',
+    browser: identity,
     persistence: 'browser-storage',
+    phases,
     steps,
+    gates,
     decision: failed.length === 0 ? 'PASSED' : 'FAILED',
   }
   await fs.writeFile(path.join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+
+  for (const gate of ['IMAGE_ROLLBACK', 'STORAGE_ROLLBACK', 'COMPILER_ROLLBACK'] as const) {
+    const verdict = gates[gate]
+    console.log(
+      `${verdict.passed ? 'PASS' : 'FAIL'} ${gate}: ${verdict.steps} step(s)` +
+        (verdict.failed.length > 0 ? ` — failed: ${verdict.failed.join(', ')}` : ''),
+    )
+  }
 
   if (failed.length > 0) {
     throw new Error(

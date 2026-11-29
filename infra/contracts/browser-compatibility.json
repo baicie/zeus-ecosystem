@@ -1,0 +1,32 @@
+{
+  "schema": "zeus.browser-compatibility/v1",
+  "updatedAt": "2026-11-29",
+  "policy": "A mode-specific failure is recorded here with its exact scope. It never converts a FAIL into a PASS: the layer that needs the failing mode runs in a mode that works, and the failing mode keeps its own probe so the record stays accurate.",
+  "issues": [
+    {
+      "id": "BCI-001",
+      "engine": "chromium",
+      "mode": "new-headless",
+      "scenario": "real pointer input into a cross-origin iframe carrying sandbox=\"allow-scripts\"",
+      "verdict": "ENVIRONMENT_BLOCKED",
+      "playwrightVersion": "1.65.1 and 1.57.0",
+      "browserVersion": "159.0.8154.6 (playwright build)",
+      "reproduction": "page.mouse.click at the button's page coordinates inside the sandbox frame; pointerdown/mousedown/click all stay 0. Same page, same coordinates, same readiness: headless-shell delivers all three.",
+      "notTheCause": [
+        "the product: an in-frame btn.click() updates the signal and the DOM in both modes",
+        "layout or overlay: elementsFromPoint returns the button first, no scroll, iframe fully in view",
+        "coordinates: boundingBox and frame-local rects were both measured and converted explicitly",
+        "iframe attributes: sandbox alone, sandbox+referrerpolicy, sandbox+title, sandbox+data-testid all pass in isolation",
+        "the native minimal reproduction: plain DOM, no Zeus/Vite/Signal, single frame, passes in new-headless"
+      ],
+      "whyNotProductBug": "The product's event handler, signal and DOM update are proven correct by a click dispatched inside the same frame in the same browser. What fails is the browser delivering a pointer event into that frame.",
+      "affectedUserBrowsers": "UNKNOWN — not observed in a headed browser or in Google Chrome; only observed under Playwright's new-headless automation mode",
+      "mitigation": "Product gates run Chromium Headless Shell (ZEUS_PLAYGROUND_CHANNEL=shell, the default). Security gates keep new-headless, where input delivery is irrelevant and the CSP/opaque-origin assertions are the point.",
+      "reviewBefore": "Re-test when the Playwright Chromium build changes or when a headed run becomes available in CI. If a headed browser also fails, this is escalated to a product compatibility defect (P0).",
+      "evidencePaths": [
+        "apps/playground/scripts/checks/browser-launch.ts",
+        "apps/playground/scripts/checks/check-playground-image.ts"
+      ]
+    }
+  ]
+}

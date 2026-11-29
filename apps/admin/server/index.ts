@@ -102,11 +102,30 @@ export async function startAdminServer(
   const host = options.host ?? process.env.ZEUS_ADMIN_HOST ?? '127.0.0.1'
   const port = options.port ?? Number(process.env.PORT ?? 8787)
   const origins = options.allowedOrigins ?? allowedOriginsFromEnvironment()
+  /*
+   * `ZEUS_ADMIN_STATIC_DIR` first, then the bundled layout, then the source
+   * layout.
+   *
+   * The Dockerfile bundles this file to `/app/server.mjs` and copies the SPA
+   * to `/app/dist`, so the correct resolution is `./dist` — not `../dist`.
+   * The `../dist` form is right only when running from source
+   * (`server/index.ts` beside `dist/`), which is the development layout. Both
+   * were tried in order, and the bundle matched neither: `import.meta.dirname`
+   * is `/app` at runtime, so `../dist` resolved to `/dist`, `staticDir` became
+   * undefined, and every non-API request fell through to the authenticated
+   * JSON handler. The SPA then returned 401 to an anonymous visitor and 404 to
+   * a signed-in one — a deployable image that could never serve its own UI.
+   *
+   * The explicit environment variable is the escape hatch for any layout that
+   * is neither of these, because guessing a third path would be guessing.
+   */
+  const candidates = [
+    process.env.ZEUS_ADMIN_STATIC_DIR,
+    path.resolve(import.meta.dirname, 'dist'),
+    path.resolve(import.meta.dirname, '../dist'),
+  ].filter((value): value is string => typeof value === 'string' && value !== '')
   const staticDir =
-    options.staticDir ??
-    (existsSync(path.resolve(import.meta.dirname, '../dist'))
-      ? path.resolve(import.meta.dirname, '../dist')
-      : undefined)
+    options.staticDir ?? candidates.find(candidate => existsSync(candidate))
   const admin = createAdminServer({
     database,
     allowedOrigins: origins,

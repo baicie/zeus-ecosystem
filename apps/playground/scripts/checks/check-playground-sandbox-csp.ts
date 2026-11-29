@@ -39,6 +39,7 @@ import path from 'node:path'
 import { chromium, type Browser } from '@playwright/test'
 
 import type { Server } from 'node:http'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const nginxConf = path.join(
@@ -308,7 +309,7 @@ async function main(): Promise<void> {
   }
   await fs.writeFile(
     path.join(output, 'report.json'),
-    `${JSON.stringify(report, null, 2)}\n`,
+    `${JSON.stringify(withGateIdentity(root, report), null, 2)}\n`,
   )
 
   for (const check of checks) {

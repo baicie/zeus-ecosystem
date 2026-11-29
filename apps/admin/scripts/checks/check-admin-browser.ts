@@ -32,8 +32,10 @@ import process from 'node:process'
 import { chromium, firefox, webkit, type Browser, type BrowserContext, type Page } from '@playwright/test'
 
 import { ADMIN, freePort, startAdminServer, VIEWER, type AdminServer } from './support/server'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const APP = path.resolve(import.meta.dirname, '../..')
+const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')
 const ARTIFACTS = path.join(APP, 'temp/admin-browser')
 
 const ENGINES = { chromium, firefox, webkit } as const
@@ -579,7 +581,7 @@ async function main(): Promise<void> {
     passed: results.length > 0 && results.every(entry => entry.passed),
   }
 
-  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(withGateIdentity(REPO_ROOT_FOR_IDENTITY, report), null, 2)}\n`)
 
   for (const entry of results) {
     console.log(`${entry.passed ? 'PASS' : 'FAIL'}  [${entry.engine}] ${entry.scenario}${entry.detail ? ` — ${entry.detail}` : ''}`)

@@ -50,6 +50,7 @@ import path from 'node:path'
 import type { Browser, Page } from '@playwright/test'
 
 import { browserContractFromEnv, launchBrowser } from './browser-launch'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const output = path.join(root, 'temp/playground-image')
@@ -300,7 +301,7 @@ async function main(): Promise<void> {
     }
     await fs.writeFile(
       path.join(output, 'report.json'),
-      `${JSON.stringify(report, null, 2)}\n`,
+      `${JSON.stringify(withGateIdentity(root, report), null, 2)}\n`,
     )
 
     for (const check of checks) {

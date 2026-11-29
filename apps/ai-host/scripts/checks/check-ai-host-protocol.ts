@@ -25,8 +25,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const APP = path.resolve(import.meta.dirname, '../..')
+const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')
 const ARTIFACTS = path.join(APP, 'temp/ai-host-protocol')
 
 interface Check {
@@ -393,7 +395,7 @@ async function main(): Promise<void> {
     passed: checks.length > 0 && checks.every(entry => entry.passed),
   }
 
-  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+  fs.writeFileSync(path.join(ARTIFACTS, 'report.json'), `${JSON.stringify(withGateIdentity(REPO_ROOT_FOR_IDENTITY, report), null, 2)}\n`)
 
   console.log(`\n${checks.filter(c => c.passed).length}/${checks.length} host protocol checks`)
 

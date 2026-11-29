@@ -730,6 +730,14 @@ export function buildCandidate(root, options = {}) {
       present: Boolean(report),
       passed: report ? gate.verdict(report) : false,
       count: report ? gate.count(report) : 0,
+      /*
+       * Checked against the candidate like every other gate.
+       *
+       * These were hard-coded `NOT_CHECKED`, which meant a Playground report
+       * from any commit counted. That is the same hole the commit filter closed
+       * for the other seven and left open for these four.
+       */
+      commitVerdict: report ? reportMatchesCandidate(report, identity) : 'NO_REPORT',
     }
   })
   const playgroundUpgrade = playgroundUpgradeVerdicts(root)
@@ -750,13 +758,21 @@ export function buildCandidate(root, options = {}) {
       count: report.count,
       commitVerdict: verdict,
     })),
-    ...playgroundResults.map(entry => ({ ...entry, commitVerdict: 'NOT_CHECKED' })),
+    ...playgroundResults,
   ].filter(
     entry =>
       !entry.present ||
       !entry.passed ||
       entry.count < entry.floor ||
-      entry.commitVerdict === 'STALE',
+      /*
+       * Three ways a report can be about something other than this candidate.
+       *
+       * `STALE` names another commit. `UNSTAMPED` names none, so it could be
+       * from anywhere — "probably this one" is how a stale pass becomes this
+       * candidate's evidence. `NO_REPORT` is already covered by `!present`.
+       */
+      entry.commitVerdict === 'STALE' ||
+      entry.commitVerdict === 'UNSTAMPED',
   )
 
   /*
@@ -811,6 +827,9 @@ export function buildCandidate(root, options = {}) {
                 ? `${entry.name}: no report`
                 : entry.commitVerdict === 'STALE'
                   ? `${entry.name}: the report is from another commit, not this candidate`
+                  : entry.commitVerdict === 'UNSTAMPED'
+                    ? `${entry.name}: the report records no commit, so it cannot be shown to be this candidate's`
+
                   : !entry.passed
                     ? `${entry.name}: did not pass${entry.detail ? ` (${entry.detail})` : ''}`
                     : `${entry.name}: ${entry.count} checks, floor ${entry.floor}`,
@@ -944,8 +963,35 @@ export function buildCandidate(root, options = {}) {
      */
     const reports = readReports(root, schema)
       .concat(family === 'playground-upgrade' ? readReports(root, 'zeus.playground-upgrade-rehearsal/v2') : [])
-    const passing = newestPassingForUnit(reports, unit)
-    const real = passing ? isRealCrossVersion(passing) : { real: false, reason: 'no passing rehearsal for this unit' }
+    /*
+     * The newest passing rehearsal *for this candidate*, or nothing.
+     *
+     * `newestPassingForUnit` asked only for the unit and `passed: true`, so a
+     * rehearsal of an earlier tree could satisfy today's candidate. The filter
+     * below asks for the same three things as the gate reports — right unit,
+     * passed, and stamped with this commit — and `no passing rehearsal for this
+     * candidate` is the honest answer when one of them is missing.
+     *
+     * A rehearsal with no commit at all is not offered as a fallback. A
+     * cross-version rehearsal is precisely a claim about two specific builds;
+     * one that cannot say which tree it ran is not evidence for any candidate.
+     */
+    const candidatesForUnit = reports.filter(
+      report => rehearsalUnit(report) === unit && report.passed === true,
+    )
+    const stamped = candidatesForUnit.filter(
+      report => reportMatchesCandidate(report, identity) === 'MATCHES',
+    )
+    const passing = stamped[0]
+    const real = passing
+      ? isRealCrossVersion(passing)
+      : {
+          real: false,
+          reason:
+            candidatesForUnit.length === 0
+              ? 'no passing rehearsal for this unit'
+              : `no passing rehearsal stamped with this candidate's commit (${candidatesForUnit.length} rehearsal(s) for other trees)`,
+        }
     return { unit, passing, real }
   })
 

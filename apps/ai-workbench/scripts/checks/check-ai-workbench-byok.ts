@@ -19,6 +19,7 @@ import { startAiHost } from '../../../ai-host/src/server'
 import { ENGINES, executableFor, requireBrowsers } from './support/browsers'
 import { startMockGateway } from './support/mock-gateway'
 import { expectSingleComposer, selectMode } from './support/workbench-ui'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 /*
  * The app root, not the repository root.
@@ -38,6 +39,7 @@ import { expectSingleComposer, selectMode } from './support/workbench-ui'
  * `apps/vite.config.ts`.
  */
 const root = path.resolve(import.meta.dirname, '../..')
+const REPO_ROOT_FOR_IDENTITY = path.resolve(root, '../..')
 const outDir = path.join(root, 'temp/ai-workbench-byok')
 
 const HOST_TOKEN = 'workbench-token-0123456789'
@@ -488,7 +490,7 @@ async function main(): Promise<void> {
    */
   const report = { results, absentEngines: absent, passed }
   const reportFile = path.join(outDir, 'report.json')
-  writeFileSync(reportFile, `${JSON.stringify(report, null, 2)}\n`)
+  writeFileSync(reportFile, `${JSON.stringify(withGateIdentity(REPO_ROOT_FOR_IDENTITY, report), null, 2)}\n`)
   console.log(JSON.stringify(report, null, 2))
   if (!passed) throw new Error('BYOK gate failed')
 }

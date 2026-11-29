@@ -23,6 +23,7 @@ import { createServer } from 'vite'
 
 import { startMockGateway } from './support/mock-gateway'
 import { selectMode } from './support/workbench-ui'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 /*
  * The app root, not the repository root.
@@ -42,6 +43,7 @@ import { selectMode } from './support/workbench-ui'
  * `apps/vite.config.ts`.
  */
 const root = path.resolve(import.meta.dirname, '../..')
+const REPO_ROOT_FOR_IDENTITY = path.resolve(root, '../..')
 const outDir = path.join(root, 'temp/ai-workbench-csp')
 const GATEWAY_KEY = 'mock-key-0123456789'
 const PASSPHRASE = 'correct horse battery staple'
@@ -281,7 +283,7 @@ async function main(): Promise<void> {
     mkdirSync(outDir, { recursive: true })
     writeFileSync(
       path.join(outDir, 'report.json'),
-      `${JSON.stringify(report, null, 2)}\n`,
+      `${JSON.stringify(withGateIdentity(REPO_ROOT_FOR_IDENTITY, report), null, 2)}\n`,
     )
     console.log(JSON.stringify(report, null, 2))
   } finally {

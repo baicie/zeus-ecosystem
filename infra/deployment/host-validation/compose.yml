@@ -10,11 +10,33 @@ services:
     ports:
       - '${ZEUS_PLAYGROUND_BIND:-127.0.0.1}:${ZEUS_PLAYGROUND_HOST_PORT:-8080}:80'
       - '${ZEUS_PLAYGROUND_BIND:-127.0.0.1}:${ZEUS_PLAYGROUND_SANDBOX_PORT:-8081}:81'
+    environment:
+      # The two origins are runtime inputs, not build constants.
+      #
+      # `nginx.conf` interpolates ZEUS_PLAYGROUND_HOST_ORIGIN into the sandbox
+      # `frame-ancestors` and ZEUS_SANDBOX_ORIGIN into the host `frame-src`.
+      # Started without them the template resolves them empty, `:81` falls back
+      # to the host server block, and the isolation the split exists for is
+      # silently absent — the frame loads and every check that reads headers
+      # passes. `:?` makes a missing value a startup failure instead.
+      ZEUS_PLAYGROUND_HOST_ORIGIN: ${ZEUS_PLAYGROUND_HOST_ORIGIN:?set ZEUS_PLAYGROUND_HOST_ORIGIN to the trusted origin, e.g. https://playground.example.com}
+      ZEUS_SANDBOX_ORIGIN: ${ZEUS_SANDBOX_ORIGIN:?set ZEUS_SANDBOX_ORIGIN to the sandbox origin, e.g. https://panel.example.com}
     read_only: true
     tmpfs:
       - /var/cache/nginx
       - /var/run
       - /tmp
+      # The nginx entrypoint runs `envsubst` over
+      # `/etc/nginx/templates/*.template` at start and writes the result into
+      # `/etc/nginx/conf.d/`. With a read-only root that write fails and the
+      # container exits before serving anything:
+      #
+      #   can't create /etc/nginx/conf.d/default.conf: Read-only file system
+      #
+      # A tmpfs here keeps the root read-only while giving the entrypoint the
+      # one directory it must write. Dropping `read_only` instead would trade a
+      # real protection for an unrelated convenience.
+      - /etc/nginx/conf.d
     security_opt:
       - no-new-privileges:true
     mem_limit: ${ZEUS_PLAYGROUND_MEM:-256m}
@@ -72,6 +94,62 @@ services:
       - no-new-privileges:true
     mem_limit: ${ZEUS_AI_WORKBENCH_MEM:-128m}
     cpus: ${ZEUS_AI_WORKBENCH_CPUS:-0.25}
+    logging:
+      driver: json-file
+      options: { max-size: '10m', max-file: '3' }
+    restart: unless-stopped
+
+  # The third deployment unit.
+  #
+  # `products.json` declares four products in three units, and this file
+  # carried only the AI unit and the Playground. A topology that names four
+  # products while its execution entry can start three is a plan nobody can
+  # apply: the missing one is discovered at cutover.
+  #
+  # Admin is independent of the AI unit and carries its own database, so it
+  # moves on its own. The volume is the database: a rollback that restores the
+  # previous image without the volume meets a newer schema, which is why the
+  # transaction backs the file up rather than counting on the image.
+  admin:
+    image: ${ZEUS_ADMIN_IMAGE:?set ZEUS_ADMIN_IMAGE to image@sha256:...}
+    container_name: ${ZEUS_ADMIN_CONTAINER:-zeus-host-validation-admin}
+    ports:
+      - '${ZEUS_ADMIN_BIND:-127.0.0.1}:${ZEUS_ADMIN_PORT:-8082}:8787'
+    environment:
+      ZEUS_ADMIN_HOST: 0.0.0.0
+      ZEUS_ADMIN_DATA_DIR: /data
+      ZEUS_ADMIN_DB: /data/admin.sqlite
+      ZEUS_ADMIN_ORIGIN: ${ZEUS_ADMIN_ORIGIN:?set ZEUS_ADMIN_ORIGIN to the origin users reach, e.g. https://admin.example.com}
+      # The server refuses to start without a password rather than running an
+      # admin surface with a default credential. `:?` here makes a missing
+      # value a compose error, which names the variable; without it the
+      # container restarts forever and the reason lives only in its logs.
+      ZEUS_ADMIN_PASSWORD: ${ZEUS_ADMIN_PASSWORD:?set ZEUS_ADMIN_PASSWORD for the bootstrap administrator}
+      ZEUS_ADMIN_EMAIL: ${ZEUS_ADMIN_EMAIL:-admin@example.test}
+      ZEUS_ADMIN_BOOTSTRAP: ${ZEUS_ADMIN_BOOTSTRAP:-true}
+    volumes:
+      - ${ZEUS_ADMIN_DATA_DIR:-./.data/admin}:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${ZEUS_ADMIN_MEM:-256m}
+    cpus: ${ZEUS_ADMIN_CPUS:-0.50}
+    healthcheck:
+      # `node`, not `wget`: the image is a slim Node build with no curl or
+      # wget, so a probe that shells out to either reports unhealthy forever
+      # on a server that is answering. The probe must use what the image
+      # actually ships.
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
     logging:
       driver: json-file
       options: { max-size: '10m', max-file: '3' }

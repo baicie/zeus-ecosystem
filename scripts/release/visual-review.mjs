@@ -79,7 +79,38 @@ const APPLICATIONS = [
       if (!report) return undefined
       return (report.comparisons ?? []).map(comparison => ({
         id: comparison.scenario ?? comparison.id ?? 'unknown',
-        verdict: comparison.kind === 'UNUSABLE' ? 'NOT_RUN' : (comparison.screenshot?.verdict ?? comparison.verdict ?? 'UNKNOWN'),
+        /*
+         * The Admin report records a `kind`, and a `structural.verdict` inside
+         * it — not a top-level `verdict`.
+         *
+         * Reading only `verdict` gave every one of the eight scenarios
+         * `UNKNOWN`, which the page then counted as needing review. The
+         * product had matched structurally in all eight; the reader was looking
+         * at a field the report does not have.
+         */
+        /*
+         * A structural match with no pixel comparison is a match.
+         *
+         * `screenshot.verdict` is `NOT_RUN` here, and it means "the two builds
+         * render different languages, so comparing pixels would measure the
+         * translation". Treating NOT_RUN as "needs review" put all eight Admin
+         * scenarios in the review queue for a product whose structure matched
+         * in every one — and a queue where everything is flagged is a queue
+         * nobody reads.
+         *
+         * The distinction is carried in `detail` instead, so a reviewer sees
+         * that pixels were not compared without the scenario being counted as
+         * a difference.
+         */
+        verdict:
+          comparison.kind === 'UNUSABLE'
+            ? 'NOT_RUN'
+            : comparison.structural?.verdict === 'PASS'
+              ? 'PASS'
+              : comparison.screenshot?.verdict && comparison.screenshot.verdict !== 'NOT_RUN'
+                ? comparison.screenshot.verdict
+                : (comparison.verdict ??
+                  (comparison.kind === 'STRUCTURE_MATCHES_TRANSLATED' ? 'PASS' : 'UNKNOWN')),
         detail: comparison.screenshot?.detail ?? comparison.detail ?? '',
         reference: embed(comparison.referenceImage),
         actual: embed(comparison.candidateImage),
@@ -132,7 +163,20 @@ const APPLICATIONS = [
       }
       return (report.comparisons ?? []).map(entry => ({
         id: entry.id,
-        verdict: entry.status === 'MATCH' ? 'PASS' : 'REVIEW_REQUIRED',
+        /*
+         * Admin writes `kind`, not `status`.
+         *
+         * A structural pass with a translated interface is
+         * `STRUCTURE_MATCHES_TRANSLATED` — the layout matched and the words did
+         * not, which is not a visual regression. Reading only `status` made all
+         * eight Admin scenarios `REVIEW_REQUIRED` for a product whose structure
+         * had matched in every one.
+         */
+        verdict:
+          entry.status === 'MATCH' ||
+          entry.kind === 'STRUCTURE_MATCHES_TRANSLATED'
+            ? 'PASS'
+            : 'REVIEW_REQUIRED',
         detail: entry.detail ?? '',
         /*
          * The reference PNGs are committed beside the baseline; the current

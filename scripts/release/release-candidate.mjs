@@ -48,6 +48,8 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
+import { approvalApplies, readApproval } from './design-approval.mjs'
+
 const FULL_SHA = /^[0-9a-f]{40}$/
 
 /** The dimensions a candidate is judged on, in the order a reader needs them. */
@@ -420,6 +422,11 @@ function readImageDigests(root) {
     if (value?.imageId) out[product] = value.imageId
   }
   return out
+}
+
+/** sha256 of a buffer, in the `sha256:<hex>` form the approval records. */
+function sha256OfFileString(buffer) {
+  return `sha256:${createHash('sha256').update(buffer).digest('hex')}`
 }
 
 function dimension(name, verdict, detail, evidence = undefined) {
@@ -907,16 +914,41 @@ export function buildCandidate(root, options = {}) {
   }
 
   /* ---- design review ------------------------------------------------- */
-  const reviewed = visualBaselines?.approvalStatus === 'APPROVED'
+  /*
+   * One candidate-level record, not three per-product strings.
+   *
+   * `visualBaselines.approvalStatus` was the Admin baseline's own field, so an
+   * approval of Admin's screenshots — from whenever it was written — decided
+   * the dimension for all three products. The record read here is bound to the
+   * candidate and to the digest of the report it was made against; a re-run on
+   * a moved tree changes both, and the old approval stops applying.
+   */
+  const approval = readApproval(root)
+  const visualReportFile = join(root, 'apps/playground/temp/playground-visual/report.json')
+  const visualReportSha256 = existsSync(visualReportFile) ? sha256OfFileString(readFileSync(visualReportFile)) : undefined
+  const approvalVerdict = visualReportSha256
+    ? approvalApplies({ approval, candidateId: identity.candidateId, visualReportSha256 })
+    : { applies: false, reason: 'no visual report to approve' }
 
+  const rejected = (approval?.products ?? []).filter(product => product.decision === 'REJECTED')
   dimensions.push(
-    reviewed
-      ? dimension('design-review', 'PASS', `approved: ${visualBaselines.approvalNote ?? 'see baseline'}`)
-      : dimension(
+    rejected.length > 0
+      ? dimension(
           'design-review',
           'BLOCKED',
-          'only a person can approve a visual difference; the baseline records no approval',
-        ),
+          `${rejected.map(product => product.productId).join(', ')} rejected by ${approval.approvedBy}`,
+        )
+      : approvalVerdict.applies
+        ? dimension(
+            'design-review',
+            'PASS',
+            `approved by ${approval.approvedBy} at ${approval.approvedAt} (${approval.decisionReference})`,
+          )
+        : dimension(
+            'design-review',
+            'BLOCKED',
+            `only a person can approve a visual difference; ${approvalVerdict.reason}`,
+          ),
   )
 
   /* ---- cross-version ------------------------------------------------- */

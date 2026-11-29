@@ -65,6 +65,16 @@ import {
   validateDeploymentManifest,
 } from './deployment/acceptance.mjs'
 import { collectArtifactFiles, computeArtifactDigest } from './deployment/build-info.mjs'
+import {
+  advanceJournal,
+  isMutatingPhase,
+  isTerminalPhase,
+  listJournals,
+  readBackupsManifest,
+  readPreviousState,
+  sha256FileOrUndefined,
+  transactionDirectory,
+} from './deployment/journal.mjs'
 import { readLayout, validateLayout } from './deployment/layout.mjs'
 import {
   assertCredentialSeparation,
@@ -986,67 +996,313 @@ async function stageProduction(values) {
  */
 async function stageRecover(values) {
   const stateDir = resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state'))
-  const reports = join(stateDir, 'reports')
-  if (!existsSync(reports)) return fail(`${reports} does not exist; there is nothing to recover`)
 
-  const latest = values.report
-    ? resolve(values.report)
-    : execFileSync('sh', ['-c', `ls -t ${JSON.stringify(reports)}/*.json 2>/dev/null | head -1`], {
-        encoding: 'utf8',
-      }).trim()
-  if (!latest || !existsSync(latest)) return fail('no transaction report found to recover from')
+  /*
+   * Recovery reads the **journal**, not the newest report.
+   *
+   * A report describes a deployment that finished — PASS, FAILED, ROLLED_BACK.
+   * Rolling one back undoes work nobody asked to undo, and it is the opposite
+   * of what "recover" means. The journal is written *before* each mutating
+   * step precisely so that a process killed mid-transaction leaves a record
+   * that says where it had got to.
+   *
+   * That distinction is the whole point of this function. The previous version
+   * took `ls -t reports/*.json | head -1` and rolled back the newest completed
+   * deployment.
+   */
+  const journals = listJournals(stateDir)
+  if (journals.length === 0) {
+    return fail(
+      `${stateDir} has no deployment journal; there is nothing an interrupted transaction left behind`,
+    )
+  }
 
-  const report = JSON.parse(readFileSync(latest, 'utf8'))
-  if (!report.deployId) return fail(`${latest} is not a transaction report`)
+  const wanted = values['deploy-id']
+  const unfinished = journals.filter(
+    journal => !isTerminalPhase(journal.phase) && journal.phase !== 'ROLLED_BACK',
+  )
 
-  const out = resolve(values.out ?? join(defaultOutput('recover'), report.deployId))
+  if (wanted) {
+    const journal = journals.find(entry => entry.deployId === wanted)
+    if (!journal) return fail(`no journal for deploy id ${JSON.stringify(wanted)} in ${stateDir}`)
+    if (isTerminalPhase(journal.phase)) {
+      console.log(`NOTHING_TO_RECOVER: ${wanted} is ${journal.phase}`)
+      return { decision: 'NOTHING_TO_RECOVER', journal }
+    }
+    return recoverFromJournal({ journal, stateDir, values })
+  }
+
+  if (unfinished.length === 0) {
+    /*
+     * Zero unfinished journals is a result, not an error. Reporting it as a
+     * failure would make "everything is fine" look like "recovery is broken",
+     * and an operator who sees that on every healthy host stops running it.
+     */
+    console.log(
+      `NOTHING_TO_RECOVER: ${journals.length} journal(s) in ${stateDir}, all terminal`,
+    )
+    return { decision: 'NOTHING_TO_RECOVER', journals: journals.map(entry => entry.deployId) }
+  }
+  if (unfinished.length > 1) {
+    /*
+     * Two unfinished transactions in one state directory means something is
+     * wrong with the lock, and guessing which one to recover is how a
+     * recovery makes things worse.
+     */
+    return fail(
+      `${unfinished.length} unfinished transactions in ${stateDir} ` +
+        `(${unfinished.map(entry => `${entry.deployId}=${entry.phase}`).join(', ')}); ` +
+        'pass --deploy-id to say which one',
+    )
+  }
+
+  return recoverFromJournal({ journal: unfinished[0], stateDir, values })
+}
+
+/** One interrupted transaction, brought back or reported precisely. */
+async function recoverFromJournal({ journal, stateDir, values }) {
+  const out = resolve(values.out ?? join(defaultOutput('recover'), journal.deployId))
   mkdirSync(out, { recursive: true })
 
+  /*
+   * Every input is verified against the journal before anything is touched.
+   * A recovery against the wrong layout or the wrong compose file would bring
+   * back containers that do not belong to this transaction.
+   */
+  const directory = transactionDirectory(stateDir, journal.deployId)
+  const previousFile = join(directory, 'previous-state.json')
+  const backupsFile = join(directory, 'backups.json')
+
+  const problems = []
+  if (!existsSync(previousFile)) problems.push(`missing ${previousFile}`)
+  const layoutFile = journal.layoutFile
+  if (!layoutFile || !existsSync(layoutFile)) {
+    problems.push(
+      `the journal records no readable layout (${layoutFile ?? 'none'}); ` +
+        'recovery cannot know the topology it deployed',
+    )
+  } else if (journal.layoutSha256 && sha256FileOrUndefined(layoutFile) !== journal.layoutSha256) {
+    problems.push(
+      `the layout at ${layoutFile} is not the one this transaction deployed ` +
+        `(recorded ${journal.layoutSha256}, found ${sha256FileOrUndefined(layoutFile)})`,
+    )
+  }
+
+  const mutating = isMutatingPhase(journal.phase)
+  if (problems.length > 0) {
+    const blocked = {
+      schema: 'zeus.ecosystem.deploy-recovery/v1',
+      checkedAt: new Date().toISOString(),
+      deployId: journal.deployId,
+      phase: journal.phase,
+      mutating,
+      problems,
+      decision: 'BLOCKED',
+    }
+    write(join(out, 'recovery.json'), blocked)
+    return fail(`cannot recover ${journal.deployId}: ${problems.join('; ')}`)
+  }
+
+  const previous = readPreviousState(previousFile)
+  const backups = existsSync(backupsFile) ? readBackupsManifest(backupsFile) : undefined
+  const layout = readLayout(resolve(layoutFile))
+
+  /*
+   * A phase that precedes the first mutation has nothing to undo.
+   *
+   * CRATED/VERIFIED/SNAPSHOTTED/BACKED_UP all mean the running system was never
+   * touched. The correct recovery is to mark the transaction abandoned, not to
+   * roll back a deployment that never happened.
+   */
+  if (!mutating) {
+    const report = {
+      schema: 'zeus.ecosystem.deploy-recovery/v1',
+      checkedAt: new Date().toISOString(),
+      deployId: journal.deployId,
+      phase: journal.phase,
+      mutating: false,
+      previous: Object.keys(previous.containers ?? {}),
+      backups: backups ?? null,
+      decision: 'NOTHING_TO_RECOVER',
+      reason:
+        `the transaction stopped at ${journal.phase}, before any container was changed; ` +
+        'the previous stack was never touched',
+    }
+    write(join(out, 'recovery.json'), report)
+    if (values['dry-run'] !== true) {
+      advanceJournal(stateDir, journal.deployId, 'ROLLED_BACK')
+    }
+    console.log(`${report.decision} ${out}`)
+    return report
+  }
+
   if (values['dry-run'] === true) {
+    /*
+     * The dry run answers "what would this do", from real state: which
+     * containers exist, running which image, against which previous set.
+     */
+    const actual = inspectDeploymentContainers(layout)
     const planned = {
-      schema: 'zeus.ecosystem.deploy-recovery-plan/v1',
-      report: latest,
-      deployId: report.deployId,
-      status: report.status,
-      previous: report.previous ?? null,
-      backups: report.backups ?? null,
+      schema: 'zeus.ecosystem.deploy-recovery/v1',
+      checkedAt: new Date().toISOString(),
+      deployId: journal.deployId,
+      phase: journal.phase,
+      mutating: true,
+      previous: previous.containers,
+      actual,
+      backups: backups ?? null,
       decision: 'DRY_RUN',
     }
-    write(join(out, 'recovery-plan.json'), planned)
-    console.log(`DRY_RUN ${out}/recovery-plan.json`)
+    write(join(out, 'recovery.json'), planned)
+    console.log(`DRY_RUN ${out}/recovery.json`)
     return planned
   }
 
   const pair = pairIdentity()
-  const layout = report.layoutFile ? readLayout(report.layoutFile) : undefined
-  if (!layout) return fail(`${latest} records no layout; recovery needs the topology it deployed`)
+  let restored
+  let failure
+  try {
+    restored = await rollbackDeployment(
+      {
+        containers: previous.containers,
+        buildInfos: previous.buildInfos,
+        renamed: previous.renamed ?? [],
+      },
+      layout,
+      backups ?? {},
+      {
+        mode: journal.mode,
+        stateDir,
+        artifactDir: out,
+        images: journal.images ?? previous.images,
+        coreCommit: pair.coreCommit,
+        uiCommit: pair.uiCommit,
+        tenant: journal.projectName ?? layout.environment ?? 'recovery',
+        /*
+         * The compose file and project name come from the journal, not from
+         * this process's arguments. A recovery runs after the original command
+         * is gone; assuming its flags is how the first attempt reached
+         * `docker compose -f undefined`.
+         */
+        composeFile: journal.composeFile,
+        projectName: journal.projectName,
+      },
+      resolve(values['env-file'] ?? join(stateDir, 'runtime.env')),
+    )
+  } catch (error) {
+    failure = error
+    restored = error.rollback
+  }
 
-  const restored = await rollbackDeployment(
-    report.previous,
-    layout,
-    report.backups ?? {},
-    {
-      mode: report.mode ?? 'local',
-      stateDir,
-      artifactDir: out,
-      images: report.images,
-      coreCommit: pair.coreCommit,
-      uiCommit: pair.uiCommit,
-      tenant: report.projectName ?? 'recovery',
-    },
-    resolve(values['env-file'] ?? join(out, 'runtime.env')),
-  )
-
+  /*
+   * The verdict keeps the four questions apart.
+   *
+   * A recovery that restored every container but lost the workspace is not the
+   * same as one that failed to restore the stack, and an `overall: COMPLETE`
+   * that covers both is the shape that lets a data loss disappear behind a
+   * green word.
+   */
+  const verdict = recoveryVerdict(restored)
   const result = {
     schema: 'zeus.ecosystem.deploy-recovery/v1',
     recoveredAt: new Date().toISOString(),
-    from: { report: latest, deployId: report.deployId, status: report.status },
-    result: restored,
-    decision: restored?.status ?? 'ROLLED_BACK',
+    deployId: journal.deployId,
+    phase: journal.phase,
+    mutating: true,
+    verdict,
+    ...(restored ? { result: restored } : {}),
+    ...(failure ? { error: failure instanceof Error ? failure.message : String(failure) } : {}),
   }
   write(join(out, 'recovery.json'), result)
-  console.log(`${result.decision} ${out}`)
+
+  advanceJournal(
+    stateDir,
+    journal.deployId,
+    verdict.overall === 'COMPLETE' ? 'ROLLED_BACK' : 'RECOVERY_REQUIRED',
+    verdict.overall === 'COMPLETE' ? {} : { recoveryReason: verdict.reason },
+  )
+
+  console.log(`${verdict.overall} ${out}`)
+  if (verdict.overall !== 'COMPLETE') process.exitCode = 1
   return result
+}
+
+/** Four independent questions, so one green word cannot cover four answers. */
+function recoveryVerdict(restored) {
+  if (!restored) {
+    return {
+      services: 'FAIL',
+      databases: 'NOT_APPLICABLE',
+      workspace: 'NOT_APPLICABLE',
+      acceptance: 'NOT_RUN',
+      overall: 'FAILED',
+      requiresManualIntervention: true,
+      reason: 'the rollback produced no summary',
+    }
+  }
+  /*
+   * `services` is its own answer, not a synonym for health.
+   *
+   * A stack can be healthy and still be the wrong stack: the candidate's
+   * containers answer just as readily as the previous ones. The transaction
+   * now verifies each service against the image it ran before the switch, and
+   * this reads that verdict rather than inferring it from a port.
+   */
+  const services =
+    restored.health === 'PASS' &&
+    restored.buildInfoVerified !== false &&
+    (restored.services ?? []).every(entry => entry.restored === true)
+      ? 'PASS'
+      : 'FAIL'
+  const databases = (restored.restoredDatabases ?? []).length > 0 ? 'PASS' : 'NOT_APPLICABLE'
+  const workspace =
+    restored.workspaceRestored === true
+      ? 'PASS'
+      : (restored.warnings ?? []).some(warning => /workspace/i.test(warning))
+        ? 'FAIL'
+        : 'NOT_APPLICABLE'
+  const overall =
+    services === 'FAIL'
+      ? 'FAILED'
+      : workspace === 'FAIL' || (restored.errors ?? []).length > 0
+        ? 'PARTIAL'
+        : 'COMPLETE'
+  return {
+    services,
+    databases,
+    workspace,
+    acceptance: 'NOT_RUN',
+    overall,
+    requiresManualIntervention:
+      restored.requiresManualIntervention === true || overall !== 'COMPLETE',
+    reason:
+      overall === 'COMPLETE'
+        ? undefined
+        : [
+            ...(restored.errors ?? []),
+            ...(restored.warnings ?? []),
+            ...(services === 'FAIL' ? ['the stack is not answering after recovery'] : []),
+          ].join('; '),
+  }
+}
+
+/** What is actually running under a layout's container names. */
+function inspectDeploymentContainers(layout) {
+  const out = {}
+  for (const [key, name] of Object.entries(layout.containers ?? {})) {
+    try {
+      const raw = JSON.parse(docker(['inspect', '--format', '{{json .}}', name]))
+      out[key] = {
+        name,
+        imageId: raw.Image,
+        running: raw.State?.Running === true,
+        health: raw.State?.Health?.Status ?? 'none',
+      }
+    } catch {
+      out[key] = { name, present: false }
+    }
+  }
+  return out
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,6 +1413,7 @@ function main() {
       'dry-run': { type: 'boolean', default: false },
       confirm: { type: 'string' },
       report: { type: 'string' },
+      'deploy-id': { type: 'string' },
       ports: { type: 'string' },
       playground: { type: 'string' },
       admin: { type: 'string' },

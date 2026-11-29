@@ -760,12 +760,37 @@ async function assertSandboxIsolation(page, product, mode) {
     if (sandboxOrigin === new URL(page.url()).origin) {
         throw new Error('playground sandbox shares the host origin');
     }
-    const frame = page
-        .frames()
-        .find(candidate => candidate !== page.mainFrame() &&
-        candidate.url().startsWith(sandboxOrigin));
-    if (!frame)
-        throw new Error('playground sandbox frame is missing');
+    /*
+     * Wait for the frame to attach, rather than sampling once.
+     *
+     * An iframe element with the right `src` exists before its document has a
+     * frame object, and an opaque-origin sandbox reports `about:blank` until
+     * the initial navigation commits. Reading `page.frames()` at that moment
+     * throws `playground sandbox frame is missing` for a product that is
+     * working — the failure appeared on one product and not the other in the
+     * same run, which is the signature of a race rather than a defect.
+     *
+     * The wait is bounded and the error keeps the observed URLs, so a real
+     * absence is still reported as an absence.
+     */
+    const deadline = Date.now() + 20_000;
+    let frame;
+    while (Date.now() < deadline) {
+        frame = page
+            .frames()
+            .find(candidate => candidate !== page.mainFrame() &&
+            candidate.url().startsWith(sandboxOrigin));
+        if (frame)
+            break;
+        await page.waitForTimeout(200);
+    }
+    if (!frame) {
+        const seen = page
+            .frames()
+            .map(candidate => candidate.url())
+            .join(', ');
+        throw new Error(`playground sandbox frame is missing; frames seen: ${seen}`);
+    }
     const opaque = await frame.evaluate(() => globalThis.origin);
     if (opaque !== 'null') {
         throw new Error(`playground sandbox origin is ${String(opaque)}, expected opaque`);

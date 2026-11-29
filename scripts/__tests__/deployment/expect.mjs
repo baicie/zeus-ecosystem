@@ -48,6 +48,31 @@ class Expectation {
   }
 
   /*
+   * The three absence matchers, added because a test needed to say "this
+   * function did not throw" and the shim had no way to express it.
+   *
+   * `assert.equal(value, undefined)` would have done the same job, but only by
+   * rewriting the assertion — and a mechanical rewrite is what produced
+   * `assert.throws(...).not.toThrow()` in this file's history, an assertion
+   * that passes unconditionally. Adding the matcher keeps the spec readable
+   * and leaves the meaning where a vitest reader expects it.
+   */
+  toBeUndefined() {
+    if (this.negated) assert.notEqual(this.actual, undefined)
+    else assert.equal(this.actual, undefined, `expected undefined, received ${String(this.actual)}`)
+  }
+
+  toBeDefined() {
+    if (this.negated) assert.equal(this.actual, undefined)
+    else assert.notEqual(this.actual, undefined)
+  }
+
+  toBeNull() {
+    if (this.negated) assert.notEqual(this.actual, null)
+    else assert.equal(this.actual, null)
+  }
+
+  /*
    * Strict, not loose.
    *
    * vitest's `toEqual` ignores `undefined`-valued keys but not the presence of

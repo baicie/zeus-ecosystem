@@ -19,7 +19,16 @@ permissions:
 
 jobs:
   pair:
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`.
+    #
+    # On 2026-11-24 `ubuntu-latest` resolved to 26.04 and Playwright refused to
+    # install ("Playwright does not support chromium on ubuntu26.04-x64"). The
+    # policy jobs do not launch a browser, so they survived that promotion —
+    # which is exactly why they still said `ubuntu-latest`: nothing broke. But
+    # a dependency that resolves to a different OS each month makes every
+    # failure ambiguous, and this repository already lost an afternoon to the
+    # ambiguity once.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false

@@ -16,7 +16,16 @@ concurrency:
 jobs:
   policy:
     name: Policy / Node ${{ matrix.node }}
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`.
+    #
+    # On 2026-11-24 `ubuntu-latest` resolved to 26.04 and Playwright refused to
+    # install ("Playwright does not support chromium on ubuntu26.04-x64"). The
+    # policy jobs do not launch a browser, so they survived that promotion —
+    # which is exactly why they still said `ubuntu-latest`: nothing broke. But
+    # a dependency that resolves to a different OS each month makes every
+    # failure ambiguous, and this repository already lost an afternoon to the
+    # ambiguity once.
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -60,7 +69,16 @@ jobs:
 
   apps:
     name: Apps build
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`.
+    #
+    # On 2026-11-24 `ubuntu-latest` resolved to 26.04 and Playwright refused to
+    # install ("Playwright does not support chromium on ubuntu26.04-x64"). The
+    # policy jobs do not launch a browser, so they survived that promotion —
+    # which is exactly why they still said `ubuntu-latest`: nothing broke. But
+    # a dependency that resolves to a different OS each month makes every
+    # failure ambiguous, and this repository already lost an afternoon to the
+    # ambiguity once.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -158,7 +176,16 @@ jobs:
   # job, not to a pull request.
   playground-browser:
     name: Playground / Browser gates
-    runs-on: ubuntu-latest
+    # Pinned, not `ubuntu-latest`.
+    #
+    # On 2026-11-24 `ubuntu-latest` resolved to 26.04 and Playwright refused to
+    # install ("Playwright does not support chromium on ubuntu26.04-x64"). The
+    # policy jobs do not launch a browser, so they survived that promotion —
+    # which is exactly why they still said `ubuntu-latest`: nothing broke. But
+    # a dependency that resolves to a different OS each month makes every
+    # failure ambiguous, and this repository already lost an afternoon to the
+    # ambiguity once.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -239,6 +266,46 @@ jobs:
       - name: Playground i18n keys
         run: pnpm --filter @zeus-ecosystem/playground check:i18n-keys
 
+      # The generated API completion table is a build artefact checked into the
+      # repository. A change to the published API that is not regenerated here
+      # makes the editor complete a method that does not exist, and nothing else
+      # in this job would notice: the file is valid TypeScript either way.
+      - name: Playground API completions are current
+        run: pnpm --filter @zeus-ecosystem/playground check:api-completions
+
+      # The UX gate drives real interactions — typing, file tabs, the settings
+      # panel, the preview — so it needs the browser, not just the bundle. It
+      # is the gate that would catch a control that renders and does nothing.
+      # Chromium only, and it has to be said: this gate defaults to all three
+      # engines, and the job installs one browser. Left unset it fails with
+      # "Executable doesn't exist at …/firefox-1572/firefox/firefox" — a
+      # missing browser reported as a broken gate.
+      #
+      # Three-engine coverage is a separate claim, owned by its own job with
+      # its own install. Adding an engine here would mean installing it here;
+      # naming one engine keeps this job's meaning single.
+      - name: Playground UX interactions
+        run: pnpm --filter @zeus-ecosystem/playground check:browser
+        env:
+          PLAYGROUND_UX_BROWSERS: chromium
+
+      # Theme and language are persisted settings; this gate asserts that the
+      # stored value is what applies after a reload, in both catalogs. It is
+      # separate from `check:editor` because the failure mode is different:
+      # the editor can be perfect while the theme silently reverts.
+      # Chromium only, for the same reason as the UX gate above: this one
+      # defaults to three engines and the job installed one browser.
+      - name: Playground theme and language
+        run: pnpm --filter @zeus-ecosystem/playground check:theme-i18n
+        env:
+          PLAYGROUND_THEME_BROWSERS: chromium
+
+      # Budgets, not opinions. The thresholds live in the check and are
+      # asserted against the built bundle; a regression here is a number that
+      # moved, which is the only form of "it got slower" that survives review.
+      - name: Playground performance budget
+        run: pnpm --filter @zeus-ecosystem/playground check:performance
+
       - name: Preserve the Playground acceptance report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -252,5 +319,8 @@ jobs:
           path: |
             apps/playground/temp/playground-editor/runs/
             apps/playground/temp/playground-image/report.json
+            apps/playground/temp/playground-ux/
+            apps/playground/temp/playground-theme-i18n/
+            apps/playground/temp/playground-performance/
             temp/contract/wasm-engine.json
           if-no-files-found: warn

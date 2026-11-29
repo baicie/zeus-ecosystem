@@ -1312,6 +1312,20 @@ export const Counter = () => {
   }
 
   const failed = steps.filter(step => !step.ok)
+  /*
+   * Two schemas in one document, on purpose.
+   *
+   * `v2` is what this check writes and what the three-gate summary reads. The
+   * Release Candidate aggregator speaks `v1`, and rewriting it to understand a
+   * second shape would have meant two readers for one rehearsal. The v1 fields
+   * are derived from the same run — not copied from an older one — so the two
+   * schemas cannot disagree about what happened.
+   *
+   * `baseline.imageIds` / `candidate.imageIds` are what the aggregator uses to
+   * prove this is not one build compared with itself; `steps` drives the
+   * "did data actually cross the boundary" check.
+   */
+  const startedAt = steps.length > 0 ? new Date().toISOString() : new Date().toISOString()
   const report = {
     schema: 'zeus.playground-upgrade-rehearsal/v2',
     checkedAt: new Date().toISOString(),
@@ -1335,8 +1349,50 @@ export const Counter = () => {
     steps,
     gates,
     decision: failed.length === 0 ? 'PASSED' : 'FAILED',
+    /*
+     * ---- the v1 view the Release Candidate aggregator reads ----------
+     *
+     * The aggregator's Playground branch wants `baseline.imageIds` and
+     * `candidate.imageIds` to prove this is not one build compared with
+     * itself, and `steps` to decide whether data actually crossed. Both come
+     * from this run: the ids from `docker inspect`, the steps from the same
+     * assertions the three gates above are computed from.
+     */
+    passed: failed.length === 0,
+    unit: 'playground',
+    startedAt,
+    baseline: { imageIds: [baselineId] },
+    candidate: { imageIds: [candidateId] },
   }
   await fs.writeFile(path.join(output, 'report.json'), `${JSON.stringify(report, null, 2)}\n`)
+  /*
+   * And a copy where the aggregator looks for rehearsals.
+   *
+   * `readReports` scans `temp/rehearsal/` only. Keeping the Playground's
+   * rehearsal in its own app directory — which is right for a per-app gate and
+   * wrong for the one reader that aggregates every unit — made the candidate
+   * report `no passing rehearsal for this unit` while the report sat two
+   * directories away.
+   */
+  /*
+   * `root` is the app directory (`<repo>/apps/playground`), so the repository
+   * root is two levels up — not one. A one-level climb wrote the copy to
+   * `apps/temp/rehearsal/`, a directory nothing reads.
+   */
+  const rehearsalDir = path.resolve(root, '../../temp/rehearsal')
+  await fs.mkdir(rehearsalDir, { recursive: true })
+  await fs.writeFile(
+    path.join(rehearsalDir, 'playground-upgrade.json'),
+    `${JSON.stringify(report, null, 2)}\n`,
+  )
+
+  for (const gate of ['IMAGE_ROLLBACK', 'STORAGE_ROLLBACK', 'COMPILER_ROLLBACK'] as const) {
+    const verdict = gates[gate]
+    console.log(
+      `${verdict.passed ? 'PASS' : 'FAIL'} ${gate}: ${verdict.steps} step(s)` +
+        (verdict.failed.length > 0 ? ` — failed: ${verdict.failed.join(', ')}` : ''),
+    )
+  }
 
   for (const gate of ['IMAGE_ROLLBACK', 'STORAGE_ROLLBACK', 'COMPILER_ROLLBACK'] as const) {
     const verdict = gates[gate]

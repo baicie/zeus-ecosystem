@@ -26,7 +26,15 @@
     "check:cutover-preflight": "node scripts/release/cutover-preflight.mjs",
     "visual:review": "node scripts/release/visual-review.mjs",
     "check:deployment-layout": "node --test scripts/__tests__/deployment/*.test.mjs",
-    "check:deployment": "node --test scripts/__tests__/deployment/*.test.mjs"
+    "check:deployment": "node --test scripts/__tests__/deployment/*.test.mjs",
+    "deploy:plan": "node scripts/deploy.mjs plan",
+    "deploy:preflight": "node scripts/deploy.mjs preflight",
+    "deploy:simulate": "node scripts/deploy.mjs simulate",
+    "deploy:local": "node scripts/deploy.mjs local",
+    "deploy:production": "node scripts/deploy.mjs production",
+    "deploy:recover": "node scripts/deploy.mjs recover",
+    "deploy:acceptance": "node scripts/deploy.mjs acceptance",
+    "check:fault-matrix": "bash scripts/deployment/fault-matrix.sh"
   },
   "devDependencies": {
     "@playwright/test": "catalog:",

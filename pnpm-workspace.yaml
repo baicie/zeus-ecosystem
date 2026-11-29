@@ -1,3 +1,15 @@
+# One source for the test toolchain.
+#
+# The Playground declared `^1.64.1` while the root and AI Workbench declared
+# `1.57.0`, so a single `pnpm install` produced two Chromium builds — 159 and
+# 143 — and a browser gate's result depended on which one its workspace
+# resolved. Nothing chose that; it accumulated.
+#
+# The catalog is pnpm's own mechanism for this, so no new tooling is
+# introduced: every workspace names `catalog:` and the version is decided here.
+catalog:
+  '@playwright/test': 1.65.1
+
 packages:
   - 'apps/*'
   - 'packages/*'

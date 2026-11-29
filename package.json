@@ -29,7 +29,7 @@
     "check:deployment": "node --test scripts/__tests__/deployment/*.test.mjs"
   },
   "devDependencies": {
-    "@playwright/test": "1.57.0",
+    "@playwright/test": "catalog:",
     "typescript": "5.9.3",
     "sigstore": "4.1.1"
   }

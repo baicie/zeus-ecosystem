@@ -1849,6 +1849,7 @@ function writeDeploymentState(options, layout, deployId) {
         ])),
     }, null, 2)}\n`, { mode: 0o600 });
 }
+const LOCK_WRITE_GRACE_MS = 5_000;
 export function acquireDeploymentLock(stateDir) {
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const file = path.join(stateDir, 'deployment.lock');
@@ -1871,11 +1872,38 @@ export function acquireDeploymentLock(stateDir) {
             );
         }
         console.warn(`[stage2] taking over a stale deployment lock: ${verdict.reason}`);
-        fs.rmSync(file, { force: true });
+        /*
+         * Move it aside, then create — never delete.
+         *
+         * `rm` + `open(O_EXCL)` is two steps, and two processes doing them in
+         * the same window both succeed: A removes the stale file, B opens it
+         * before A does, A's `open` then fails and B holds a lock A has already
+         * declared its own. `rename` is atomic, so exactly one process can move
+         * the stale lock out of the way; the other finds `ENOENT` and retries
+         * the acquire, where it sees the winner's fresh file.
+         */
+        const aside = `${file}.stale.${process.pid}`;
+        try {
+            fs.renameSync(file, aside);
+            fs.rmSync(aside, { force: true });
+        }
+        catch (error) {
+            if (error.code !== 'ENOENT')
+                throw error;
+        }
         fd = acquire();
     }
     if (fd === undefined)
         throw new Error('failed to acquire the deployment lock');
+    /*
+     * The token is what proves ownership, and it is checked after the write.
+     *
+     * An inode comparison here looked appealing and is wrong: the legitimate
+     * take-over path renames the stale file aside and creates a new one, so the
+     * fd a winner holds never matches the path it just created. Writing the
+     * token and reading it back is the check that distinguishes "I hold this
+     * lock" from "someone else replaced it while I was acquiring".
+     */
     /*
      * A token, not just a pid.
      *
@@ -1884,13 +1912,31 @@ export function acquireDeploymentLock(stateDir) {
      * file, so a process whose lock was taken over cannot delete the one that
      * took it over.
      */
-    const token = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    fs.writeSync(fd, `${JSON.stringify({
+    const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const payload = `${JSON.stringify({
         pid: process.pid,
         hostname: os.hostname(),
         startedAt: new Date().toISOString(),
         token,
-    })}\n`);
+    })}\n`;
+    fs.writeSync(fd, payload);
+    fs.fsyncSync(fd);
+    /*
+     * Read back. Two processes can both win a `rename`-aside + `open(O_EXCL)`
+     * sequence if the first one's create is not visible yet; the read-back is
+     * the only step that sees which payload the path actually holds.
+     */
+    try {
+        const observed = fs.readFileSync(file, 'utf8');
+        if (observed !== payload) {
+            fs.closeSync(fd);
+            throw new Error('another process replaced the deployment lock while it was being acquired');
+        }
+    }
+    catch (error) {
+        if (error?.message?.includes('replaced the deployment lock'))
+            throw error;
+    }
     let released = false;
     return {
         token,
@@ -1952,7 +1998,29 @@ function lockIsStale(file) {
         return { stale: true, reason: 'the lock file is unreadable' };
     }
     if (typeof value.pid !== 'number') {
-        return { stale: true, reason: 'the lock records no pid' };
+        /*
+         * An empty or partial lock file is the window between `open(O_EXCL)`
+         * and the write that follows it. Treating it as stale immediately lets
+         * a second process delete a lock that is one instruction old — which is
+         * exactly what the two-process race in the concurrency tests produced
+         * (`ACQUIRED, ACQUIRED`).
+         *
+         * A lock file that has not been written and is not brand new really is
+         * abandoned: the writer died between the two steps.
+         */
+        try {
+            const stat = fs.statSync(file);
+            if (Date.now() - stat.mtimeMs < LOCK_WRITE_GRACE_MS) {
+                return {
+                    stale: false,
+                    reason: 'another process is writing the lock right now',
+                };
+            }
+        }
+        catch {
+            return { stale: true, reason: 'the lock disappeared while being read' };
+        }
+        return { stale: true, reason: 'the lock records no pid and is not new' };
     }
     if (value.hostname !== os.hostname()) {
         /*

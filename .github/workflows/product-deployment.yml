@@ -163,7 +163,7 @@ jobs:
             --ai-host "${{ vars.ZEUS_AI_HOST_IMAGE }}" \
             --ai-workbench "${{ vars.ZEUS_AI_WORKBENCH_IMAGE }}" \
             --out temp/deploy/preflight
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: deployment-preflight-${{ inputs.environment_name }}
@@ -195,7 +195,7 @@ jobs:
           VITE_ZEUS_SANDBOX_ORIGIN: http://127.0.0.1:8081
           VITE_ZEUS_PLAYGROUND_HOST_ORIGINS: http://127.0.0.1:8080
         run: pnpm deploy:local --out temp/deploy/local --browsers chromium
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: deployment-rehearsal

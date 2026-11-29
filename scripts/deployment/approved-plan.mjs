@@ -140,21 +140,41 @@ export function readApprovedPlan(file) {
  */
 export function checkPlanAgainst({ plan, pair, layoutSha256, composeSha256 }) {
   const problems = []
-  if (plan.coreRelease.commit !== pair.coreCommit) {
+  /*
+   * The published pair is read as it is stored: `{ core: { version, commit },
+   * ui: { … } }`. An earlier version of this function expected flattened
+   * `pair.coreCommit` fields, and the negative tests caught it as a
+   * `Cannot read properties of undefined (reading 'slice')` — which is what a
+   * comparison against `undefined` looks like when it is written as a
+   * mismatch message.
+   */
+  const expected = {
+    coreCommit: pair?.core?.commit,
+    coreVersion: pair?.core?.version,
+    uiCommit: pair?.ui?.commit,
+    uiVersion: pair?.ui?.version,
+  }
+  const short = value => (typeof value === 'string' ? value.slice(0, 8) : '<missing>')
+
+  if (plan.coreRelease.commit !== expected.coreCommit) {
     problems.push(
-      `the plan names Core ${plan.coreRelease.commit.slice(0, 8)}, the tree is at ${pair.coreCommit.slice(0, 8)}`,
+      `the plan names Core ${short(plan.coreRelease.commit)}, the tree is at ${short(expected.coreCommit)}`,
     )
   }
-  if (plan.uiRelease.commit !== pair.uiCommit) {
+  if (plan.uiRelease.commit !== expected.uiCommit) {
     problems.push(
-      `the plan names UI ${plan.uiRelease.commit.slice(0, 8)}, the tree is at ${pair.uiCommit.slice(0, 8)}`,
+      `the plan names UI ${short(plan.uiRelease.commit)}, the tree is at ${short(expected.uiCommit)}`,
     )
   }
-  if (plan.coreRelease.version !== pair.coreVersion) {
-    problems.push(`the plan names Core ${plan.coreRelease.version}, the contract says ${pair.coreVersion}`)
+  if (plan.coreRelease.version !== expected.coreVersion) {
+    problems.push(
+      `the plan names Core ${plan.coreRelease.version}, the contract says ${String(expected.coreVersion)}`,
+    )
   }
-  if (plan.uiRelease.version !== pair.uiVersion) {
-    problems.push(`the plan names UI ${plan.uiRelease.version}, the contract says ${pair.uiVersion}`)
+  if (plan.uiRelease.version !== expected.uiVersion) {
+    problems.push(
+      `the plan names UI ${plan.uiRelease.version}, the contract says ${String(expected.uiVersion)}`,
+    )
   }
   if (layoutSha256 && plan.layoutSha256 !== layoutSha256) {
     problems.push(

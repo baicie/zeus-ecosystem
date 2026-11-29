@@ -266,6 +266,32 @@ jobs:
       - name: Playground i18n keys
         run: pnpm --filter @zeus-ecosystem/playground check:i18n-keys
 
+      # The generated API completion table is a build artefact checked into the
+      # repository. A change to the published API that is not regenerated here
+      # makes the editor complete a method that does not exist, and nothing else
+      # in this job would notice: the file is valid TypeScript either way.
+      - name: Playground API completions are current
+        run: pnpm --filter @zeus-ecosystem/playground check:api-completions
+
+      # The UX gate drives real interactions — typing, file tabs, the settings
+      # panel, the preview — so it needs the browser, not just the bundle. It
+      # is the gate that would catch a control that renders and does nothing.
+      - name: Playground UX interactions
+        run: pnpm --filter @zeus-ecosystem/playground check:browser
+
+      # Theme and language are persisted settings; this gate asserts that the
+      # stored value is what applies after a reload, in both catalogs. It is
+      # separate from `check:editor` because the failure mode is different:
+      # the editor can be perfect while the theme silently reverts.
+      - name: Playground theme and language
+        run: pnpm --filter @zeus-ecosystem/playground check:theme-i18n
+
+      # Budgets, not opinions. The thresholds live in the check and are
+      # asserted against the built bundle; a regression here is a number that
+      # moved, which is the only form of "it got slower" that survives review.
+      - name: Playground performance budget
+        run: pnpm --filter @zeus-ecosystem/playground check:performance
+
       - name: Preserve the Playground acceptance report
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -279,5 +305,8 @@ jobs:
           path: |
             apps/playground/temp/playground-editor/runs/
             apps/playground/temp/playground-image/report.json
+            apps/playground/temp/playground-ux/
+            apps/playground/temp/playground-theme-i18n/
+            apps/playground/temp/playground-performance/
             temp/contract/wasm-engine.json
           if-no-files-found: warn

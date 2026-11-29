@@ -28,6 +28,10 @@ cd "$(dirname "$0")/../.." || exit 1
 STAMP="$$"
 STATE="${STATE_DIR:-/tmp/zeus-fault-matrix-$STAMP}"
 OUT="${OUT_DIR:-/tmp/zeus-fault-matrix-out-$STAMP}"
+# The layout names containers `zeus-stage2-<tenant>-<service>`; `PROJECT` is the
+# compose project and is a different string. Conflating them produced a cleanup
+# filter (`zeus-stage2-zeus-mx`) that matched nothing, so every case left its
+# stack running and the next case waited forever for port 8080.
 PROJECT="zeus-mx"
 TENANT="mx"
 
@@ -54,7 +58,7 @@ done
 mkdir -p "$OUT"
 
 cleanup() {
-  docker rm -f $(docker ps -aq --filter "name=zeus-stage2-$PROJECT") >/dev/null 2>&1
+  docker rm -f $(docker ps -aq --filter "name=zeus-stage2-$TENANT") >/dev/null 2>&1
 }
 trap cleanup EXIT
 

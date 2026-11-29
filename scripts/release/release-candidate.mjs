@@ -166,6 +166,12 @@ export function rehearsalFamily(report) {
     case 'zeus.ecosystem.ai-rehearsal/v1':
       return 'ai'
     case 'zeus.playground-upgrade-rehearsal/v1':
+    /*
+     * v2 answers three separate questions instead of one boolean, and still
+     * belongs to the Playground family. Refusing it here made the reader skip
+     * every current report as "not a rehearsal at all".
+     */
+    case 'zeus.playground-upgrade-rehearsal/v2':
       return 'playground'
     default:
       return undefined
@@ -258,10 +264,29 @@ export function isRealPlaygroundCrossVersion(report) {
     return { real: false, reason: 'the candidate is one of the baseline images — one build compared with itself' }
   }
 
-  const step = name => (report?.steps ?? []).find(entry => entry.name === name)
-  const read = step('the candidate reads the project the baseline wrote')
-  const survived = step('the project content survived the round trip byte for byte')
-  const wrote = step('the baseline persisted its project to IndexedDB')
+  /*
+   * Two generations of step names, both real.
+   *
+   * v1 said "the candidate reads the project the baseline wrote"; v2 says
+   * "the candidate reads the same project **bytes**" and checks sha256 per
+   * file instead of comparing path lists — a stronger assertion, renamed
+   * because the name is now true. Reading only the old spelling would report
+   * the stronger run as "the candidate did not read what the baseline wrote",
+   * which is the opposite of what happened.
+   */
+  const step = (...names) =>
+    (report?.steps ?? []).find(entry => names.includes(entry.name))
+  const read = step(
+    'the candidate reads the project the baseline wrote',
+    'the candidate reads the same project bytes the baseline wrote',
+  )
+  const survived = step(
+    'the project content survived the round trip byte for byte',
+    'the rollback target reads the file the candidate edited',
+  )
+  const wrote = step(
+    'the baseline persisted its project to IndexedDB',
+  )
 
   /*
    * All three, and each must have run. A "read the project" step that compared
@@ -401,6 +426,13 @@ export const PLAYGROUND_GATES = [
     floor: 12,
   },
   {
+    name: 'playground performance',
+    path: 'apps/playground/temp/playground-performance/report.json',
+    verdict: report => report.passed === true,
+    count: report => Object.keys(report.budgets ?? {}).length,
+    floor: 6,
+  },
+  {
     name: 'playground sandbox CSP',
     path: 'apps/playground/temp/playground-sandbox-csp/report.json',
     verdict: report =>
@@ -409,11 +441,20 @@ export const PLAYGROUND_GATES = [
     floor: 1,
   },
   {
+    /*
+     * `verdict`, not `passed`.
+     *
+     * The visual report records a `verdict` and a per-scenario `status`; it has
+     * no `passed` field, and a reader that looks for one finds `undefined` and
+     * reports a passing gate as a failure. Worse in the other direction: a
+     * `Boolean(undefined)` check written carelessly would call everything
+     * broken. The schema is read here as it is written.
+     */
     name: 'playground visual',
     path: 'apps/playground/temp/playground-visual/report.json',
-    verdict: report => report.passed === true,
+    verdict: report => report.verdict === 'MATCH',
     count: report => (Array.isArray(report.comparisons) ? report.comparisons.length : 0),
-    floor: 1,
+    floor: 6,
   },
 ]
 
@@ -574,27 +615,96 @@ export function buildCandidate(root, options = {}) {
 
   /* ---- unit tests and browser gates ---------------------------------- */
   const gateResults = GATES.map(gate => ({ gate, report: gateReport(root, gate.path) }))
-  const short = gateResults.filter(
-    entry => !entry.report.present || !entry.report.passed || entry.report.count < entry.gate.floor,
-  )
+  /*
+   * The Playground gates do not share the `passed` + count shape, so they are
+   * evaluated by their own predicates rather than forced through `gateReport`.
+   * Forcing them would have meant inventing a `passed` field they do not
+   * write, which is how a gate gets marked complete by a reader that could not
+   * find anything to disagree with.
+   */
+  const playgroundResults = PLAYGROUND_GATES.map(gate => {
+    const report = readJson(join(root, gate.path))
+    return {
+      name: gate.name,
+      floor: gate.floor,
+      present: Boolean(report),
+      passed: report ? gate.verdict(report) : false,
+      count: report ? gate.count(report) : 0,
+    }
+  })
+  const playgroundUpgrade = playgroundUpgradeVerdicts(root)
 
+  /*
+   * One shape for "what did not hold", from both families.
+   *
+   * `reason` is a sentence the reader can act on; the earlier version joined
+   * three different failure kinds into one ternary chain, and each kind needed
+   * a different next step.
+   */
+  const short = [
+    ...gateResults.map(({ gate, report }) => ({
+      name: gate.name,
+      floor: gate.floor,
+      present: report.present,
+      passed: report.passed,
+      count: report.count,
+    })),
+    ...playgroundResults,
+  ].filter(entry => !entry.present || !entry.passed || entry.count < entry.floor)
+
+  /*
+   * The cross-version rehearsal is its own entry because it answers three
+   * questions, and all three must hold.
+   *
+   * A run can preserve every byte and still fail to execute it — that is what
+   * a permissive engine flag against an old image produces — so collapsing the
+   * three into one boolean would report a broken upgrade as a good one.
+   */
+  const upgradeFailures = playgroundUpgrade
+    ? Object.entries(playgroundUpgrade)
+        .filter(([, verdict]) => !verdict.passed)
+        .map(([name, verdict]) => ({
+          name: `playground cross-version · ${name}`,
+          floor: 1,
+          present: true,
+          passed: false,
+          count: verdict.steps,
+          detail: verdict.failed[0],
+        }))
+    : [
+        {
+          name: 'playground cross-version',
+          floor: 1,
+          present: false,
+          passed: false,
+          count: 0,
+        },
+      ]
+
+  const missing = [...short, ...upgradeFailures]
   dimensions.push(
-    short.length === 0
+    missing.length === 0
       ? dimension(
           'browser-gates',
           'PASS',
-          gateResults.map(entry => `${entry.gate.name}: ${entry.report.count}`).join(', '),
+          [...gateResults.map(entry => [entry.gate.name, entry.report.count]), ...playgroundResults.map(entry => [entry.name, entry.count])]
+            .map(([name, count]) => `${name}: ${count}`)
+            .join(', ') +
+            (playgroundUpgrade
+              ? `, playground cross-version: ${Object.values(playgroundUpgrade)
+                  .reduce((total, verdict) => total + verdict.steps, 0)}`
+              : ''),
         )
       : dimension(
           'browser-gates',
           'INCOMPLETE',
-          short
+          missing
             .map(entry =>
-              !entry.report.present
-                ? `${entry.gate.name}: no report`
-                : !entry.report.passed
-                  ? `${entry.gate.name}: did not pass`
-                  : `${entry.gate.name}: ${entry.report.count} checks, floor ${entry.gate.floor}`,
+              !entry.present
+                ? `${entry.name}: no report`
+                : !entry.passed
+                  ? `${entry.name}: did not pass${entry.detail ? ` (${entry.detail})` : ''}`
+                  : `${entry.name}: ${entry.count} checks, floor ${entry.floor}`,
             )
             .join('; '),
         ),
@@ -717,7 +827,14 @@ export function buildCandidate(root, options = {}) {
         : family === 'ai-rehearsal'
           ? 'zeus.ecosystem.ai-rehearsal/v1'
           : 'zeus.playground-upgrade-rehearsal/v1'
+    /*
+     * The Playground rehearsal writes v2 with a v1-shaped view inside it, and
+     * keeps a copy under `temp/rehearsal/` so this reader finds it. Accepting
+     * both schema names here means a report picked up from either location is
+     * recognised; `rehearsalFamily` still decides which unit it proves.
+     */
     const reports = readReports(root, schema)
+      .concat(family === 'playground-upgrade' ? readReports(root, 'zeus.playground-upgrade-rehearsal/v2') : [])
     const passing = newestPassingForUnit(reports, unit)
     const real = passing ? isRealCrossVersion(passing) : { real: false, reason: 'no passing rehearsal for this unit' }
     return { unit, passing, real }

@@ -57,7 +57,17 @@ Error response from daemon: No such container
 `composeDown` 本身保留，只用于两处：首次部署的失败清理（没有旧容器需要保留），以及本地跑完后的
 清理。
 
-### 3. 工作区恢复失败不再冒充「回滚失败」
+### 3. 清单脚本用了 bash 专有语法
+
+`TREE_MANIFEST_SCRIPT` 用 `read -r -d ''`，而 `dash` 与 `busybox` 都不支持——
+`/bin/sh` 在 AI Host 镜像里是 dash，在 Playground 镜像里是 busybox。循环因此
+**一条条目都产不出来**，一个已经正确解压的工作区被报成
+`missing entry "public-replay"`，恢复被回滚，事务报 `requiresManualIntervention`。
+
+改为 `find -exec sh -c`，除 POSIX 之外不依赖任何东西。这个缺陷只有在真实容器里
+才会出现：本地 `node --test` 用的是 macOS 的 bash 5，行为完全正常。
+
+### 4. 工作区恢复失败不再冒充「回滚失败」
 
 `restoreWorkspace` 失败曾被推进 `errors`，而 `errors` 同时表示「旧容器起不来」。
 两者后果不同：工作区丢了是对话记录丢失（严重，`requiresManualIntervention` 会置位），

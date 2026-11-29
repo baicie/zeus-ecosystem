@@ -1,0 +1,205 @@
+# Product deployment — a controlled workflow, not a shell with SSH.
+#
+# ## What makes this different from an SSH action
+#
+# Nothing a caller types reaches a shell. Every input is an enumerated value, a
+# 40-character commit, a `sha256:` digest, or a path that is re-validated
+# against `infra/deployment/` before it is read. `workflow_dispatch` accepts no
+# free-form command, no hostname and no credentials: the deployment target is a
+# repository variable that only the owner can set, and the secrets come from an
+# environment with its own protection rules.
+#
+# ## Why the stages are separate jobs
+#
+# A deployment that can fail between "built" and "deployed" leaves a stack in a
+# state nobody described. Splitting them means the rehearsal job must pass
+# before the production job is even queued, and the production job's evidence
+# is an artifact rather than a log line — so a later reader can tell a
+# rehearsal from a deployment without parsing prose.
+#
+# ## What this deliberately cannot do
+#
+# It cannot deploy to production. There is no job that runs
+# `deploy:production`, no environment secret it would read, and no input that
+# reaches it. A deployment is a human decision made with an approved layout
+# digest; this workflow's job is to make sure that decision is informed.
+#
+# ## What this never does on a pull request
+#
+# Every job is gated on `workflow_dispatch`. There is no path here that runs on
+# `pull_request`, so a fork cannot reach the deployment environment. The
+# `rehearse` job is the one exception in spirit — it runs the same transaction
+# locally — and it still requires a manual start and holds no production
+# secret.
+name: Product deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: Which stage to run
+        type: choice
+        required: true
+        default: preflight
+        options:
+          # There is no `deploy` option, and that is the point.
+          #
+          # A production deployment needs a human who can watch it, and the
+          # transaction already refuses without `--confirm production`, an
+          # approved layout digest and a secrets file. Putting a button on it
+          # here would add a second, weaker confirmation in front of the real
+          # one — and the weaker one is the one people press.
+          #
+          # `pnpm deploy:production` is the entry point. This workflow can
+          # answer "is it ready" (preflight) and "does the stack work"
+          # (rehearse); it cannot change production.
+          - preflight
+          - rehearse
+      environment_name:
+        description: The GitHub environment holding the deployment secrets
+        type: choice
+        required: true
+        default: staging
+        options:
+          - staging
+          - production
+      confirm:
+        description: Type the stage and environment, e.g. "deploy production"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # One deployment at a time, per environment, and never cancelled mid-flight:
+  # a cancelled transaction is a stack nobody described.
+  group: product-deployment-${{ inputs.environment_name }}
+  cancel-in-progress: false
+
+env:
+  ZEUS_DEPLOY_TRACE: '0'
+
+jobs:
+  guard:
+    name: Guard / confirm the intent
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      stage: ${{ inputs.stage }}
+    steps:
+      - name: The confirmation must name what will run
+        env:
+          STAGE: ${{ inputs.stage }}
+          ENVIRONMENT: ${{ inputs.environment_name }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          expected="$STAGE $ENVIRONMENT"
+          if [ "$CONFIRM" != "$expected" ]; then
+            echo "::error::confirm must be exactly '$expected'"
+            exit 1
+          fi
+          # Production is the only environment that needs a manual approval, and
+          # it gets one from the environment's protection rules rather than from
+          # a second typed confirmation — two typed confirmations are one habit.
+          echo "confirmed $expected"
+
+  preflight:
+    name: Preflight / ${{ inputs.environment_name }}
+    needs: guard
+    if: inputs.stage == 'preflight'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: ${{ inputs.environment_name }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Write the deployment layout
+        env:
+          LAYOUT: ${{ vars.ZEUS_DEPLOYMENT_LAYOUT }}
+        run: |
+          set -euo pipefail
+          # The layout is a repository variable, not a workflow input: it names
+          # the hosts, ports and data directories of a real deployment, and a
+          # caller who can type one can point a deployment anywhere.
+          if [ -z "${LAYOUT:-}" ]; then
+            echo "::error::ZEUS_DEPLOYMENT_LAYOUT is not set for this repository"
+            exit 1
+          fi
+          printf '%s\n' "$LAYOUT" > infra/deployment/host-validation/runtime.layout.json
+          sha256sum infra/deployment/host-validation/runtime.layout.json | cut -d' ' -f1 > /tmp/layout.sha256
+      - name: Write the secrets file
+        env:
+          ADMIN_EMAIL: ${{ secrets.ZEUS_ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ZEUS_ADMIN_PASSWORD }}
+          VIEWER_PASSWORD: ${{ secrets.ZEUS_ADMIN_VIEWER_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # Mode 600 before any content is written: the preflight refuses a
+          # world-readable secrets file, and creating it permissive and fixing
+          # it afterwards leaves a window where it is readable.
+          umask 077
+          : > /tmp/production.env
+          printf 'ZEUS_ADMIN_EMAIL=%s\n' "$ADMIN_EMAIL" >> /tmp/production.env
+          printf 'ZEUS_ADMIN_PASSWORD=%s\n' "$ADMIN_PASSWORD" >> /tmp/production.env
+          printf 'ZEUS_ADMIN_VIEWER_PASSWORD=%s\n' "$VIEWER_PASSWORD" >> /tmp/production.env
+          chmod 600 /tmp/production.env
+      - name: Preflight
+        run: |
+          set -euo pipefail
+          pnpm deploy:preflight \
+            --layout infra/deployment/host-validation/runtime.layout.json \
+            --env-file /tmp/production.env \
+            --playground "${{ vars.ZEUS_PLAYGROUND_IMAGE }}" \
+            --admin "${{ vars.ZEUS_ADMIN_IMAGE }}" \
+            --ai-host "${{ vars.ZEUS_AI_HOST_IMAGE }}" \
+            --ai-workbench "${{ vars.ZEUS_AI_WORKBENCH_IMAGE }}" \
+            --out temp/deploy/preflight
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: deployment-preflight-${{ inputs.environment_name }}
+          path: temp/deploy/preflight
+          if-no-files-found: error
+      - name: Remove the secrets file
+        if: always()
+        run: rm -f /tmp/production.env
+
+  rehearse:
+    name: Rehearse / local stack
+    needs: guard
+    if: inputs.stage == 'rehearse'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Build the four images
+        env:
+          VITE_ZEUS_SANDBOX_URL: http://127.0.0.1:8081/sandbox.html
+          VITE_ZEUS_SANDBOX_ORIGIN: http://127.0.0.1:8081
+          VITE_ZEUS_PLAYGROUND_HOST_ORIGINS: http://127.0.0.1:8080
+        run: pnpm deploy:local --out temp/deploy/local --browsers chromium
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: deployment-rehearsal
+          path: |
+            temp/deploy/local
+            temp/deploy/local/simulate/deployment-transaction.json
+          if-no-files-found: error

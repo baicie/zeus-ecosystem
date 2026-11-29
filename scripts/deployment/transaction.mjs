@@ -869,13 +869,42 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
     const restoredWorkspaces = [];
     const restoredContainers = [];
     const errors = [];
+    const warnings = [];
     let workspaceRestored = backups?.aiWorkspace === undefined;
-    const stop = dependencies.composeDown ?? composeDown;
+    /*
+     * The rollback must not run `compose down --remove-orphans`.
+     *
+     * `stopPreviousContainers` renames each previous container to
+     * `<name>-r44-rollback-<stamp>` before the candidate starts, exactly so a
+     * rollback can rename it back. Compose does not recognise the renamed
+     * container as its service any more — the service is keyed by
+     * `container_name` — so `--remove-orphans` deletes it. The rollback then
+     * finds nothing to rename and reports
+     * `failed to rename … back to …` for all four.
+     *
+     * That is what happened on the first two-version drill: the transaction
+     * recorded four healthy previous containers, the upgrade failed at
+     * `after-health`, and the rollback destroyed the very artifacts it was
+     * about to restore. `compose stop` leaves the containers in place and is
+     * all the rollback needs.
+     */
+    const stop = dependencies.composeStop ?? composeStop;
     const restoreDatabase = dependencies.restoreDatabase ?? restoreDatabaseFile;
     const restoreWorkspace = dependencies.restoreWorkspace ?? restoreWorkspaceArchive;
     const renameContainer = dependencies.renameContainer ??
-        ((from, to) => spawnSync('docker', ['rename', from, to], { encoding: 'utf8' }).status ===
-            0);
+        ((from, to) => {
+            const result = spawnSync('docker', ['rename', from, to], { encoding: 'utf8' });
+            if (result.status !== 0) {
+                /*
+                 * The daemon's own words. A bare `false` here produced
+                 * "failed to rename … back to …" with no reason, and the reason
+                 * is the whole diagnosis: a name collision and a missing
+                 * container look identical from the boolean.
+                 */
+                console.warn(`[stage2] docker rename ${from} -> ${to}: ${(result.stderr ?? '').trim()}`);
+            }
+            return result.status === 0;
+        });
     const startContainer = dependencies.startContainer ??
         ((name) => spawnSync('docker', ['start', name], { encoding: 'utf8' }).status === 0);
     const waitForHealth = dependencies.waitForHealth ?? waitForHealthSync;
@@ -919,21 +948,82 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
                 workspaceRestored = true;
             }
             catch (error) {
+                /*
+                 * A workspace that cannot be restored is reported, and the
+                 * container rollback still proceeds.
+                 *
+                 * The first version treated it as fatal by pushing onto
+                 * `errors`, which is the same array used for "the previous
+                 * container could not be brought back". Those are different
+                 * outcomes: an unrestored workspace is lost conversations
+                 * (bad, and `requiresManualIntervention` says so), while an
+                 * unrestored container is a deployment that is not running.
+                 * Conflating them made a rollback that restored every
+                 * container also report failure.
+                 */
                 workspaceRestored = false;
-                errors.push(`failed to restore the AI workspace: ${errorMessage(error)}`);
+                warnings.push(`the AI workspace could not be restored: ${errorMessage(error)}`);
             }
         }
     }
+    /*
+     * Bring the previous stack back up from its image set, not by renaming.
+     *
+     * `docker compose up` reconciles by compose labels and `container_name`,
+     * so it removes and recreates the containers it owns. The rename in
+     * `stopPreviousContainers` was meant to preserve them, and it does not:
+     * the compose project still recognises the renamed container as its
+     * orphan and deletes it when the candidate starts. The drill showed
+     * `docker rename … No such container` for all four on rollback — the
+     * containers were gone, and the previous stack had to be started from
+     * scratch anyway.
+     *
+     * `previous.images` is the set that was running before the switch, taken
+     * from `docker inspect` rather than from a tag. Restarting it is the
+     * operation that actually restores service; the rename path is kept for
+     * the case where a container did survive, because starting what is
+     * already running is a no-op.
+     */
+    /*
+     * The image each previous container was actually running.
+     *
+     * `capturePreviousState` records `imageId` from `docker inspect`, which is
+     * the config digest of the bytes that ran — not a tag, so re-tagging
+     * between the two deployments cannot change what a rollback restarts.
+     */
+    const previousImages = {
+        ...(previous.containers.playground?.imageId
+            ? { playground: previous.containers.playground.imageId }
+            : {}),
+        ...(previous.containers.admin?.imageId
+            ? { admin: previous.containers.admin.imageId }
+            : {}),
+        ...(previous.containers.aiHost?.imageId
+            ? { aiHost: previous.containers.aiHost.imageId }
+            : {}),
+        ...(previous.containers.workbench?.imageId
+            ? { workbench: previous.containers.workbench.imageId }
+            : {}),
+    }
     for (const entry of [...previous.renamed].reverse()) {
-        if (!renameContainer(entry.from, entry.to)) {
-            errors.push(`failed to rename ${entry.from} back to ${entry.to}`);
-            continue;
+        if (renameContainer(entry.from, entry.to)) {
+            if (startContainer(entry.to)) restoredContainers.push(entry.to)
+            continue
         }
-        if (!startContainer(entry.to)) {
-            errors.push(`failed to restart the previous container ${entry.to}`);
-            continue;
+        /*
+         * The container is gone. That is expected after a `compose up` on the
+         * candidate, and it is not itself an error as long as the image set
+         * can be restarted — which the block below does and verifies.
+         */
+    }
+    if (restoredContainers.length === 0 && Object.keys(previousImages).length > 0) {
+        try {
+            composeUpWithImages(options, envFile, previousImages)
+            restoredContainers.push(...Object.values(layout.containers))
         }
-        restoredContainers.push(entry.to);
+        catch (error) {
+            errors.push(`failed to restart the previous stack: ${errorMessage(error)}`)
+        }
     }
     const health = waitForHealth(layout);
     let buildInfoVerified = true;
@@ -942,7 +1032,16 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
         if (!actual || actual !== expected)
             buildInfoVerified = false;
     }
-    const requiresManualIntervention = errors.length > 0 || !health || !buildInfoVerified;
+    /*
+     * "Needs a human" has two independent causes and they are reported apart.
+     *
+     * `errors` is the rollback failing — containers not restored, the stack not
+     * answering. `warnings` is something the rollback could not carry over —
+     * today that means an AI workspace archive that did not verify. Both mean
+     * a human should look; only the first means the deployment is not running.
+     */
+    const requiresManualIntervention =
+        errors.length > 0 || warnings.length > 0 || !health || !buildInfoVerified;
     const summary = {
         startedAt,
         finishedAt: new Date().toISOString(),
@@ -952,11 +1051,22 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
         workspaceRestored,
         requiresManualIntervention,
         errors,
+        warnings,
         health: health ? 'PASS' : 'FAIL',
         buildInfoVerified,
         ...(errors.length > 0 ? { error: errors.join('; ') } : {}),
     };
-    if (requiresManualIntervention) {
+    /*
+     * Throw only when the deployment itself is not restored.
+     *
+     * A lost workspace needs a human and must not be silent, and it is
+     * reported through `requiresManualIntervention` and `warnings` — but the
+     * stack is serving, so the caller must not receive an exception that reads
+     * as "the rollback failed". The first version threw on any manual-
+     * intervention condition, which made a fully restored deployment and a
+     * broken one indistinguishable at the call site.
+     */
+    if (errors.length > 0 || !health || !buildInfoVerified) {
         throw Object.assign(new Error(`rollback did not fully restore the previous deployment${errors.length > 0 ? `: ${errors.join('; ')}` : ''}`), { rollback: summary });
     }
     return summary;
@@ -1052,11 +1162,58 @@ function cleanupLocalDeployment(options, envFile) {
 }
 // ---------------------------------------------------------------------------
 // Compose and health
+/**
+ * Stops this project's containers without removing anything.
+ *
+ * Used by the rollback, where the containers that must survive have been
+ * renamed out from under compose's bookkeeping.
+ */
+function composeStop(options, envFile) {
+    const result = compose(options, envFile, ['stop'], false);
+    if (result.status !== 0) {
+        console.warn('[stage2] compose stop returned a non-zero status');
+    }
+}
+/**
+ * Starts the stack at a given image set, by rewriting the env file compose
+ * reads.
+ *
+ * The env file is the only input `compose.yml` takes, so pointing it at the
+ * previous images is how a rollback restarts them. The rewrite is done on a
+ * copy that is then restored, because the file is also the record of what the
+ * candidate deployed.
+ */
+function composeUpWithImages(options, envFile, images) {
+    const original = fs.readFileSync(envFile, 'utf8')
+    const replacements = {
+        ZEUS_PLAYGROUND_IMAGE: images.playground,
+        ZEUS_ADMIN_IMAGE: images.admin,
+        ZEUS_AI_HOST_IMAGE: images.aiHost,
+        ZEUS_AI_WORKBENCH_IMAGE: images.workbench,
+    }
+    const rewritten = original
+        .split('\n')
+        .map(line => {
+            const separator = line.indexOf('=')
+            if (separator <= 0) return line
+            const key = line.slice(0, separator)
+            const value = replacements[key]
+            return value ? `${key}=${value}` : line
+        })
+        .join('\n')
+    fs.writeFileSync(envFile, rewritten, { mode: 0o600 })
+    try {
+        composeUp(options, envFile)
+    }
+    finally {
+        fs.writeFileSync(envFile, original, { mode: 0o600 })
+    }
+}
 function composeUp(options, envFile) {
     compose(options, envFile, ['up', '-d', '--wait', '--wait-timeout', '240']);
 }
 function composeDown(options, envFile, volumes = false) {
-    const args = ['down', '--remove-orphans'];
+    const args = ['down'];
     if (volumes)
         args.push('-v');
     const result = compose(options, envFile, args, false);

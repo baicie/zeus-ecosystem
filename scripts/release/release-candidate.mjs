@@ -376,6 +376,69 @@ export function gateReport(root, relative, options = {}) {
  * run is checked by `assert-gate-baseline.mjs`, which counts engines, and that
  * is the check that owns the three-engine claim. One check owning one claim.
  */
+/**
+ * The Playground's gates, which do not share the `passed` + count shape.
+ *
+ * Every other gate report answers one boolean. The Playground writes three
+ * different documents, and the most important one — the cross-version
+ * rehearsal — answers **three** questions that must not be collapsed:
+ *
+ *   IMAGE_ROLLBACK     can the image go back to the previous version at all
+ *   STORAGE_ROLLBACK   do the user's projects and settings survive the trip
+ *   COMPILER_ROLLBACK  does the inherited project still build and run
+ *
+ * A run can preserve every byte and still fail to execute it — that is what a
+ * permissive engine flag against an old image produces — so a single `passed`
+ * would report a failed upgrade as a successful one. `playgroundGateVerdicts`
+ * returns them separately and the dimension requires all three.
+ */
+export const PLAYGROUND_GATES = [
+  {
+    name: 'playground image acceptance',
+    path: 'apps/playground/temp/playground-image/report.json',
+    verdict: report => report.decision === 'PASSED',
+    count: report => (Array.isArray(report.checks) ? report.checks.length : 0),
+    floor: 12,
+  },
+  {
+    name: 'playground sandbox CSP',
+    path: 'apps/playground/temp/playground-sandbox-csp/report.json',
+    verdict: report =>
+      Array.isArray(report.checks) && report.checks.every(check => check.passed === true),
+    count: report => (Array.isArray(report.checks) ? report.checks.length : 0),
+    floor: 1,
+  },
+  {
+    name: 'playground visual',
+    path: 'apps/playground/temp/playground-visual/report.json',
+    verdict: report => report.passed === true,
+    count: report => (Array.isArray(report.comparisons) ? report.comparisons.length : 0),
+    floor: 1,
+  },
+]
+
+/**
+ * The three cross-version verdicts, read apart.
+ *
+ * Returns `undefined` when there is no report at all — which the caller must
+ * treat as "nobody looked", not as "it passed".
+ */
+export function playgroundUpgradeVerdicts(root) {
+  const report = readJson(join(root, 'apps/playground/temp/playground-upgrade/report.json'))
+  if (!report || report.schema !== 'zeus.playground-upgrade-rehearsal/v2') return undefined
+  const gates = report.gates ?? {}
+  const verdict = name => ({
+    passed: gates[name]?.passed === true,
+    steps: Number.isFinite(gates[name]?.steps) ? gates[name].steps : 0,
+    failed: Array.isArray(gates[name]?.failed) ? gates[name].failed : [],
+  })
+  return {
+    IMAGE_ROLLBACK: verdict('IMAGE_ROLLBACK'),
+    STORAGE_ROLLBACK: verdict('STORAGE_ROLLBACK'),
+    COMPILER_ROLLBACK: verdict('COMPILER_ROLLBACK'),
+  }
+}
+
 export const GATES = [
   { name: 'admin browser acceptance', path: 'apps/admin/temp/admin-browser/report.json', floor: 14 },
   { name: 'admin permissions', path: 'apps/admin/temp/admin-permissions/report.json', floor: 16 },

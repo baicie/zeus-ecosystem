@@ -298,6 +298,100 @@ export function revisionMismatch(inspectedRevision, appCommit) {
     : 'the image carries no org.opencontainers.image.revision label'
 }
 
+/**
+ * The packages physically present in an image.
+ *
+ * Reads the runtime filesystem, so a package that was declared and pruned, or
+ * copied in from a base layer, appears as it actually is. Bounded: an image
+ * with an unexpectedly large tree returns a count and a note rather than
+ * megabytes of JSON.
+ */
+function readImageInventory(productId, tag) {
+  /*
+   * Read with the tools the image actually has.
+   *
+   * The first version shelled out to `node` to parse each package.json, which
+   * returns nothing on an nginx image — no node binary, no error, an inventory
+   * of zero. A silent zero reads as "no packages", which is a statement about
+   * the artifact and a false one.
+   *
+   * `sed` is present everywhere these images build from; the fields are one per
+   * line in every package.json they contain.
+   */
+  /*
+   * Written in POSIX sh, not bash.
+   *
+   * Two versions of this failed for shell reasons, not inventory reasons: a
+   * `\(…\)` sed group is a syntax error in dash, and a `[ … ] && echo` body
+   * makes the final loop iteration's status the script's. The `\(` is a literal
+   * backslash-paren to sh, which is why the error read `Syntax error: "("
+   * unexpected`.
+   *
+   * `grep -o` avoids both: it needs no grouping, and it either matches or does
+   * not without failing the script.
+   */
+  /*
+   * Written in POSIX sh, and without a regex group anywhere.
+   *
+   * Three versions of this failed for shell reasons rather than inventory
+   * reasons: a `\(…\)` sed group is `Syntax error: "(" unexpected` in dash,
+   * and a `[ … ] && echo` body makes the final loop iteration's status the
+   * script's. `grep -o` plus `cut -d'"' -f4` needs neither grouping nor a
+   * failing test: the value is simply the fourth quote-delimited field of
+   * `"name": "yarn"`.
+   */
+  /*
+   * Written in POSIX sh, with a single-quoted grep pattern and no regex group.
+   *
+   * Four versions of this failed for shell reasons rather than inventory
+   * reasons: a `\(...\)` sed group is `Syntax error: "(" unexpected` in
+   * dash; a `[ ... ] && echo` body makes the final loop iteration's status the
+   * script's; and building the command by string concatenation stripped the
+   * quotes out of the grep pattern, so the shell saw `grep -o ""name""`.
+   *
+   * The pattern is single-quoted here and the value is the fourth
+   * quote-delimited field of `"name": "yarn"`, which needs neither grouping
+   * nor escaping.
+   */
+  const script = `find / -xdev -name package.json -not -path "*/proc/*" 2>/dev/null | head -400 | while read -r p; do
+  name=$(grep -oE '"name"[[:space:]]*:[[:space:]]*"[^"]*"' "$p" | head -1 | cut -d'"' -f4)
+  version=$(grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$p" | head -1 | cut -d'"' -f4)
+  if [ -n "$name" ] && [ -n "$version" ]; then echo "$name@$version"; fi
+done | sort -u || true`
+  try {
+    const output = docker(['run', '--rm', '--network', 'none', '--entrypoint', 'sh', tag, '-c', script])
+    const packages = output.split('\n').map(line => line.trim()).filter(Boolean)
+    return {
+      source: 'image filesystem',
+      product: productId,
+      count: packages.length,
+      packages,
+      truncatedAt: 400,
+    }
+  } catch (error) {
+    /*
+     * An image with no `node` binary cannot run the reader. That is a fact
+     * about the artifact worth recording, not a reason to fail the build.
+     */
+    /*
+     * The error is kept in the record. A zero with no reason is
+     * indistinguishable from "this image has no packages", which is what the
+     * first run of this reader produced on a Node image that has 186 of them.
+     */
+    console.warn(
+      `[build-image] ${productId}: package inventory failed: ` +
+        `${error instanceof Error ? error.message.slice(0, 300) : String(error)}`,
+    )
+    return {
+      source: 'image filesystem',
+      product: productId,
+      count: 0,
+      packages: [],
+      error: error instanceof Error ? error.message.slice(0, 400) : String(error),
+    }
+  }
+}
+
 export async function buildProduct(options) {
   const {
     root = process.cwd(),
@@ -390,6 +484,42 @@ export async function buildProduct(options) {
         }
       : { imageDigest: null }),
     imageReference: push ? reference : null,
+    /*
+     * Four identities that are routinely conflated, named so they cannot be.
+     *
+     *   localImageId      the daemon's config digest — names bytes on *this*
+     *                     machine and nothing else
+     *   configDigest      the OCI config blob digest, which is the same value
+     *                     when the image is pushed unmodified but is not a
+     *                     registry identity
+     *   manifestDigest    the platform manifest in a registry; what a rollback
+     *                     must use
+     *   indexDigest       the multi-platform index, when one exists
+     *
+     * A tag is absent from this list on purpose: a tag is a pointer, and a
+     * rollback that follows one can land on different bytes tomorrow.
+     */
+    identities: {
+      localImageId: inspected.imageId ?? null,
+      configDigest: null,
+      manifestDigest: push
+        ? docker(['image', 'inspect', localTag, '--format', '{{index .RepoDigests 0}}']).split('@')[1] ?? null
+        : null,
+      indexDigest: null,
+      note: push
+        ? 'manifestDigest is the registry identity; the others are recorded for comparison'
+        : 'this build was not pushed: no registry identity exists, and a local id is not one',
+    },
+    /*
+     * A package inventory, computed from the image's own filesystem rather than
+     * from the lockfile. The lockfile says what the build intended to install;
+     * this says what is in the artifact.
+     *
+     * It is a list, not a CycloneDX document: the shape a consumer needs is
+     * name@version and where it sits, and generating a full SBOM format here
+     * would be a schema nobody in this repository validates.
+     */
+    sbom: readImageInventory(productId, localTag),
     /*
      * The platform actually built, and separately what the declaration claims.
      *

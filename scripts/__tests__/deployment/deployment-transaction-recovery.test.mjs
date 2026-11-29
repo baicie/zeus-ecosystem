@@ -699,6 +699,24 @@ describe('rollback partial recovery reporting', () => {
         fs.writeFileSync(aiBackup, 'ai');
         const previous = {
             containers: {
+                playground: {
+                    key: 'playground',
+                    name: 'zeus-playground-old',
+                    image: 'zeus-playground:old',
+                    imageId: 'sha256:old-playground',
+                    running: true,
+                    mounts: [],
+                    env: {},
+                },
+                workbench: {
+                    key: 'workbench',
+                    name: 'zeus-workbench-old',
+                    image: 'zeus-workbench:old',
+                    imageId: 'sha256:old-workbench',
+                    running: true,
+                    mounts: [],
+                    env: {},
+                },
                 admin: {
                     key: 'admin',
                     name: 'zeus-admin-old',
@@ -739,11 +757,20 @@ describe('rollback partial recovery reporting', () => {
                 admin: '',
                 'ai-workbench': '',
             },
+            /*
+             * The real container names, not placeholders.
+             *
+             * The rollback verifies each service by inspecting the container
+             * `layout.containers` names; with `'a'` and `'h'` that inspection
+             * asked Docker about containers that do not exist, and the service
+             * check reported every one as absent. A fixture that names
+             * containers has to name the ones the fixture creates.
+             */
             containers: {
-                playground: 'p',
-                admin: 'a',
-                aiHost: 'h',
-                workbench: 'w',
+                playground: 'zeus-playground-old',
+                admin: 'zeus-admin-old',
+                aiHost: 'zeus-ai-old',
+                workbench: 'zeus-workbench-old',
             },
             ports: {
                 playgroundHost: 1,
@@ -778,8 +805,19 @@ describe('rollback partial recovery reporting', () => {
         let failure;
         let rollbackResult;
         try {
+            /*
+             * The container state is stubbed because this test is about the
+             * *reporting* of a partial recovery, not about Docker.
+             *
+             * `rollbackDeployment` now verifies each service against the image
+             * it ran before the switch, and that check reads real containers.
+             * The first version of this test stubbed only `renameContainer`, so
+             * the new verification found nothing running and reported
+             * `the service set is not the previous one` — a correct answer to a
+             * question the test never meant to ask.
+             */
             rollbackResult = rollbackDeployment(previous, layout, backups, options, path.join(root, 'runtime.env'), {
-                composeDown: () => { },
+                composeStop: () => { },
                 restoreDatabase: (_file, _dataDir, name) => {
                     events.push(`db:${name}`);
                 },
@@ -789,6 +827,18 @@ describe('rollback partial recovery reporting', () => {
                 },
                 renameContainer: () => true,
                 startContainer: () => true,
+                /*
+                 * Every service is at its previous image: this test is about a
+                 * workspace that failed to restore while the stack came back,
+                 * so the containers are the part that went right.
+                 */
+                inspectImageId: name =>
+                    ({
+                        'zeus-playground-old': 'sha256:old-playground',
+                        'zeus-admin-old': 'sha256:old-admin',
+                        'zeus-ai-old': 'sha256:old-ai',
+                        'zeus-workbench-old': 'sha256:old-workbench',
+                    })[name],
                 waitForHealth: () => true,
                 fetchBuildInfo: () => 'sha256:build-ok',
             });

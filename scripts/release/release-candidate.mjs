@@ -43,6 +43,7 @@
  *   node scripts/release/release-candidate.mjs --offline   # skip network checks
  */
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -311,6 +312,54 @@ export function isRealPlaygroundCrossVersion(report) {
 }
 
 /**
+ * What this candidate *is*, derived from inputs rather than from a clock.
+ *
+ * A timestamp is not an identity: two runs of the same tree an hour apart would
+ * get different ids, and a run of a changed tree would keep the same one. The
+ * id here is a digest over the things that decide what gets deployed — the
+ * ecosystem commit, the lockfile, the published pair, and the four images if
+ * they are known. Recompute it and the same inputs give the same id.
+ */
+export function candidateIdentity({ commit, lockfileSha256, pair, images }) {
+  const imageLines = Object.entries(images ?? {})
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .map(([product, digest]) => `${product}=${digest}`)
+  const material = [
+    `ecosystem=${commit}`,
+    `lockfile=${lockfileSha256 ?? 'unknown'}`,
+    `core=${pair?.core?.commit ?? 'unknown'}`,
+    `ui=${pair?.ui?.commit ?? 'unknown'}`,
+    ...imageLines,
+  ].join('\n')
+  return {
+    candidateId: `sha256:${createHash('sha256').update(material).digest('hex')}`,
+    ecosystemCommit: commit,
+    lockfileSha256: lockfileSha256 ?? null,
+    coreCommit: pair?.core?.commit ?? null,
+    uiCommit: pair?.ui?.commit ?? null,
+    images: images ?? {},
+  }
+}
+
+/**
+ * Whether a report's own identity matches this candidate.
+ *
+ * Reports record their commit under different names — `commit`, `sourceCommit`,
+ * `coreCommit`, or nothing at all. A report with no commit is `UNSTAMPED`: it
+ * may well be about this tree, but nothing says so, and "probably this one" is
+ * how a stale pass becomes this candidate's evidence.
+ */
+export function reportMatchesCandidate(report, identity) {
+  const reported =
+    report?.sourceCommit ??
+    report?.commit ??
+    report?.ecosystemCommit ??
+    report?.appCommit
+  if (typeof reported !== 'string' || reported === '') return 'UNSTAMPED'
+  return reported === identity.ecosystemCommit ? 'MATCHES' : 'STALE'
+}
+
+/**
  * Whether a report describes the commit under test.
  *
  * Reports that record no commit are `UNSTAMPED`: they may well be about this
@@ -320,6 +369,34 @@ export function commitVerdict(reported, expected) {
   if (typeof reported !== 'string' || !FULL_SHA.test(reported)) return 'UNSTAMPED'
   if (reported === expected) return 'MATCHES'
   return 'STALE'
+}
+
+/** The lockfile digest, or undefined when the repository has none. */
+function readLockfileSha(root) {
+  for (const name of ['pnpm-lock.yaml', 'package-lock.json']) {
+    const file = join(root, name)
+    if (existsSync(file)) {
+      return createHash('sha256').update(readFileSync(file)).digest('hex')
+    }
+  }
+  return undefined
+}
+
+/**
+ * The image digests this candidate would deploy.
+ *
+ * Read from the delivery evidence each product's build writes, when it exists.
+ * Absent evidence is an empty map, not an error: a candidate can be evaluated
+ * before any image is built, and the identity simply covers fewer inputs.
+ */
+function readImageDigests(root) {
+  const out = {}
+  for (const product of ['playground', 'admin', 'ai-host', 'ai-workbench']) {
+    const file = join(root, 'temp', 'deploy', 'local', `image-${product}.json`)
+    const value = readJson(file)
+    if (value?.imageId) out[product] = value.imageId
+  }
+  return out
 }
 
 function dimension(name, verdict, detail, evidence = undefined) {
@@ -614,7 +691,30 @@ export function buildCandidate(root, options = {}) {
   )
 
   /* ---- unit tests and browser gates ---------------------------------- */
-  const gateResults = GATES.map(gate => ({ gate, report: gateReport(root, gate.path) }))
+  /*
+   * Every gate report is checked against this candidate's commit.
+   *
+   * A report from another tree used to count: `gateReport` asked only for
+   * `passed` and a count. A green run from last week would satisfy today's
+   * candidate, which is the specific confusion this dimension is supposed to
+   * prevent.
+   */
+  const identity = candidateIdentity({
+    commit,
+    lockfileSha256: readLockfileSha(root),
+    pair,
+    images: readImageDigests(root),
+  })
+  const gateResults = GATES.map(gate => {
+    const report = gateReport(root, gate.path)
+    return {
+      gate,
+      report,
+      commitVerdict: report.present
+        ? reportMatchesCandidate(readJson(join(root, gate.path)), identity)
+        : 'NO_REPORT',
+    }
+  })
   /*
    * The Playground gates do not share the `passed` + count shape, so they are
    * evaluated by their own predicates rather than forced through `gateReport`.
@@ -642,15 +742,22 @@ export function buildCandidate(root, options = {}) {
    * a different next step.
    */
   const short = [
-    ...gateResults.map(({ gate, report }) => ({
+    ...gateResults.map(({ gate, report, commitVerdict: verdict }) => ({
       name: gate.name,
       floor: gate.floor,
       present: report.present,
       passed: report.passed,
       count: report.count,
+      commitVerdict: verdict,
     })),
-    ...playgroundResults,
-  ].filter(entry => !entry.present || !entry.passed || entry.count < entry.floor)
+    ...playgroundResults.map(entry => ({ ...entry, commitVerdict: 'NOT_CHECKED' })),
+  ].filter(
+    entry =>
+      !entry.present ||
+      !entry.passed ||
+      entry.count < entry.floor ||
+      entry.commitVerdict === 'STALE',
+  )
 
   /*
    * The cross-version rehearsal is its own entry because it answers three
@@ -702,9 +809,11 @@ export function buildCandidate(root, options = {}) {
             .map(entry =>
               !entry.present
                 ? `${entry.name}: no report`
-                : !entry.passed
-                  ? `${entry.name}: did not pass${entry.detail ? ` (${entry.detail})` : ''}`
-                  : `${entry.name}: ${entry.count} checks, floor ${entry.floor}`,
+                : entry.commitVerdict === 'STALE'
+                  ? `${entry.name}: the report is from another commit, not this candidate`
+                  : !entry.passed
+                    ? `${entry.name}: did not pass${entry.detail ? ` (${entry.detail})` : ''}`
+                    : `${entry.name}: ${entry.count} checks, floor ${entry.floor}`,
             )
             .join('; '),
         ),

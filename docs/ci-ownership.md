@@ -41,6 +41,51 @@ documented as such below.
 | `ai-apps.yml` | Do the AI apps typecheck, unit-test, build, and pass their browser gates? Does Admin? Does the host serve its protocol after a restart? |
 | `app-images.yml` | Does each image build, start, answer health, stay within budget, and record its evidence? |
 | `ci.yml` | Do the repository's own policies hold, and is the deployment plan contract intact? |
+| `core-smoke.yml` | Does the published Core still serve a consumer of this repository? |
+| `published-pair-preflight.yml` | Is the published pair internally consistent before a consumer run? |
+| `product-deployment.yml` | Is a deployment environment ready (preflight), and does the stack work (rehearse)? **Manual only; it cannot deploy.** |
+
+## Runner images: pinned, never `ubuntu-latest`
+
+On 2026-11-24 `ubuntu-latest` resolved to 26.04 and Playwright refused to
+install — `Playwright does not support chromium on ubuntu26.04-x64`. The job
+died before printing anything useful and read like a network stall.
+
+Only the job that launches a browser was fixed at the time. The other four kept
+`ubuntu-latest` because they do not launch one and the promotion had not
+affected them. **"It did not break" is why they still carried a moving tag**,
+and a dependency that may change operating system each month makes the next
+failure unattributable. All seven now say `ubuntu-24.04`.
+
+## What the deployment workflow deliberately cannot do
+
+`product-deployment.yml` has three jobs — `guard`, `preflight`, `rehearse` —
+and no fourth. There is no `deploy` option, no job that runs
+`deploy:production`, and no input that reaches production. The production entry
+point is an operator running `pnpm deploy:production`, which itself demands
+`--confirm production`, an approved layout digest, and a correctly-permissioned
+secrets file.
+
+Putting a button on production deployment adds a second, weaker confirmation in
+front of the real one, and the weaker one is the one people press.
+
+Every input to the workflow is an enumerated value or a string that must match
+exactly (`<stage> <environment>`). No hostname, no credential, no shell
+fragment. The deployment target comes from repository variables, which need
+repository-admin rights to change.
+
+## Not verified
+
+- The new and changed workflows have not run on GitHub. `product-deployment.yml`
+  is new; the four runner changes swap a label. Both were checked locally for
+  structure only.
+- `product-deployment.yml` reads `vars.ZEUS_DEPLOYMENT_LAYOUT` and four
+  `vars.ZEUS_*_IMAGE` variables that **are not set in this repository yet**.
+  Until they are, the `preflight` job fails at the step that writes the layout,
+  naming the missing variable. That is the intended failure, but it means the
+  workflow cannot pass as the repository stands.
+- Whether the `production` environment has required reviewers is a GitHub-side
+  setting this repository cannot inspect.
 
 ## The one exception, and why it is still there
 

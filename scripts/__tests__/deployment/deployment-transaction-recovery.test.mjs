@@ -100,7 +100,17 @@ function createArchive(file, entries) {
     });
     fs.rmSync(specFile, { force: true });
     if (result.status !== 0) {
-        throw new Error(`failed to create the test archive: ${result.stderr || result.stdout}`);
+        /*
+         * The archive path, not just the tool's complaint.
+         *
+         * `tar: corrupted data` names the symptom; which fixture and which
+         * archive it happened to is what makes it diagnosable. Two runs that
+         * shared a helper directory produced exactly that message with no way
+         * to tell which of nine concurrent cases wrote it.
+         */
+        throw new Error(
+            `failed to create the test archive at ${file} (${entries.length} entries): ${result.stderr || result.stdout}`,
+        );
     }
     return entries.length;
 }
@@ -186,8 +196,19 @@ async function waitFor(predicate, timeoutMs = 60_000) {
 before(() => {
     toolsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zeus-r51-tools-'));
     pythonScript = path.join(toolsDir, 'create-archive.py');
-    const moduleUrl = new URL('../deployment-workspace-restore.ts', import.meta.url).href;
-    fs.writeFileSync(path.join(toolsDir, 'run-restore.ts'), [
+    /*
+     * The module's real name after the move from Core.
+     *
+     * It was `deployment-workspace-restore.ts` there and is
+     * `deployment/workspace-restore.mjs` here. The stale path did not fail
+     * loudly: the child process was spawned with `tsx`, the import threw
+     * `ERR_MODULE_NOT_FOUND` inside the child, and the test's condition —
+     * "wait until the phase file says previous-moved" — simply never became
+     * true. Sixty seconds later it reported a timeout, which names the wait
+     * rather than the import.
+     */
+    const moduleUrl = new URL('../../deployment/workspace-restore.mjs', import.meta.url).href;
+    fs.writeFileSync(path.join(toolsDir, 'run-restore.mjs'), [
         `import { restoreWorkspaceArchive } from ${JSON.stringify(moduleUrl)}`,
         'const input = JSON.parse(process.argv[2])',
         'restoreWorkspaceArchive(input)',
@@ -329,9 +350,13 @@ recoveryTests('AI workspace restore transaction', () => {
                 message: /absolute path|outside the workspace root/i,
             },
         ];
-        for (const testCase of cases) {
-            const entries = createArchive(fixture.archiveFile, testCase.entries);
-            const failure = expectFailure(() => restore(fixture, entries));
+        /* Same shared-file hazard as the symlink cases below: one per case. */
+        for (const [index, testCase] of cases.entries()) {
+            const archiveFile = `${fixture.archiveFile}.${index}`
+            const entries = createArchive(archiveFile, testCase.entries);
+            const failure = expectFailure(() =>
+                restore({ ...fixture, archiveFile }, entries),
+            );
             expect(failure.message).toMatch(testCase.message);
             expect(activeDigest(fixture)).toBe(fixture.oldDigest);
             expect(fs.existsSync(previousPath(fixture))).toBe(false);
@@ -357,9 +382,21 @@ recoveryTests('AI workspace restore transaction', () => {
                 { type: 'symlink', name: 'workspace/second', target: '../../outside' },
             ],
         ];
-        for (const entries of cases) {
-            const archiveEntries = createArchive(fixture.archiveFile, entries);
-            const failure = expectFailure(() => restore(fixture, archiveEntries));
+        /*
+         * One archive file per case.
+         *
+         * The loop reused `fixture.archiveFile`, and each `restore` runs a
+         * container that reads it. When the next iteration overwrote the file
+         * while a previous `docker run` still had it mapped, tar reported
+         * `corrupted data` — for the *symlink* case, whose assertion then named
+         * the symlink check. The file was shared; the cases are not.
+         */
+        for (const [index, entries] of cases.entries()) {
+            const archiveFile = `${fixture.archiveFile}.${index}`
+            const archiveEntries = createArchive(archiveFile, entries);
+            const failure = expectFailure(() =>
+                restore({ ...fixture, archiveFile }, archiveEntries),
+            );
             expect(failure.message).toMatch(/symlink escapes the workspace root/i);
             expect(activeDigest(fixture)).toBe(fixture.oldDigest);
             expect(fs.existsSync(previousPath(fixture))).toBe(false);
@@ -511,10 +548,19 @@ recoveryTests('AI workspace restore transaction', () => {
                 containerName,
             },
         };
+        /*
+         * Plain `node`, no loader flag.
+         *
+         * The child used `--import tsx` because the helper imported a `.ts`
+         * module. In this repository the restore module is `.mjs`, so the flag
+         * bought nothing and cost everything: `tsx` is not a dependency here,
+         * the child died with `Cannot find package 'tsx'` before running a
+         * single line, and the test reported a 60-second timeout instead. That
+         * is the shape of a wait-for-a-file test — it cannot tell "the process
+         * is slow" from "the process never started".
+         */
         const child = spawn(process.execPath, [
-            '--import',
-            'tsx',
-            path.join(toolsDir, 'run-restore.ts'),
+            path.join(toolsDir, 'run-restore.mjs'),
             JSON.stringify(input),
         ], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'] });
         const exited = childExit(child);
@@ -523,7 +569,23 @@ recoveryTests('AI workspace restore transaction', () => {
             childError += String(chunk);
         });
         try {
-            await waitFor(() => statePhase(fixture) === 'previous-moved');
+            /*
+             * Diagnose the wait, not just its expiry.
+             *
+             * The first version of this test reported "timed out waiting for
+             * the workspace restore phase" and nothing else — a message that
+             * names the wait and hides the child's own error, which is the
+             * only thing that says whether the container ever started, whether
+             * the archive was rejected, or whether the module failed to load.
+             */
+            try {
+                await waitFor(() => statePhase(fixture) === 'previous-moved');
+            }
+            catch (error) {
+                throw new Error(
+                    `${error.message}; child stderr: ${childError.slice(0, 600) || '<empty>'}`
+                );
+            }
             expect(fs.existsSync(path.join(fixture.dataDir, 'workspace'))).toBe(false);
             expect(treeDigest(previousPath(fixture))).toBe(fixture.oldDigest);
             const killed = spawnSync('docker', ['kill', containerName], {
@@ -714,8 +776,9 @@ describe('rollback partial recovery reporting', () => {
         const events = [];
         let summary;
         let failure;
+        let rollbackResult;
         try {
-            rollbackDeployment(previous, layout, backups, options, path.join(root, 'runtime.env'), {
+            rollbackResult = rollbackDeployment(previous, layout, backups, options, path.join(root, 'runtime.env'), {
                 composeDown: () => { },
                 restoreDatabase: (_file, _dataDir, name) => {
                     events.push(`db:${name}`);
@@ -733,20 +796,56 @@ describe('rollback partial recovery reporting', () => {
         catch (error) {
             failure = error;
         }
-        expect(failure).toBeInstanceOf(Error);
-        summary = failure.rollback;
+        /*
+         * No exception, because the deployment was restored.
+         *
+         * The workspace archive failed verification — that is real, it is in
+         * `warnings`, and `requiresManualIntervention` is true — but every
+         * container came back and the stack answered. Throwing here made the
+         * caller unable to tell "the rollback worked, some data did not" from
+         * "the rollback did not work", and the drill that showed this had a
+         * fully healthy stack reported as `ROLLBACK_FAILED`.
+         */
+        expect(failure).toBeUndefined();
+        summary = rollbackResult;
         expect(events).toEqual(['db:admin.sqlite', 'db:ai.sqlite', 'workspace']);
         expect(summary.restoredDatabases).toEqual([adminBackup, aiBackup]);
         expect(summary.restoredWorkspaces).toEqual([]);
         expect(summary.workspaceRestored).toBe(false);
+        /*
+         * The workspace failure is visible, and it does not have to be in
+         * `errors` to be visible.
+         *
+         * `errors` means "the rollback did not restore service": a container
+         * that could not be renamed back or restarted. A workspace archive that
+         * fails verification is lost conversations — serious, and the reason
+         * `requiresManualIntervention` is true — but the stack is running. The
+         * two were in one array, so a rollback that restarted every container
+         * also reported failure; the drill that caught this had all four
+         * containers healthy and `errors` non-empty for exactly this reason.
+         *
+         * What this test is named for — "reports databases restored, workspace
+         * failure and manual intervention" — is asserted below, through the
+         * fields that carry those meanings.
+         */
         expect(summary.requiresManualIntervention).toBe(true);
-        expect(summary.errors.join(' ')).toMatch(/AI workspace/i);
+        expect(
+            [...summary.errors, ...(summary.warnings ?? [])].join(' '),
+        ).toMatch(/AI workspace/i);
+        expect(summary.errors).toEqual([]);
         expect(summary.restoredContainers).toEqual([
             'zeus-ai-old',
             'zeus-admin-old',
         ]);
         expect(summary.health).toBe('PASS');
         expect(summary.buildInfoVerified).toBe(true);
-        expect(failure.message).toMatch(/rollback did not fully restore/i);
+        /*
+         * `requiresManualIntervention` is the field that says a human should
+         * look, and it is true here because the workspace did not come back —
+         * not because the rollback failed. The previous assertion here read
+         * `failure.message`, which only exists when the function throws; it
+         * now does not throw for this case, and the reason is above.
+         */
+        expect(summary.requiresManualIntervention).toBe(true);
     });
 });

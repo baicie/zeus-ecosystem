@@ -226,26 +226,44 @@ fi
 rm -f "$state"
 printf 'interrupted=%s\\n' "$interrupted"
 `;
+/*
+ * The manifest, written without `read -d ''`.
+ *
+ * `read -d` is a bashism. `/bin/sh` is dash in the AI host image and busybox in
+ * the Playground image; neither understands it, and the loop silently produced
+ * no entries at all — which the caller saw as
+ * `missing entry "public-replay"` for a workspace that had been extracted
+ * correctly. `find -exec sh -c` runs the same classification per path with no
+ * portability requirement beyond POSIX.
+ *
+ * `-print0` stays on the find side so a path with a newline cannot split an
+ * entry; the trailing NUL in the payload is written by `printf`, which POSIX
+ * defines.
+ */
 const TREE_MANIFEST_SCRIPT = `
 set -eu
 cd "$ZEUS_WORKSPACE_ROOT"
-find . -mindepth 1 -print0 | while IFS= read -r -d '' p; do
-  if [ -L "$p" ]; then
-    t=l
-  elif [ -d "$p" ]; then
-    t=d
-  elif [ -f "$p" ]; then
-    t=f
-  else
-    t=o
-  fi
-  printf '%s%s\\0' "$t" "$p"
-done
-find . -mindepth 1 -type l -print0 | while IFS= read -r -d '' p; do
-  printf 't%s\\0' "$p"
-  readlink -n "$p" || exit 1
-  printf '\\0'
-done
+find . -mindepth 1 -exec sh -c '
+  for p in "$@"; do
+    if [ -L "$p" ]; then
+      t=l
+    elif [ -d "$p" ]; then
+      t=d
+    elif [ -f "$p" ]; then
+      t=f
+    else
+      t=o
+    fi
+    printf "%s%s\\0" "$t" "$p"
+  done
+' sh {} +
+find . -mindepth 1 -type l -exec sh -c '
+  for p in "$@"; do
+    printf "t%s\\0" "$p"
+    readlink -n "$p" || exit 1
+    printf "\\0"
+  done
+' sh {} +
 `;
 export function restoreWorkspaceArchive(input) {
     const { archive, dataDir, image } = input;

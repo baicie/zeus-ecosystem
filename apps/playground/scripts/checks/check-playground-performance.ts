@@ -72,11 +72,74 @@ async function main(): Promise<void> {
     })
     const page = await context.newPage()
     const report = await measure(page)
+
+    /*
+     * The numbers mean nothing until something compares them.
+     *
+     * This check measured for months and printed JSON: `pnpm check:performance`
+     * exited 0 no matter what the bundle weighed. A gate that cannot fail is a
+     * report, and a report in a CI job is a step that costs two minutes and
+     * certifies nothing. The budgets below turn it into a gate.
+     *
+     * The values are the measured figures at the commit that introduced the
+     * budgets, rounded up, plus headroom on the ones that vary by machine. They
+     * are a starting line, not a historical record: there is no earlier budget
+     * to inherit, and pretending one exists would be worse than saying so.
+     */
+    const budgets = {
+      /*
+       * Total transfer, not a single chunk. The compiler WASM is 3.8 MB of it
+       * and is the product — a Playground without a compiler in the browser is
+       * a different product — so the budget guards against the rest growing,
+       * not against the reason the page exists.
+       */
+      totalTransferBytes: 6_000_000,
+      shellJavascriptBytes: 1_500_000,
+      cssBytes: 40_000,
+      firstEditableMs: 2_000,
+      firstPreviewMs: 3_000,
+      /*
+       * Heap growth across ten builds. A leak shows up here first, and the
+       * measurement is coarse enough that a threshold at the observed value
+       * would flap; this allows roughly one megabyte of growth for ten builds
+       * and would catch a build that retains its whole module graph.
+       */
+      heapGrowthBytes: 4_000_000,
+    }
+    const breaches = [
+      ['totalTransferBytes', report.initial.totalTransferBytes, budgets.totalTransferBytes],
+      ['shellJavascriptBytes', report.initial.shellJavascriptBytes, budgets.shellJavascriptBytes],
+      ['cssBytes', report.initial.cssBytes, budgets.cssBytes],
+      ['firstEditableMs', report.timing.firstEditableMs, budgets.firstEditableMs],
+      ['firstPreviewMs', report.timing.firstPreviewMs, budgets.firstPreviewMs],
+      ['heapGrowthBytes', report.cleanup.heapGrowthBytes, budgets.heapGrowthBytes],
+    ]
+      .filter(([, value, budget]) => Number(value) > Number(budget))
+      .map(([name, value, budget]) => `${name} ${String(value)} exceeds ${String(budget)}`)
+
+    const gateReport = {
+      schema: 'zeus.playground-performance/v1',
+      checkedAt: new Date().toISOString(),
+      engine: report.engine,
+      budgets,
+      measurements: report,
+      breaches,
+      passed: breaches.length === 0,
+    }
+    await fs.mkdir(path.join(root, 'temp/playground-performance'), { recursive: true })
+    await fs.writeFile(
+      path.join(root, 'temp/playground-performance/report.json'),
+      `${JSON.stringify(gateReport, null, 2)}\n`,
+    )
     await fs.writeFile(
       path.join(output, 'performance.json'),
       `${JSON.stringify(report, null, 2)}\n`,
     )
     console.log(JSON.stringify(report, null, 2))
+    if (breaches.length > 0) {
+      throw new Error(`performance budget exceeded: ${breaches.join('; ')}`)
+    }
+    console.log('performance budgets hold')
   } finally {
     await browser.close()
     await closeServer(server)

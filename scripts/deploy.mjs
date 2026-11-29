@@ -67,6 +67,7 @@ import {
   validateDeploymentManifest,
 } from './deployment/acceptance.mjs'
 import { collectArtifactFiles, computeArtifactDigest } from './deployment/build-info.mjs'
+import { acquireDeploymentLock } from './deployment/transaction.mjs'
 import {
   advanceJournal,
   isMutatingPhase,
@@ -1619,6 +1620,17 @@ async function recoverFromJournal({ journal, stateDir, values }) {
     return planned
   }
 
+  /*
+   * The same lock a deployment takes, for the same reason.
+   *
+   * Recovery changes containers and data. A recovery running beside a live
+   * deployment would move the stack twice, and the second mover would win with
+   * a previous-state record describing neither. The lock is what serialises
+   * them; it is taken here, after the journal has been read, so a concurrent
+   * deployment cannot slip in between the decision and the action.
+   */
+  const recoveryLock = acquireDeploymentLock(stateDir)
+
   const pair = pairIdentity()
   let restored
   let failure
@@ -1653,6 +1665,8 @@ async function recoverFromJournal({ journal, stateDir, values }) {
   } catch (error) {
     failure = error
     restored = error.rollback
+  } finally {
+    recoveryLock.release()
   }
 
   /*
@@ -1875,6 +1889,7 @@ function main() {
       confirm: { type: 'string' },
       report: { type: 'string' },
       'deploy-id': { type: 'string' },
+      'abandon-journal': { type: 'string' },
       plan: { type: 'string' },
       'plan-sha256': { type: 'string' },
       evidence: { type: 'string' },

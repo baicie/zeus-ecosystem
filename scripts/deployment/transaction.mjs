@@ -278,6 +278,28 @@ function createRuntimeConfiguration(options) {
         : `http://127.0.0.1:${layout.ports.admin}`;
     const adminDatabaseFile = path.join(layout.dataDirs.admin, 'admin.sqlite');
     const bootstrap = !fs.existsSync(adminDatabaseFile);
+    /*
+     * The two Playground origins are runtime inputs the compose template
+     * refuses to start without, and this writer did not produce them.
+     *
+     * `compose.yml` interpolates `ZEUS_PLAYGROUND_HOST_ORIGIN` into the
+     * sandbox's `frame-ancestors` and `ZEUS_SANDBOX_ORIGIN` into the host's
+     * `frame-src`, both guarded with `:?` so a missing value stops the stack
+     * instead of silently dropping isolation. After the move from Core the
+     * template kept that requirement while the environment writer stopped
+     * emitting the values, so *every* deployment — local and production —
+     * failed at `compose up` with `required variable ZEUS_SANDBOX_ORIGIN is
+     * missing a value`. Found by the first full simulation after the move.
+     *
+     * `layout.sandboxUrl` is the sandbox document URL; its origin is the value
+     * the host's `frame-src` must allow.
+     */
+    const sandboxOrigin = production
+        ? new URL(layout.sandboxUrl).origin
+        : `http://127.0.0.1:${layout.ports.playgroundSandbox}`;
+    const playgroundHostOrigin = production
+        ? new URL(layout.products['native-lab']).origin
+        : `http://127.0.0.1:${layout.ports.playgroundHost}`;
     const lines = [
         `ZEUS_PLAYGROUND_IMAGE=${runtimeImage(options.images.playground)}`,
         `ZEUS_ADMIN_IMAGE=${runtimeImage(options.images.admin)}`,
@@ -294,8 +316,22 @@ function createRuntimeConfiguration(options) {
         `ZEUS_ADMIN_PORT=${layout.ports.admin}`,
         'ZEUS_AI_WORKBENCH_BIND=127.0.0.1',
         `ZEUS_AI_WORKBENCH_PORT=${layout.ports.workbench}`,
-        `ZEUS_ADMIN_DATA_DIR=${layout.dataDirs.admin}`,
-        `ZEUS_AI_DATA_DIR=${layout.dataDirs.ai}`,
+        /*
+         * The bind *source* only. These two names are read twice by
+         * `compose.yml` — once as the host side of the volume, once as the
+         * container-side environment — so a host path in the environment is a
+         * path the container does not have. Admin then fails with
+         * `ERR_SQLITE_ERROR: unable to open database file`, and the acceptance
+         * sees `HTTP 401` because nothing is serving.
+         *
+         * The image already carries `/data/admin.sqlite` as its default, and
+         * `layout.dataDirs` is the host directory the transaction creates and
+         * backs up. They are named separately here: `ZEUS_ADMIN_VOLUME`,
+         * `ZEUS_AI_VOLUME` for the host side, and the container path is fixed
+         * by the template at `/data`.
+         */
+        `ZEUS_ADMIN_VOLUME=${layout.dataDirs.admin}`,
+        `ZEUS_AI_VOLUME=${layout.dataDirs.ai}`,
         `ZEUS_ADMIN_EMAIL=${envValue(adminEmail)}`,
         `ZEUS_ADMIN_PASSWORD=${envValue(adminPassword)}`,
         `ZEUS_ADMIN_VIEWER_PASSWORD=${envValue(viewerPassword)}`,
@@ -306,10 +342,19 @@ function createRuntimeConfiguration(options) {
         'ZEUS_ADMIN_ACCEPTANCE_USER_ID=acceptance',
         'ZEUS_ADMIN_ACCEPTANCE_TTL_MINUTES=120',
         'ZEUS_ADMIN_TRUST_PROXY=true',
-        `ZEUS_ADMIN_ORIGINS=${envValue(adminOrigin)}`,
+        /*
+         * `ZEUS_ADMIN_ORIGIN` (singular) is what the template requires and what
+         * the Admin server reads for its same-origin check. `ZEUS_ADMIN_ORIGINS`
+         * is the plural list this writer used to emit, which no template
+         * consumes — the variable existed only here, so removing it changes
+         * nothing a product reads.
+         */
+        `ZEUS_ADMIN_ORIGIN=${envValue(adminOrigin)}`,
         `ZEUS_AI_ORIGINS=${envValue(aiOrigin)}`,
         'ZEUS_AI_PUBLIC_REPLAY=true',
         'ZEUS_AI_TRUST_PROXY=true',
+        `ZEUS_SANDBOX_ORIGIN=${envValue(sandboxOrigin)}`,
+        `ZEUS_PLAYGROUND_HOST_ORIGIN=${envValue(playgroundHostOrigin)}`,
         ...ai.lines,
         '',
     ];

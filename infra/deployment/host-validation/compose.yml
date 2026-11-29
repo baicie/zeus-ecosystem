@@ -60,7 +60,7 @@ services:
       ZEUS_AI_TENANTS: ${ZEUS_AI_TENANTS:?set ZEUS_AI_TENANTS to tenant JSON}
       ZEUS_AI_ORIGINS: ${ZEUS_AI_ORIGINS:-http://127.0.0.1:8083}
     volumes:
-      - ${ZEUS_AI_DATA_DIR:-./.data/ai}:/data
+      - ${ZEUS_AI_VOLUME:-./.data/ai}:/data
     read_only: true
     tmpfs:
       - /tmp
@@ -127,8 +127,19 @@ services:
       ZEUS_ADMIN_PASSWORD: ${ZEUS_ADMIN_PASSWORD:?set ZEUS_ADMIN_PASSWORD for the bootstrap administrator}
       ZEUS_ADMIN_EMAIL: ${ZEUS_ADMIN_EMAIL:-admin@example.test}
       ZEUS_ADMIN_BOOTSTRAP: ${ZEUS_ADMIN_BOOTSTRAP:-true}
+      # The dedicated acceptance account. The transaction generates these and
+      # the deployment acceptance signs in with them; without the forwarding the
+      # account is never created, every login returns 401, and the failure reads
+      # as "the Admin is not serving" rather than "the Admin was never given a
+      # user to serve". The password is written into the env file the compose
+      # run reads, so it never appears in a command line.
+      ZEUS_ADMIN_ACCEPTANCE_EMAIL: ${ZEUS_ADMIN_ACCEPTANCE_EMAIL:-}
+      ZEUS_ADMIN_ACCEPTANCE_PASSWORD: ${ZEUS_ADMIN_ACCEPTANCE_PASSWORD:-}
+      ZEUS_ADMIN_ACCEPTANCE_USER_ID: ${ZEUS_ADMIN_ACCEPTANCE_USER_ID:-acceptance}
+      ZEUS_ADMIN_ACCEPTANCE_TTL_MINUTES: ${ZEUS_ADMIN_ACCEPTANCE_TTL_MINUTES:-120}
+      ZEUS_ADMIN_TRUST_PROXY: ${ZEUS_ADMIN_TRUST_PROXY:-true}
     volumes:
-      - ${ZEUS_ADMIN_DATA_DIR:-./.data/admin}:/data
+      - ${ZEUS_ADMIN_VOLUME:-./.data/admin}:/data
     read_only: true
     tmpfs:
       - /tmp

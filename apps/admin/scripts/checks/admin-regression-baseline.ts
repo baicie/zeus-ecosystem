@@ -189,7 +189,11 @@ const MASKS: Record<string, { x: number; y: number; width: number; height: numbe
 }
 
 /** Fraction of pixels that differ outside a scenario's masks. */
-function compareUnmasked(a: Buffer, b: Buffer, masks: { x: number; y: number; width: number; height: number }[]) {
+function compareUnmasked(
+  a: Buffer,
+  b: Buffer,
+  masks: { x: number; y: number; width: number; height: number }[],
+): { differenceRatio?: number; incomparable?: string; compared?: number } {
   const left = decodePng(a)
   const right = decodePng(b)
   if (left.width !== right.width || left.height !== right.height) {
@@ -238,7 +242,7 @@ const reproducibility = []
   const unstable = reproducibility.filter(
     entry =>
       entry.incomparable !== undefined ||
-      entry.differenceRatio > 0 ||
+      (entry.differenceRatio ?? 0) > 0 ||
       !entry.textSame ||
       !entry.landmarksSame,
   )
@@ -246,7 +250,7 @@ const reproducibility = []
   console.log('\n=== reproducibility: this build against itself, two fresh servers ===')
   for (const entry of reproducibility) {
     console.log(
-      `  ${entry.scenario.padEnd(11)} ${entry.incomparable ? `INCOMPARABLE (${entry.incomparable})` : `${(entry.differenceRatio * 100).toFixed(4)}%`}` +
+      `  ${entry.scenario.padEnd(11)} ${entry.incomparable ? `INCOMPARABLE (${entry.incomparable})` : `${((entry.differenceRatio ?? 0) * 100).toFixed(4)}%`}` +
         `  text=${entry.textSame ? 'same' : 'DIFFERS'}  landmarks=${entry.landmarksSame ? 'same' : 'DIFFERS'}`,
     )
   }
@@ -281,7 +285,7 @@ const reproducibility = []
   /* ---- write or compare against the baseline ---- */
   if (writeBaseline) {
     fs.mkdirSync(BASELINE, { recursive: true })
-    const scenarios = {}
+    const scenarios: Record<string, { text: string; landmarks: string[]; sha256: string }> = {}
     for (const scenario of SCENARIOS) {
       const file = path.join(BASELINE, `${scenario.name}.png`)
       fs.writeFileSync(file, first[scenario.name].png)
@@ -322,22 +326,23 @@ const reproducibility = []
       return { scenario: scenario.name, verdict: 'MISSING', detail: 'the baseline has no image for this scenario' }
     }
     const comparison = compareUnmasked(fs.readFileSync(file), first[scenario.name].png, MASKS[scenario.name] ?? [])
+    const ratio = comparison.differenceRatio ?? 1
     const verdict =
       comparison.incomparable !== undefined
         ? 'INCOMPARABLE'
-        : comparison.differenceRatio > DEFAULT_SCREENSHOT_THRESHOLD
+        : ratio > DEFAULT_SCREENSHOT_THRESHOLD
           ? 'REGRESSION'
-          : comparison.differenceRatio > 0
+          : ratio > 0
             ? 'DRIFT'
             : 'IDENTICAL'
     return {
       scenario: scenario.name,
       verdict,
-      differenceRatio: comparison.differenceRatio,
+      differenceRatio: ratio,
       incomparable: comparison.incomparable,
       detail:
         comparison.incomparable ??
-        `${(comparison.differenceRatio * 100).toFixed(4)}% of pixels differ (threshold ${(DEFAULT_SCREENSHOT_THRESHOLD * 100).toFixed(2)}%)`,
+        `${(ratio * 100).toFixed(4)}% of pixels differ (threshold ${(DEFAULT_SCREENSHOT_THRESHOLD * 100).toFixed(2)}%)`,
     }
   })
 

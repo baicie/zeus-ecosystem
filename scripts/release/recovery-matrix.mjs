@@ -36,7 +36,7 @@ import { execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { withGateIdentity } from './gate-identity.mjs'
@@ -52,7 +52,16 @@ const keep = args.includes('--keep')
 const only = value('--scenario')
 
 const RUN_ID = `${process.pid}-${Date.now().toString(36)}`
-const OUT = resolve(value('--out') ?? join(root, 'temp', 'deploy', 'recovery'))
+/*
+ * Per-run directories under one stable evidence location.
+ *
+ * The reports that survive live in `temp/deploy/recovery/evidence/`; the
+ * machinery — compose files, image tarballs, per-case state — is deleted as
+ * each case finishes. That keeps `temp/deploy/` bounded no matter how often the
+ * matrix runs, which is the problem this file created and did not clean up.
+ */
+const OUT_ROOT = resolve(value('--out') ?? join(root, 'temp', 'deploy', 'recovery'))
+const OUT = join(OUT_ROOT, RUN_ID)
 const STATE = resolve(value('--state-dir') ?? join(OUT, 'state', RUN_ID))
 
 /*
@@ -402,7 +411,7 @@ async function main() {
     const tenant = `r${SCENARIOS.indexOf(scenario)}-${RUN_ID.split('-')[1] ?? RUN_ID}`
 
     let stateDir = join(STATE, scenario.name, 'zeus')
-    const outDir = join(OUT, RUN_ID, scenario.name)
+    const outDir = join(OUT, scenario.name)
     mkdirSync(outDir, { recursive: true })
 
     console.log(`\n=== ${scenario.name}: ${scenario.description} ===`)
@@ -552,6 +561,17 @@ async function main() {
           ? 'NOT_RUN'
           : 'recovery-incomplete'
 
+    /*
+     * The recovery report is copied out before the case directory is removed:
+     * a path into a directory this run deletes is not evidence, and the
+     * evidence bundle resolves these paths on a later invocation.
+     */
+    const keptReport = report ? join(OUT_ROOT, 'evidence', RUN_ID, scenario.name, 'recovery.json') : undefined
+    if (keptReport) {
+      mkdirSync(dirname(keptReport), { recursive: true })
+      writeFileSync(keptReport, `${JSON.stringify(report, null, 2)}\n`)
+    }
+
     cases.push({
       scenario: scenario.name,
       description: scenario.description,
@@ -571,12 +591,22 @@ async function main() {
           }
         : undefined,
       requiresManualIntervention: report?.verdict?.requiresManualIntervention,
-      report: report ? `temp/deploy/recovery/${RUN_ID}/${scenario.name}/recover/recovery.json` : undefined,
+      report: keptReport ? relative(root, keptReport) : undefined,
       ...(report ? {} : { reason: `recover produced no report: ${recovered.output.slice(-400)}` }),
     })
 
     cleanupContainers(tenant)
-    if (!keep) rmSync(stateDir, { recursive: true, force: true })
+    if (!keep) {
+      /*
+       * The whole case directory. Each one keeps a baseline compose file and
+       * four image tarballs — 1-2 GB per case — and removing only `state` left
+       * them behind: `temp/deploy/recovery/` reached 14.7 GB in one afternoon,
+       * a gitignored directory nobody was watching.
+       */
+      rmSync(outDir, { recursive: true, force: true })
+      rmSync(stateDir, { recursive: true, force: true })
+      if (baselineState !== stateDir) rmSync(baselineState, { recursive: true, force: true })
+    }
   }
 
   /*
@@ -638,7 +668,7 @@ async function main() {
         : 'INCOMPLETE',
   })
 
-  const file = join(OUT, 'recovery.json')
+  const file = join(OUT_ROOT, 'recovery.json')
   mkdirSync(dirname(file), { recursive: true })
   writeFileSync(file, `${JSON.stringify(document, null, 2)}\n`)
 

@@ -5,6 +5,16 @@
 本轮只做第一批：A（AI 跨版本）、B（数据兼容聚合）、C（证据核验）、D（镜像交付接通）、
 E（三 GUI 视觉）。第二批起需要维护者授权，见末节。
 
+除要求的五项之外，还修掉三个「让门禁读不到自己的证据」的真实缺陷，每个都有同样的形状——
+读取器只认一种拼写或一条路径，于是把通过的报告报成缺失：
+
+| 缺陷 | 症状 |
+| --- | --- |
+| `gate-identity` 是 `.ts` | 所有 `node scripts/release/*.mjs` 演练入口 `ERR_UNKNOWN_FILE_EXTENSION` |
+| `reportVerdict` 不认 `conclusion` | 每一份真实交付报告都读成 `UNKNOWN` |
+| `deploy:inventory` 只认 `sourceCommit` | 候选文档用 `commit`，于是每个候选维度都 `UNSTAMPED` |
+| `unit-tests.json` 没有生产者 | `--unit-tests-passed` 只翻一个布尔，证据包永远报 `MISSING` |
+
 ---
 
 ## 先修的一个真实缺陷：TS helper 让所有演练入口崩溃

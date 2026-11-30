@@ -39,7 +39,7 @@ import path from 'node:path'
 import { chromium, type Browser } from '@playwright/test'
 
 import type { Server } from 'node:http'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const nginxConf = path.join(

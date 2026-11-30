@@ -50,7 +50,7 @@ import path from 'node:path'
 import type { Browser, Page } from '@playwright/test'
 
 import { browserContractFromEnv, launchBrowser } from './browser-launch'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const output = path.join(root, 'temp/playground-image')

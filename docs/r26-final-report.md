@@ -144,17 +144,22 @@ LEGACY_REMOVED            ❌  观察期未开始
 | 3 | 证据包 | 依赖 #2 | 推送后 `deploy:evidence` 才能生成（它拒绝本地 digest，这是设计） |
 | 4 | 生产主机访问 | 外部 | `zeus_playground_deploy` 在本机不可解析；需要可达的 SSH |
 | 5 | 生产计划 | 依赖 #2 #4 | 只读核查生产后 `deploy:approve` |
-| 6 | AI 单元跨版本演练 | 代码缺口 | 需要实现：驱动 workbench 协议跨两个 host 版本，验证会话/消息/工作区 |
+| 6 | AI 单元跨版本演练 | **已完成** —— 见 [`r26-final-batch-1.md`](r26-final-batch-1.md) | 已关闭 |
 | 7 | 旧实现清理 | 观察期 | 生产切换后 |
 
-### 关于第 6 项
+### 关于第 6 项（原文有误，已更正）
 
-`cross-version-rehearsal.mjs` 与 `rehearsal.mjs` 都只定义了 `admin`。`--unit ai`
-报 `unknown unit ai; known: admin`。这不是配置错误，是一个**从未写过的测试**。
+本节原先写「AI 跨版本演练从未实现」，并据此把 `cross-version-rehearsal.mjs --unit ai`
+报错当成「测试不存在」的证据。**两句话都是错的。**
 
-写它需要：起两个 host 版本、在旧版写会话与消息、切到新版读、再切回旧版读
-workspace 数据。本轮没有写——为一个交付收口临时造一个跨版本测试，风险高于价值，
-而伪造报告是本任务明令禁止的。
+- `scripts/release/ai-rehearsal.mjs` 一直存在，此前跑通过 15/15。
+- `cross-version-rehearsal.mjs` 只做 Admin 是设计：AI 单元是两个服务，切换顺序与
+  数据边界都不同，同一个 runner 覆盖两者需要一层只有这两个消费者的适配器。
+- `--unit ai` 报错说明的是「这个脚本不接受 ai」，不是「这个测试没写过」。
+
+R26.Final 第一批已在真实镜像上重跑并补齐缺的三个维度（门禁身份、Workspace 验收、
+七项分维度 verdict），结果 26/26 步、七维全 PASS。记录见
+[`r26-final-batch-1.md`](r26-final-batch-1.md)。
 
 ## 7 本轮没做
 

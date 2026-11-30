@@ -37,7 +37,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { chromium, type Browser, type Page } from '@playwright/test'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const baselineFile = path.join(root, 'visual-baselines/reference.json')

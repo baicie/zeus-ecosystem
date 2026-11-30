@@ -45,9 +45,9 @@ registry，镜像身份看 OCI。本文件里的每一句状态描述都应当�
 | SOURCE_MIGRATED | ✅ | 依赖 `0.2.0-rc.8`（Core 与 `@zeus-web/ai-*` 同版本），无源码 alias |
 | LOCAL_TESTED | ✅ | tsc 干净、8/8 单测、vite build 207 kB |
 | CI_VALIDATED | ✅ | `AI Workbench / Browser gates` 与 `AI Apps / Node 22|24` 在 main 上全绿 |
-| VISUAL_VALIDATED | ⬜ | 未做。AI 侧没有发布过的参考构建可冻结；见下文 |
+| VISUAL_VALIDATED | ⬜ | 截图已生成（11 个场景，`apps/ai-workbench/visual-baselines/screenshots/`），基线标 `CANDIDATE`；**人工审查未做**，见 [`r26-final-batch-1.md`](r26-final-batch-1.md) 的待办 #1 |
 | IMAGE_VALIDATED | ✅ | run 46128998856 的 `evidence-ai-workbench` artifact：`zeus.ecosystem.delivery-evidence/v1`，镜像 `sha256:90c36d20…`，BUILD/STARTUP/HEALTH 三项 PASS。证据是 CI artifact，不提交仓库 |
-| DEPLOYMENT_REHEARSED | ✅ | AI 单元有自己的 `scripts/release/ai-rehearsal.mjs`（不是 `cross-version-rehearsal.mjs`）。最新通过的报告 15 步全过、两侧镜像 ID 不同、数据跨版本读回 |
+| DEPLOYMENT_REHEARSED | ✅ | AI 单元有自己的 `scripts/release/ai-rehearsal.mjs`（不是 `cross-version-rehearsal.mjs`）。R26.Final 重跑：26 步全过，七个分维度 verdict 全 PASS（含 Workspace 双向读写与回滚后业务请求），见 [`r26-final-batch-1.md`](r26-final-batch-1.md) |
 | PRODUCTION_ACCEPTED | ⬜ | **迁移后的版本**未部署。但 AI 侧的**旧实现**正在生产上跑——见下方「线上跑的是旧实现」 |
 | LEGACY_REMOVED | ⬜ | 旧实现保留 |
 
@@ -87,7 +87,7 @@ registry，镜像身份看 OCI。本文件里的每一句状态描述都应当�
 | CI_VALIDATED | ✅ | `Host protocol acceptance`（9 项，含真实进程重启）在 CI 中 |
 | VISUAL_VALIDATED | n/a | 无界面 |
 | IMAGE_VALIDATED | ✅ | run 46128998856 的 `evidence-ai-host` artifact：镜像 `sha256:f3bd6532…`，BUILD/STARTUP/HEALTH PASS。协议验收 9/9 仍是独立的进程级证据 |
-| DEPLOYMENT_REHEARSED | ✅ | 与 Workbench 在同一次 15 步演练中作为单元启动，顺序 host → workbench |
+| DEPLOYMENT_REHEARSED | ✅ | 与 Workbench 在同一次单元演练中启动，顺序 host → workbench（R26.Final 为 26 步，七维 PASS） |
 | PRODUCTION_ACCEPTED | ⬜ | 同左：迁移后的版本未部署，线上的 host 来自旧实现 |
 | LEGACY_REMOVED | ⬜ | 旧实现保留 |
 

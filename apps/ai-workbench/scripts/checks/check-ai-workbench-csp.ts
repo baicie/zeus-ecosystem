@@ -23,7 +23,7 @@ import { createServer } from 'vite'
 
 import { startMockGateway } from './support/mock-gateway'
 import { selectMode } from './support/workbench-ui'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 /*
  * The app root, not the repository root.

@@ -47,7 +47,7 @@ import { chromium, type Browser, type Page } from '@playwright/test'
 import { ADMIN, freePort, startAdminServer } from './support/server'
 import { comparePngs, screenshotVerdict, DEFAULT_SCREENSHOT_THRESHOLD } from './screenshot-diff'
 import { overallStatus, type VisualEvidence } from './visual-dimensions'
-import { withGateIdentity } from '../../../../scripts/release/gate-identity'
+import { withGateIdentity } from '../../../../scripts/release/gate-identity.mjs'
 
 const APP = path.resolve(import.meta.dirname, '../..')
 const REPO_ROOT_FOR_IDENTITY = path.resolve(APP, '../..')

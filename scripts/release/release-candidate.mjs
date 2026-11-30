@@ -44,7 +44,9 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+
+import { withGateIdentity } from './gate-identity.mjs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -255,18 +257,49 @@ export function isRealCrossVersion(report) {
    * success and a backward success mean different things about a rollback.
    */
   const step = name => (report?.steps ?? []).find(entry => entry.name === name)
-  const backwardRead = step('the baseline reads the row the candidate modified')
-  const baselineRestartedOnUpgradedDatabase = step('the baseline starts again on the upgraded database')
-  const backward =
-    backwardRead?.ok === true && baselineRestartedOnUpgradedDatabase?.ok === true
+
+  /*
+   * The backward direction is asked in each family's own vocabulary.
+   *
+   * It used to be asked only in Admin's — "the baseline reads the row the
+   * candidate modified" — so the AI unit's report, whose step is "the baseline
+   * reads the conversation the candidate appended to", came out `backward:
+   * false` no matter how the run went. That is not a conservative default; it
+   * is a reader that cannot see the evidence it was handed, and it is why the
+   * AI unit could never contribute to `data-compatibility`.
+   *
+   * Each family is listed with the steps that together mean "the previous
+   * version read what the candidate wrote". Missing steps make the dimension
+   * INCOMPLETE rather than PASS, so a report from an older runner that never
+   * performed the check does not inherit a pass.
+   */
+  const backwards = {
+    admin: [
+      ['the baseline reads the row the candidate modified', 'the baseline starts again on the upgraded database'],
+      'the baseline read the row the candidate modified, after a restart on the upgraded database',
+    ],
+    ai: [
+      [
+        'the baseline reads the conversation the candidate appended to',
+        'the baseline reads the conversation the candidate created',
+      ],
+      'the baseline read both conversations the candidate wrote',
+    ],
+  }
+  const [names, backwardReason] = backwards[family] ?? [[], '']
+  const performed = names.length > 0 && names.every(name => step(name) !== undefined)
+  const backward = performed && names.every(name => step(name).ok === true)
 
   return {
     real: true,
     backward,
+    backwardPerformed: performed,
     reason: `${baseline.length} baseline image(s) against ${candidate.length} candidate image(s), with data read across the boundary`,
     ...(backward
-      ? { backwardReason: 'the baseline read the row the candidate modified, after a restart on the upgraded database' }
-      : {}),
+      ? { backwardReason }
+      : performed
+        ? { backwardReason: `the previous version could not read what the candidate wrote: ${names.map(name => `${name} → ${step(name).ok ? 'ok' : 'failed'}`).join('; ')}` }
+        : { backwardReason: 'this report has no backward-read step; it predates the check' }),
   }
 }
 
@@ -330,9 +363,30 @@ export function isRealPlaygroundCrossVersion(report) {
     return { real: false, reason: survived?.detail ?? 'the project content did not survive the round trip' }
   }
 
+  /*
+   * The backward direction for this family.
+   *
+   * The rollback phase restarts the baseline image on the storage the candidate
+   * wrote — that is the same question as the other two families' backward
+   * read, with the storage swapped. `survived` covers one of its two steps, so
+   * the second is read by name here; a report that only has one of them has not
+   * proved the rollback reads the candidate's *new* files, which is the case an
+   * older binary silently fails.
+   */
+  const rollbackAdded = step('the rollback target reads the file the candidate added')
+  const backwardPerformed = survived !== undefined && rollbackAdded !== undefined
+  const backward = backwardPerformed && survived.ok === true && rollbackAdded.ok === true
+
   return {
     real: true,
+    backward,
+    backwardPerformed,
     reason: `browser storage read across the boundary: ${read.detail ?? 'project matched'}`,
+    ...(backward
+      ? { backwardReason: 'the rollback target read both files the candidate wrote' }
+      : backwardPerformed
+        ? { backwardReason: 'the rollback target could not read what the candidate wrote' }
+        : { backwardReason: 'this report has no rollback-target read of the candidate\'s new file' }),
   }
 }
 
@@ -1209,35 +1263,144 @@ export function buildCandidate(root, options = {}) {
    * `cross-version` asks "did a candidate read what a baseline wrote". This one
    * asks the direction that decides a rollback strategy: after the candidate
    * has written, can the *previous* version read it. A rehearsal that writes
-   * under the candidate and reads under the baseline — which is what the admin
-   * and Playground rehearsals do — answers it; one that only reads forward does
-   * not.
+   * under the candidate and reads under the baseline — which is what the admin,
+   * AI and Playground rehearsals all do — answers it; one that only reads
+   * forward does not.
    *
    * The two are reported separately because they fail differently: a forward
    * read failing means the upgrade is broken, and a backward read failing means
    * a rollback would lose data.
+   *
+   * ## Why every unit, not any unit
+   *
+   * This used to be `backwardReads.length > 0`: one unit succeeding was enough
+   * for the whole dimension. A production deployment reconciles all three
+   * units, so a full-stack release that can roll back Admin and Playground but
+   * not the AI unit is a release that loses conversations — and it read PASS.
+   *
+   * The required set is now derived from `products.json`: every deployment unit
+   * the contract declares, and every persistence kind its products name. A unit
+   * whose evidence is missing is listed as missing, not skipped.
    */
-  const backwardReads = unitVerdicts
-    .filter(verdict => verdict.real.real && verdict.real.backward === true)
-    .map(verdict => verdict.unit)
-  const forwardOnly = unitVerdicts.filter(verdict => verdict.real.real && verdict.real.backward !== true)
+  const REQUIRED_UNITS = Object.keys(products?.deploymentUnits ?? {}).sort()
+
+  /** Each unit's evidence, one entry per unit, with its own verdict. */
+  const dataCompatibility = REQUIRED_UNITS.map(unit => {
+    const verdict = unitVerdicts.find(entry => entry.unit === unit)
+    const kinds = persistenceOf(unit)
+
+    /*
+     * A unit whose rehearsal passed but whose report predates the backward
+     * check reports NOT_RUN for that direction — not PASS. The distinction is
+     * the whole point of the field: "the check failed" and "the check was never
+     * made" are different facts with different next steps.
+     */
+    /*
+     * `forward` is PASS only for evidence that actually crossed a version
+     * boundary. A rehearsal that passed with the same image on both sides is
+     * *not* a failed forward read — nothing was lost, nothing was read — so it
+     * reports NOT_RUN with the reason attached, rather than FAIL. Reporting it
+     * as FAIL would send an operator to look for a data problem that does not
+     * exist; NOT_RUN sends them to run a real rehearsal.
+     */
+    const forward = verdict?.real?.real === true
+      ? 'PASS'
+      : 'NOT_RUN'
+    /*
+     * The reason, once.
+     *
+     * `verdict.passing` being undefined means there is no report for this
+     * candidate at all, and that reason is the whole story — appending
+     * `verdict.real.reason` to it produced the same sentence twice in every
+     * unit's line. Only a report that exists but was refused has a second
+     * thing to say, and only then is it added.
+     */
+    const forwardNote = verdict?.real?.real === true
+      ? undefined
+      : verdict?.passing
+        ? `the only report is not a cross-version run: ${verdict.real.reason}`
+        : verdict?.real?.reason
+    const backwardPerformed = verdict?.real?.backwardPerformed === true
+    const backward = backwardPerformed
+      ? verdict.real.backward === true
+        ? 'PASS'
+        : 'FAIL'
+      : 'NOT_RUN'
+
+    /*
+     * A candidate write is what every rehearsal family performs as part of
+     * crossing the boundary — the Admin row it modifies, the AI conversation it
+     * appends, the Playground file it edits. `real` is only true when the
+     * candidate wrote and the baseline read it, so a `real` verdict is the
+     * candidate-write claim as well; naming it separately makes the report
+     * readable without changing what is measured.
+     */
+    const candidateWrite = verdict?.real?.real === true ? 'PASS' : 'NOT_RUN'
+
+    return {
+      unit,
+      forward,
+      candidateWrite,
+      backward,
+      backwardPerformed,
+      persistenceKinds: kinds,
+      /*
+       * Every unit's rehearsal restores the previous images and keeps the data
+       * the candidate wrote — that is what "cross-version rehearsal" means here.
+       * None of them restores a pre-deployment snapshot, so no unit is reported
+       * as `snapshot-restore`. If one ever is, it cannot count as lossless
+       * compatibility and must be authorised as a data risk instead.
+       */
+      rollbackStrategy: 'lossless-version-rollback',
+      requiresApproval: false,
+      report: verdict?.passing ? verdict.passing.file.replace(`${root}/`, '') : undefined,
+      /*
+       * `backwardReason` when the run happened, `reason` when it did not — and
+       * never both, because when there is no passing report `backwardReason` is
+       * absent anyway and `reason` is the whole explanation.
+       */
+      note: [forwardNote, verdict?.real?.backwardPerformed ? verdict?.real?.backwardReason : undefined]
+        .filter(Boolean)
+        .join('; '),
+    }
+  })
+
+  const missingUnits = dataCompatibility.filter(entry => entry.forward === 'NOT_RUN').map(entry => entry.unit)
+  const failedUnits = dataCompatibility.filter(
+    entry => entry.forward === 'FAIL' || entry.backward === 'FAIL' || entry.candidateWrite === 'FAIL',
+  ).map(entry => entry.unit)
+  const unverifiedBackward = dataCompatibility.filter(entry => entry.backward === 'NOT_RUN').map(entry => entry.unit)
+
+  /*
+   * PASS requires every required unit to have passed forward, written as the
+   * candidate, and read back under the baseline. Anything less is INCOMPLETE,
+   * and a failure is FAIL — the two are not collapsed, because one means "run
+   * the missing rehearsal" and the other means "the rollback loses data".
+   */
+  const dataCompatibilityVerdict = failedUnits.length > 0
+    ? 'FAIL'
+    : missingUnits.length === 0 && unverifiedBackward.length === 0
+      ? 'PASS'
+      : 'INCOMPLETE'
+
+  const dataCompatibilityDetail = dataCompatibility
+    .map(entry => {
+      const kinds = entry.persistenceKinds.join('+')
+      if (entry.forward === 'NOT_RUN') return `${entry.unit} (${kinds}): ${entry.note ?? 'no passing rehearsal for this candidate'}`
+      if (entry.forward === 'FAIL') return `${entry.unit} (${kinds}): the candidate could not read what the baseline wrote`
+      if (entry.backward === 'FAIL') return `${entry.unit} (${kinds}): ${entry.note}`
+      if (entry.backward === 'NOT_RUN') return `${entry.unit} (${kinds}): the report has no backward-read check`
+      return `${entry.unit} (${kinds}): forward, candidate write and backward read all passed`
+    })
+    .join('; ')
 
   dimensions.push(
-    backwardReads.length > 0
-      ? dimension(
-          'data-compatibility',
-          'PASS',
-          `${backwardReads.join(', ')}: the previous version read what the candidate wrote`,
-          backwardReads,
-        )
-      : dimension(
-          'data-compatibility',
-          'INCOMPLETE',
-          forwardOnly.length > 0
-            ? `${forwardOnly.map(verdict => verdict.unit).join(', ')} read forward only; ` +
-              'no rehearsal wrote under the candidate and read under the baseline'
-            : 'no passing rehearsal, so nothing was read in either direction',
-        ),
+    dimension(
+      'data-compatibility',
+      dataCompatibilityVerdict,
+      dataCompatibilityDetail,
+      dataCompatibility.filter(entry => entry.report).map(entry => entry.report),
+    ),
   )
 
   /* ---- production authorization -------------------------------------- */
@@ -1268,6 +1431,16 @@ export function buildCandidate(root, options = {}) {
         }
       : null,
     dimensions,
+    /*
+     * The per-unit detail behind the `data-compatibility` dimension, kept as
+     * structure rather than only as the sentence in `detail`.
+     *
+     * `deploy:evidence` writes a bundle whose `data-compatibility` entry needs
+     * a verdict, and reading it back out of a formatted sentence would be
+     * parsing prose. The dimension's own verdict stays the single authority;
+     * this is what says which unit made it that way.
+     */
+    dataCompatibility,
     verdict: overallVerdict(dimensions),
   }
 }
@@ -1338,6 +1511,35 @@ async function main() {
     unitTestsPassed: args.includes('--unit-tests-passed'),
     unitTestsDetail: value('--unit-tests-detail'),
   })
+
+  /*
+   * The unit-test report the evidence bundle expects.
+   *
+   * `deploy:evidence` reads `temp/release/unit-tests.json`, and nothing ever
+   * wrote it: `--unit-tests-passed` only flipped a flag inside this document,
+   * so the bundle reported `MISSING unit-tests` on a green tree and the one
+   * flag that said "the tests passed" was not evidence anything could read.
+   *
+   * Written here, next to the candidate that used it, and stamped with the same
+   * gate identity so a bundle cannot carry it into another tree.
+   */
+  if (args.includes('--unit-tests-passed')) {
+    const detail = value('--unit-tests-detail') ?? 'the caller reports a green run'
+    const report = withGateIdentity(root, {
+      schema: 'zeus.ecosystem.unit-tests/v1',
+      passed: true,
+      failed: 0,
+      detail,
+      /*
+       * Where the number came from, in the document itself. A hand-typed
+       * "269 pass" is a claim; saying so is what keeps it from reading like a
+       * machine-verified count.
+       */
+      source: 'reported by the caller of release-candidate --unit-tests-passed',
+    })
+    mkdirSync(join(root, 'temp', 'release'), { recursive: true })
+    writeFileSync(join(root, 'temp', 'release', 'unit-tests.json'), `${JSON.stringify(report, null, 2)}\n`)
+  }
 
   const out = value('--out') ?? join(root, 'temp/release-candidate.json')
 

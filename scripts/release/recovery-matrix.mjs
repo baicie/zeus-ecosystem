@@ -409,6 +409,18 @@ async function main() {
     cleanupContainers(tenant)
 
     /*
+     * Let Docker settle before the next stack is created.
+     *
+     * `compose up --wait` answers "containers are waiting" on a machine that
+     * has just removed four containers and a network: the daemon is still
+     * releasing names and ports, and the baseline then fails with a bare
+     * `Container ... Waiting` and no error. Two seconds is not a fix for a
+     * slow daemon; it is the pause between one scenario's teardown and the
+     * next scenario's setup, which is all this is.
+     */
+    await new Promise(done => setTimeout(done, 2_000))
+
+    /*
      * The ports are the previous case's leftovers, not a concurrency problem.
      *
      * A removed container releases its published port a moment later, and a

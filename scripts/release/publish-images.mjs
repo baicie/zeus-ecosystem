@@ -226,7 +226,19 @@ async function main() {
   }
 
   const commit = git('rev-parse', 'HEAD')
-  if (confirm !== commit && confirm !== commit.slice(0, 12)) {
+  /*
+   * A prefix is enough, in either direction.
+   *
+   * `git rev-parse HEAD` is 40 characters; the tag and every report use the
+   * first 12. Requiring the full hash made `--confirm 9627001e` — the form the
+   * tag itself carries, and the form a person copies from `git log --oneline` —
+   * fail with "does not name this tree". Accepting a prefix that names this
+   * commit is not a loosened check: it still refuses anything that is not this
+   * tree, which is the property the flag exists for.
+   */
+  const namesThisTree =
+    confirm.length >= 7 && (commit.startsWith(confirm) || confirm.startsWith(commit))
+  if (!namesThisTree) {
     console.error(`REFUSED: --confirm ${confirm} does not name this tree (${commit})`)
     return 2
   }

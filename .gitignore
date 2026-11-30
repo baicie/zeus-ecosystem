@@ -14,3 +14,8 @@ temp/
 # Host runtime state: the SQLite database the app creates on first start.
 apps/ai-host/.data/
 apps/*/dist/
+
+# The assembled delivery pack. Regenerated per candidate, never committed: it
+# names image digests that only exist on the machine that built them until the
+# registry publication runs.
+delivery/

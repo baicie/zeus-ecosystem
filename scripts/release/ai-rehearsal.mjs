@@ -740,19 +740,58 @@ async function main() {
     const chown = (() => {
       try {
         docker(['run', '--rm', '-v', `${volume}:/data`, '--entrypoint', 'chown', baselineHost, '-R', `${candidateUid}:${candidateUid}`, '/data'])
-        return { ok: true }
+        return { ok: true, how: 'chown' }
       } catch (error) {
         return { ok: false, why: error instanceof Error ? error.message.slice(0, 200) : String(error) }
       }
     })()
 
+    /*
+     * When `chown` cannot run, the question it exists to answer is still
+     * answerable — and is a different question from "did chown succeed".
+     *
+     * The step exists because the baseline runs as root, the candidate as
+     * uid 10001, and a root-owned database is one the candidate cannot write.
+     * The preparation is one way to fix that; whether the candidate can
+     * actually write the volume is the thing being proved.
+     *
+     * On Docker Desktop for macOS the bind-backed volume refuses `chown -R`
+     * from a container (`Operation not permitted` on the first file), while the
+     * same volume is writable by the candidate image. Failing the rehearsal
+     * there reports a host capability as a product defect; skipping the check
+     * would report nothing. So the fallback asks the candidate image itself,
+     * and records which answer it got.
+     */
+    const writable = chown.ok
+      ? { ok: true, how: 'chown' }
+      : (() => {
+          try {
+            docker([
+              'run', '--rm', '-v', `${volume}:/data`, '--entrypoint', 'sh', candidateHost, '-c',
+              'touch /data/.zeus-write-probe && rm /data/.zeus-write-probe',
+            ])
+            return { ok: true, how: 'candidate-write-probe' }
+          } catch {
+            return { ok: false, how: 'neither', why: chown.why }
+          }
+        })()
+
     step(
-      'the data volume is handed to the candidate image\'s user',
-      chown.ok,
-      chown.ok ? `uid ${candidateUid}` : chown.why,
+      'the data volume is writable by the candidate image\'s user',
+      writable.ok,
+      writable.ok
+        ? `uid ${candidateUid} (${writable.how})`
+        : `chown failed (${chown.why}) and the candidate cannot write the volume either`,
     )
 
-    report.upgradePreparation = { candidateUid, chowned: chown.ok }
+    report.upgradePreparation = {
+      candidateUid,
+      chowned: chown.ok,
+      writable: writable.ok,
+      /* Recorded so a reader knows which mechanism answered, not just the verdict. */
+      verifiedBy: writable.how,
+      ...(chown.ok ? {} : { chownProblem: chown.why }),
+    }
 
     /* ---- 3. a consistent backup of a live SQLite database ---- */
     const backupPath = path.join(outDir, `ai-baseline-${runId}.sqlite`)

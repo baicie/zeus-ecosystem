@@ -240,7 +240,7 @@ export async function runDeploymentTransaction(options) {
              * is the only way to observe this state without a fixed sleep.
              */
             if (checkpointEnabled('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode })) {
-                const services = composeServices(options);
+                const services = composeServices(options, runtime.envFile);
                 const half = services.slice(0, Math.max(1, Math.floor(services.length / 2)));
                 compose(options, runtime.envFile, ['up', '-d', '--no-deps', ...half]);
                 await reachCheckpoint('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode });
@@ -1853,12 +1853,20 @@ function composeDown(options, envFile, volumes = false) {
  * daemon will actually act on rather than a copy of it — a service added to the
  * compose file is started by the partial-start checkpoint without this function
  * changing.
+ *
+ * `--env-file` is not optional here. The compose file declares required
+ * variables (`ZEUS_ADMIN_ORIGIN`, `ZEUS_ADMIN_PASSWORD`), so `config` without
+ * the environment fails on interpolation and the case reports NOT_RUN with a
+ * reason that reads like a broken compose file. `compose()` passes the same
+ * file for the same reason.
  */
-function composeServices(options) {
+function composeServices(options, envFile) {
     const result = spawnSync('docker', [
         'compose',
         '--project-name',
         options.projectName,
+        '--env-file',
+        envFile,
         '-f',
         options.composeFile,
         'config',

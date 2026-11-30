@@ -195,8 +195,15 @@ FAILED   image-delivery (DRY_RUN)
 演练跑的是同一个镜像。这是 inventory 该说的话，不是缺陷；推送镜像后重跑一次即为
 `CURRENT`。
 
-`browser-gates` 的 `INCOMPLETE` 来自 BYOK 门禁的场景数与下限不符（23 < 69），
-这是一条真实的门禁规则，不是本轮引入的。需要单独判断是场景减少了还是下限过时。
+`browser-gates` 的 `INCOMPLETE` 一度来自 BYOK 门禁报 23 checks 低于下限 69。
+下限是 23 × 3 引擎，而我本地只跑了 chromium；用
+`ZEUS_AI_WORKBENCH_BROWSERS=chromium,firefox,webkit` 重跑后 69/69。
+**规则是对的，是我漏了引擎。**
+
+`unit-tests` 的 `MISSING` 是另一个真实缺口：`deploy:evidence` 读
+`temp/release/unit-tests.json`，而从来没有东西写它——`--unit-tests-passed`
+只在候选文档里翻一个布尔。现在该参数会写出带门禁身份的
+`zeus.ecosystem.unit-tests/v1` 报告，并注明计数来自调用者而不是机器核验。
 
 ---
 

@@ -116,19 +116,28 @@ run_case() {
   local at="$1"
   local base_out="$OUT/$at-base"
   local fail_out="$OUT/$at-fail"
+  # One state directory per case.
+  #
+  # A case that injects a failure after the switch leaves the journal at
+  # ACCEPTING, and the next case's baseline is then refused with "an unfinished
+  # deployment is recorded ... run deploy:recover first". Sharing one directory
+  # made every case after the first failure report NOT_RUN, which the aggregate
+  # read as "did not run" — true, and caused by the harness rather than by the
+  # deployment.
+  local state="$STATE/$at"
 
   cleanup_containers
   wait_for_ports
-  rm -rf "$base_out" "$fail_out"
+  rm -rf "$base_out" "$fail_out" "$state"
 
   $NODE scripts/deploy.mjs simulate --tenant "$TENANT" --project "$PROJECT" \
-    --out "$base_out" --state-dir "$STATE" --keep \
+    --out "$base_out" --state-dir "$state" --keep \
     --playground zeus-playground:base --admin zeus-admin:base \
     --ai-host zeus-ai-host:base --ai-workbench zeus-ai-workbench:base \
     >"$OUT/$at-baseline.log" 2>&1 || return 1
 
   $NODE scripts/deploy.mjs simulate --tenant "$TENANT" --project "$PROJECT" \
-    --out "$fail_out" --state-dir "$STATE" --keep --fail-at "$at" \
+    --out "$fail_out" --state-dir "$state" --keep --fail-at "$at" \
     --playground zeus-playground:next --admin zeus-admin:next \
     --ai-host zeus-ai-host:next --ai-workbench zeus-ai-workbench:next \
     >"$OUT/$at-injected.log" 2>&1

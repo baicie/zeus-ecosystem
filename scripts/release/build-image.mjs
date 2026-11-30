@@ -430,6 +430,16 @@ export async function buildProduct(options) {
    * A product with no declared arguments contributes nothing, so this does not
    * change how the other three are built.
    */
+  /*
+   * Every declared argument, and a record of what it was set to.
+   *
+   * Playground's sandbox origin is compiled into the bundle: the image reaches
+   * production with whatever origin it was built with, and no runtime variable
+   * changes it. So the value is part of the build identity — two builds that
+   * differ only here are different images, and an evidence record that does not
+   * say which one it was cannot be compared with another.
+   */
+  const resolvedBuildArgs = {}
   const buildArgs = (product.buildArgs ?? []).flatMap(name => {
     const value = process.env[name]
     if (value === undefined || value === '') {
@@ -437,6 +447,7 @@ export async function buildProduct(options) {
         `product ${productId} requires build argument ${name}; set it in the environment`,
       )
     }
+    resolvedBuildArgs[name] = value
     return ['--build-arg', `${name}=${value}`]
   })
 
@@ -458,6 +469,12 @@ export async function buildProduct(options) {
   const inspected = inspectImage(localTag)
 
   const evidence = {
+    /*
+     * The build arguments this image was made with, when any are declared.
+     * `playground` is the only product that has them today, and the sandbox
+     * origin inside them decides which origin the shipped bundle frames.
+     */
+    ...(Object.keys(resolvedBuildArgs).length > 0 ? { buildArgs: resolvedBuildArgs } : {}),
     schema: 'zeus.ecosystem.delivery-evidence/v1',
     product: productId,
     deploymentUnit: product.deploymentUnit,

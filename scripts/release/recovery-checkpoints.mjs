@@ -36,7 +36,7 @@
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { withGateIdentity } from './gate-identity.mjs'
@@ -52,7 +52,8 @@ const keep = args.includes('--keep')
 const only = value('--only')
 
 const RUN_ID = `${process.pid}-${Date.now().toString(36)}`
-const OUT = resolve(value('--out') ?? join(root, 'temp', 'deploy', 'recovery-checkpoints', RUN_ID))
+const OUT_ROOT = resolve(value('--out') ?? join(root, 'temp', 'deploy', 'recovery-checkpoints'))
+const OUT = join(OUT_ROOT, RUN_ID)
 
 const BASE = {
   playground: 'zeus-playground:base',
@@ -394,6 +395,20 @@ async function main() {
 
     const outcome = expectedVerdict && expectedState ? 'AS_EXPECTED' : 'UNEXPECTED'
 
+    /*
+     * The recovery report is copied out before the case directory is removed.
+     *
+     * A path into a directory that this run deletes is not evidence, and the
+     * evidence bundle resolves these paths on a later invocation.
+     */
+    const keptReport = report
+      ? join(OUT_ROOT, 'evidence', RUN_ID, caseSpec.checkpoint, 'recovery.json')
+      : undefined
+    if (keptReport) {
+      mkdirSync(dirname(keptReport), { recursive: true })
+      writeFileSync(keptReport, `${JSON.stringify(report, null, 2)}\n`)
+    }
+
     cases.push({
       checkpoint: caseSpec.checkpoint,
       why: caseSpec.why,
@@ -418,14 +433,29 @@ async function main() {
       expect: caseSpec.expect,
       expectState: caseSpec.expectState,
       outcome,
-      report: report ? `temp/deploy/recovery-checkpoints/${RUN_ID}/${caseSpec.checkpoint}/recover/recovery.json` : undefined,
+      report: keptReport ? relative(root, keptReport) : undefined,
       ...(report ? {} : { reason: `recovery produced no report: ${recovered.output.slice(-600)}` }),
     })
 
     console.log(`    recovery: ${recoveryVerdict}  containers: ${Object.values(after).map(entry => entry.state).join(',')}  → ${outcome}`)
 
     cleanup(tenant)
-    if (!keep) rmSync(stateDir, { recursive: true, force: true })
+    if (!keep) {
+      /*
+       * The whole case directory, not only its state.
+       *
+       * `state` was the only thing removed, and it is a fraction of what a case
+       * leaves: each one also keeps a compose file and four image tarballs from
+       * its baseline, which is 1-2 GB per case. Five cases per run, several
+       * runs a day, and `temp/deploy/` reached 22 GB in one afternoon — a
+       * gitignored directory nobody was watching.
+       *
+       * The report has already been copied out of here by the time this runs,
+       * so what is deleted is only the machinery.
+       */
+      rmSync(outDir, { recursive: true, force: true })
+      rmSync(stateDir, { recursive: true, force: true })
+    }
   }
 
   const asExpected = cases.filter(entry => entry.outcome === 'AS_EXPECTED')

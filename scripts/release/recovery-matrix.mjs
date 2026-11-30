@@ -401,7 +401,7 @@ async function main() {
      */
     const tenant = `r${SCENARIOS.indexOf(scenario)}-${RUN_ID.split('-')[1] ?? RUN_ID}`
 
-    const stateDir = join(STATE, scenario.name, 'zeus')
+    let stateDir = join(STATE, scenario.name, 'zeus')
     const outDir = join(OUT, RUN_ID, scenario.name)
     mkdirSync(outDir, { recursive: true })
 
@@ -438,22 +438,51 @@ async function main() {
     }
 
     /* A healthy previous stack, which the recovery has to restore. */
-    const baseline = run(process.execPath, [
+    /*
+     * The baseline is retried once, on a fresh state directory.
+     *
+     * `compose up --wait` on a daemon that has just removed four containers
+     * answers `Container ... Waiting` and returns non-zero, with nothing wrong
+     * with the images or the stack. That is a property of the daemon, not of
+     * the case being tested, and letting it decide a case reports a recovery
+     * that never happened as "did not run".
+     *
+     * The retry uses a different state directory so the first attempt's journal
+     * cannot make the second refuse with "unfinished transaction".
+     */
+    const startBaseline = stateDirectory => run(process.execPath, [
       join(root, 'scripts', 'deploy.mjs'),
       'simulate',
       '--tenant', tenant,
       '--out', join(outDir, 'baseline'),
-      '--state-dir', stateDir,
+      '--state-dir', stateDirectory,
       '--keep',
       ...imageArgs('base'),
     ])
+
+    let baseline = startBaseline(stateDir)
+    let baselineState = stateDir
+    if (baseline.status !== 0) {
+      cleanupContainers(tenant)
+      await new Promise(done => setTimeout(done, 2_000))
+      baselineState = `${stateDir}-retry`
+      rmSync(baselineState, { recursive: true, force: true })
+      baseline = startBaseline(baselineState)
+      if (baseline.status === 0) {
+        /*
+         * The retry succeeded. The killed run reads the directory the stack it
+         * replaced was recorded in, so the rest of the case follows the retry.
+         */
+        stateDir = baselineState
+      }
+    }
 
     if (baseline.status !== 0) {
       cases.push({
         scenario: scenario.name,
         description: scenario.description,
         verdict: 'NOT_RUN',
-        reason: `the baseline stack did not come up: ${baseline.output.slice(-400)}`,
+        reason: `the baseline stack did not come up twice: ${baseline.output.slice(-400)}`,
       })
       continue
     }

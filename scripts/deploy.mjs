@@ -68,6 +68,7 @@ import {
 } from './deployment/acceptance.mjs'
 import { collectArtifactFiles, computeArtifactDigest } from './deployment/build-info.mjs'
 import { acquireDeploymentLock } from './deployment/transaction.mjs'
+import { assertNoProductionCheckpoints } from './deployment/checkpoints.mjs'
 import {
   advanceJournal,
   isMutatingPhase,
@@ -1010,7 +1011,16 @@ async function stageInventory(values) {
     { id: 'browser-gates', kind: 'product', path: 'temp/release-candidate.json', field: 'browser-gates' },
     { id: 'cross-version', kind: 'product', path: 'temp/release-candidate.json', field: 'cross-version' },
     { id: 'fault-matrix', kind: 'deployment', path: 'temp/deploy/fault-matrix.json', glob: true },
-    { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery/recovery.json', glob: true },
+    /*
+     * Two matrices, one verdict.
+     *
+     * `recovery.json` is the randomized stress run; `recovery-checkpoints.json`
+     * is the aimed one. The evidence id asks "is a crash recoverable", and the
+     * aimed run is the one that can answer it for a named state — so the aimed
+     * report is preferred when it exists, and the randomized one is the
+     * fallback for a tree where only that has been run.
+     */
+    { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery-checkpoints.json' },
     { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
     { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
     { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
@@ -1149,7 +1159,7 @@ function nextStepFor(id) {
     'browser-gates': 'run the per-app browser gates for this commit (pnpm check:admin-browser, check:playground-*, check:ai-*), then pnpm check:candidate',
     'cross-version': 'run the unit rehearsal for this candidate: cross-version-rehearsal.mjs --unit admin, ai-rehearsal.mjs, playground check:upgrade',
     'fault-matrix': 'run pnpm check:fault-matrix against the candidate images',
-    'crash-recovery': 'run the SIGKILL recovery matrix: deploy:recover --matrix',
+    'crash-recovery': 'run the aimed SIGKILL matrix: node scripts/release/recovery-checkpoints.mjs',
     'visual-review': 'generate pnpm visual:review and have a person write temp/visual-review/approval.json',
     'data-compatibility': 'pnpm check:candidate — it aggregates the three rehearsals per unit; all three must pass',
     'image-delivery': 'publish the four images: bash scripts/release/publish-images.sh --confirm <sha>',
@@ -1251,7 +1261,16 @@ async function stageEvidence(values) {
     { id: 'browser-gates', kind: 'product', path: 'temp/release-candidate.json', field: 'browser-gates' },
     { id: 'cross-version', kind: 'product', path: 'temp/release-candidate.json', field: 'cross-version' },
     { id: 'fault-matrix', kind: 'deployment', path: 'temp/deploy/fault-matrix.json', glob: true },
-    { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery/recovery.json', glob: true },
+    /*
+     * Two matrices, one verdict.
+     *
+     * `recovery.json` is the randomized stress run; `recovery-checkpoints.json`
+     * is the aimed one. The evidence id asks "is a crash recoverable", and the
+     * aimed run is the one that can answer it for a named state — so the aimed
+     * report is preferred when it exists, and the randomized one is the
+     * fallback for a tree where only that has been run.
+     */
+    { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery-checkpoints.json' },
     { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
     { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
     { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
@@ -1623,6 +1642,15 @@ async function stageProduction(values) {
     return fail('production requires --layout-sha256; an unpinned layout is a guess')
   }
   if (!values['env-file']) return fail('production requires --env-file <secrets file>')
+  /*
+   * A production deployment refuses test checkpoints outright.
+   *
+   * The transaction also refuses them when its mode is not `local`; this is the
+   * second lock on the same door, because a live deployment parked at a barrier
+   * is an outage that never finishes starting.
+   */
+  assertNoProductionCheckpoints()
+
   if (values['fail-at'] && values['fail-at'] !== 'none') {
     return fail(
       '--fail-at is not available in production: it stops live containers to ' +

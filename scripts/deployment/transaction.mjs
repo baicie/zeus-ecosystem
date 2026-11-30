@@ -24,6 +24,8 @@ import { runDeploymentAcceptance } from './acceptance.mjs';
 import { createAiDeploymentEnvironment } from './ai-environment.mjs';
 import { createOnlineManifest, readLayout, resolveTrustedDeploymentFile, sha256File, validateLayout, verifyLayoutDigest, } from './layout.mjs';
 import { restoreWorkspaceArchive, } from './workspace-restore.mjs';
+import { actionFor, inspectStack } from './service-state.mjs';
+import { reachCheckpoint } from './checkpoints.mjs';
 export const TRANSACTION_REPORT_SCHEMA = 'zeus.deployment-transaction/v1';
 const SHA_PATTERN = /^sha256:[0-9a-f]{64}$/i;
 const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;
@@ -191,6 +193,7 @@ export async function runDeploymentTransaction(options) {
         writeBackupsManifest(options.stateDir, deployId, backups);
         advanceJournal(options.stateDir, deployId, 'BACKED_UP');
         injectFailure(options.failureInjection, 'after-backup');
+        await reachCheckpoint('AFTER_BACKUP', { mode: options.mode });
         let rollback;
         try {
             /*
@@ -200,17 +203,35 @@ export async function runDeploymentTransaction(options) {
              * anything back at all.
              */
             advanceJournal(options.stateDir, deployId, 'SWITCHING');
-            stopPreviousContainers(previous, renamed => {
-                writePreviousState(options.stateDir, deployId, previous);
-                void renamed;
-            });
+            /*
+             * The stop is instrumented, not only the phases around it.
+             *
+             * `AFTER_FIRST_PREVIOUS_STOP` and `AFTER_ALL_PREVIOUS_STOPPED` are
+             * the two states a kill inside the stop loop produces, and they
+             * recover differently: one has a running container to leave alone
+             * and one has four stopped ones to start. A checkpoint at the
+             * journal's phase names could not reach either.
+             */
+            await stopPreviousContainers(
+                previous,
+                renamed => {
+                    writePreviousState(options.stateDir, deployId, previous);
+                    void renamed;
+                },
+                async stoppedCount => {
+                    if (stoppedCount === 1) await reachCheckpoint('AFTER_FIRST_PREVIOUS_STOP', { mode: options.mode });
+                },
+            );
+            await reachCheckpoint('AFTER_ALL_PREVIOUS_STOPPED', { mode: options.mode });
             injectFailure(options.failureInjection, 'before-up');
             composeUp(options, runtime.envFile);
             injectFailure(options.failureInjection, 'after-up');
+            await reachCheckpoint('AFTER_CANDIDATE_UP', { mode: options.mode });
             await waitForHealth(layout, options);
             advanceJournal(options.stateDir, deployId, 'HEALTHY');
             injectFailure(options.failureInjection, 'after-health');
             advanceJournal(options.stateDir, deployId, 'ACCEPTING');
+            await reachCheckpoint('BEFORE_ACCEPTANCE_COMMIT', { mode: options.mode });
             const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'candidate', runtime);
             removeAcceptanceUser(layout);
             stripAcceptanceEnvironment(runtime.envFile);
@@ -1092,8 +1113,29 @@ db.close()
 }
 // ---------------------------------------------------------------------------
 // Replacement and rollback
-function stopPreviousContainers(previous, onRenamed) {
+/**
+ * Renames and stops the previous stack, one container at a time.
+ *
+ * ## The journal write is the point, and it is not optional
+ *
+ * A crash between two renames leaves a set where some containers are under
+ * their own names and some under `-r44-rollback-*`. A record written after the
+ * loop describes neither, so the record is written after *each* rename — and a
+ * failure to write it stops the loop.
+ *
+ * The previous version caught and discarded that failure. The comment said it
+ * was to avoid masking the rename, and what it actually did was continue
+ * renaming containers after the record of the renames had been lost: a kill
+ * later leaves containers whose restore names exist nowhere. Losing the record
+ * is the failure the record exists to prevent, so it is fatal here.
+ *
+ * `onStopped` is the test-only hook. It is called after each container is
+ * renamed *and* stopped, so a checkpoint placed on it sees a container that is
+ * genuinely down rather than one mid-rename.
+ */
+async function stopPreviousContainers(previous, onRenamed, onStopped) {
     const stamp = timestamp();
+    let stoppedCount = 0;
     for (const container of Object.values(previous.containers)) {
         const renamed = `${container.name}-r44-rollback-${stamp}`;
         const rename = spawnSync('docker', ['rename', container.name, renamed], {
@@ -1103,25 +1145,14 @@ function stopPreviousContainers(previous, onRenamed) {
             throw new Error(`failed to preserve ${container.name} for rollback`);
         }
         previous.renamed.push({ from: renamed, to: container.name });
-        /*
-         * Persisted immediately, one rename at a time.
-         *
-         * A crash between two renames leaves a set where some containers are
-         * under their original names and some under `-r44-rollback-*`. A record
-         * written after the whole loop describes neither. This callback exists
-         * so the caller can write the journal after each one.
-         */
         if (onRenamed) {
-            try {
-                onRenamed(previous.renamed);
-            }
-            catch {
-                // A journal write failure must not mask the rename itself.
-            }
+            onRenamed(previous.renamed);
         }
         if (container.running) {
             spawnSync('docker', ['stop', renamed], { encoding: 'utf8' });
         }
+        stoppedCount += 1;
+        if (onStopped) await onStopped(stoppedCount);
     }
 }
 export function rollbackDeployment(previous, layout, backups, options, envFile, dependencies = {}) {
@@ -1298,80 +1329,194 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
      * rollback. The question is not how many renames succeeded; it is whether
      * every service is running the image it ran before.
      */
-    const inspectForReconcile = dependencies.inspectImageId ?? inspectImageId;
-    const targetMismatch = Object.entries(previousImages).filter(([key, expected]) => {
-        const name = layout.containers?.[key];
-        if (!name) return false;
-        return inspectForReconcile(name) !== expected;
-    });
     /*
-     * Nothing to restart when every service is already on its previous image.
+     * One reconciliation, decided from each container's actual state.
      *
-     * This is the most common real case: the crash happened after the switch
-     * but before acceptance, so all four previous containers are still running
-     * under their own names. Calling `compose up` here asks compose to create
-     * containers whose names are taken — it fails, and a perfectly intact
-     * stack is reported as not answering.
+     * ## What this replaces
+     *
+     * The previous rule was "does the image id match". That answers whether the
+     * right bytes are on the machine and not whether the service is running —
+     * and the state a SIGKILL during `SWITCHING` leaves behind is exactly the
+     * case where the two differ: `stopPreviousContainers` stopped every
+     * container and kept it, so all four hold the right image and none of them
+     * is up. The rule found no mismatch, skipped the restart, and reported a
+     * stack that was not answering.
+     *
+     * This was reproduced in real Docker before the code was changed; see
+     * `scripts/release/reproduce-recovery-stop.mjs`, which builds that state,
+     * prints `targetMismatch = EMPTY`, and shows the state-aware pass deciding
+     * START for all four.
+     *
+     * ## Why one pass
+     *
+     * The old code walked `previous.renamed` twice — once here and once above —
+     * with the same repair performed by both. Two passes that can both rename
+     * the same container are one pass too many: the second finds the name it
+     * wanted already taken by the container the first just restored.
      */
-    if (targetMismatch.length > 0) {
-        /*
-         * Renames the journal did not record are found by scanning.
-         *
-         * The map is written after each rename, but a kill can land between the
-         * `docker rename` and the write — and then the map says nothing while
-         * the container really is under `-r44-rollback-*`. `docker ps` is the
-         * authority on names, so the planned set is reconciled against what
-         * exists before anything is renamed back.
-         */
-        for (const [name, actual] of Object.entries(discoverRenamed(layout))) {
-            const known = previous.renamed.some(entry => entry.from === actual)
-            if (!known) previous.renamed.push({ from: actual, to: name })
+    const composeProject = options.projectName;
+    /*
+     * Two readers, one shape.
+     *
+     * A real recovery uses `inspectStack`, which asks Docker for existence,
+     * running state, health and labels. A test injects `inspectImageId`, which
+     * answers only "what image is under this name" — and the state is derived
+     * from that plus the fact that a name which answers at all exists. Saying
+     * `running: true` in that case is the assumption the injected reader
+     * makes; it is stated here rather than silently substituted, because a
+     * test that says "every service is at its previous image" is a test about
+     * the images.
+     */
+    const readStack =
+      dependencies.inspectStack ??
+      (arguments_ => {
+        if (!dependencies.inspectImageId) return inspectStack(arguments_)
+        const services = {}
+        for (const [key, name] of Object.entries(arguments_.layout?.containers ?? {})) {
+          const imageId = dependencies.inspectImageId(name)
+          services[key] = {
+            serviceId: key,
+            containerName: name,
+            exists: imageId !== undefined,
+            running: imageId !== undefined,
+            paused: false,
+            health: 'none',
+            imageId,
+            state:
+              imageId === undefined
+                ? 'ABSENT'
+                : imageId === arguments_.previousImages?.[key]
+                  ? 'RUNNING'
+                  : 'WRONG_IMAGE',
+          }
         }
-        for (const entry of [...previous.renamed].reverse()) {
-            /*
-             * The name is usually taken by the leftover candidate container —
-             * `compose up` created `<name>` only far enough to fail, or the
-             * crash left a stopped one behind. Removing this specific name
-             * before the rename is what lets the previous container go back to
-             * being the one compose recognises. Without it the rename fails and
-             * the stack ends up running under `-r44-rollback-*`, which works
-             * but leaves a name no operator recognises and compose will not
-             * reconcile.
-             */
-            if (inspectImageId(entry.to) !== undefined) stopContainer(entry.to)
-            if (renameContainer(entry.from, entry.to)) {
-                if (startContainer(entry.to) && !restoredContainers.includes(entry.to)) {
-                    restoredContainers.push(entry.to)
-                }
-                continue
-            }
-            /*
-             * The renamed container is gone or its name is taken. Neither can
-             * be fixed by renaming again; stopping it and letting compose
-             * recreate from the recorded image is the path that ends in a
-             * consistent set.
-             */
-            if (stopContainer(entry.from)) removedStale.push(entry.from)
-        }
-        /*
-         * Whatever still holds one of the layout's names but is not running the
-         * expected image is a candidate leftover. Removing it is safe here
-         * because the previous image set is recorded and about to be restored.
-         */
-        for (const name of Object.values(layout.containers)) {
-            const actual = inspectImageId(name)
-            if (actual && actual !== previousImages[nameToKey(layout, name)]) {
-                if (stopContainer(name)) removedStale.push(name)
-            }
-        }
-        try {
-            composeUpWithImages(options, envFile, previousImages)
-            restoredContainers.push(...Object.values(layout.containers))
-        }
-        catch (error) {
-            errors.push(`failed to restart the previous stack: ${errorMessage(error)}`)
-        }
+        return services
+      });
+
+    /*
+     * Renames the journal did not record are found by scanning first.
+     *
+     * A kill between `docker rename` and the journal write leaves a container
+     * under `-r44-rollback-*` with no record of it. `docker ps` is the authority
+     * on names, so the map is completed before the pass that acts on it.
+     */
+    for (const [name, actual] of Object.entries(discoverRenamed(layout))) {
+      const known = previous.renamed.some(entry => entry.from === actual)
+      if (!known) previous.renamed.push({ from: actual, to: name })
     }
+
+    const before = readStack({ layout, previousImages, composeProject })
+    const actions = {}
+    const refused = []
+
+    for (const [key, service] of Object.entries(before)) {
+      const action = actionFor(service.state)
+      actions[key] = { state: service.state, action }
+
+      if (action === 'REFUSE') {
+        /*
+         * A container this deployment does not own is not repaired by touching
+         * it. A foreign compose project answers on the same port, or a container
+         * whose state could not be read at all — either way, acting on it is how
+         * one incident becomes somebody else's.
+         */
+        refused.push(`${key}: ${service.state}${service.why ? ` (${service.why})` : ''}`)
+        continue
+      }
+
+      if (action === 'KEEP') continue
+
+      if (action === 'START') {
+        /*
+         * The container exists with the right image and is stopped. Starting it
+         * is the operation; recreating it would throw away the very artifact
+         * the previous state recorded.
+         */
+        const renamed = previous.renamed.find(entry => entry.to === service.containerName)
+        if (renamed) {
+          /*
+           * It is stopped under a rollback name. Give it its own name back
+           * first, so compose recognises it and an operator can find it.
+           */
+          if (inspectImageId(renamed.to) !== undefined) stopContainer(renamed.to)
+          if (renameContainer(renamed.from, renamed.to)) {
+            previous.renamed = previous.renamed.filter(entry => entry !== renamed)
+            if (startContainer(renamed.to)) restoredContainers.push(renamed.to)
+            continue
+          }
+        }
+        if (startContainer(service.containerName)) restoredContainers.push(service.containerName)
+        continue
+      }
+
+      /*
+       * `CREATE` and `RECREATE` end in the same place: the container is taken
+       * out of the way if it exists, and compose is asked for the whole set
+       * from the previous images. Doing them in the loop would run `compose up`
+       * four times; the flag defers it to one call below.
+       */
+      actions[key].needsCompose = true
+    }
+
+    if (refused.length > 0) {
+      errors.push(`refusing to repair containers this deployment does not own: ${refused.join('; ')}`)
+    }
+
+    /*
+     * The rename map is applied for containers that are absent or wrong, and
+     * then compose recreates the set. This is the same single call the old code
+     * made, now reached for a reason the state supports rather than for a
+     * count of successful renames.
+     */
+    for (const entry of [...previous.renamed].reverse()) {
+      if (inspectImageId(entry.to) !== undefined) stopContainer(entry.to)
+      if (renameContainer(entry.from, entry.to)) {
+        if (startContainer(entry.to) && !restoredContainers.includes(entry.to)) {
+          restoredContainers.push(entry.to)
+        }
+        continue
+      }
+      /*
+       * The renamed container is gone or its name is taken. Neither can be
+       * fixed by renaming again; stopping it and letting compose recreate from
+       * the recorded image is the path that ends in a consistent set.
+       */
+      if (stopContainer(entry.from)) removedStale.push(entry.from)
+    }
+
+    /*
+     * Whatever holds one of the layout's names but is not running the expected
+     * image is a candidate leftover. Removing it is safe here because the
+     * previous image set is recorded and about to be restored.
+     */
+    for (const name of Object.values(layout.containers)) {
+      const actual = inspectImageId(name)
+      if (actual && actual !== previousImages[nameToKey(layout, name)]) {
+        if (stopContainer(name)) removedStale.push(name)
+      }
+    }
+
+    /*
+     * Compose recreates the set when any service was absent or wrong, and it is
+     * also the path that brings back a stopped one whose own container was
+     * removed between the snapshot and here. `KEEP` and a successful `START`
+     * are not reasons to call it: `compose up` on a running, correct stack
+     * would restart containers that are already serving.
+     */
+    const needsCompose = Object.values(actions).some(entry => entry.needsCompose === true)
+    const stillDown = Object.entries(actions).filter(([, entry]) => entry.action === 'START')
+    if (needsCompose || stillDown.length > 0) {
+      try {
+        composeUpWithImages(options, envFile, previousImages)
+        for (const name of Object.values(layout.containers)) {
+          if (!restoredContainers.includes(name)) restoredContainers.push(name)
+        }
+      }
+      catch (error) {
+        errors.push(`failed to restart the previous stack: ${errorMessage(error)}`)
+      }
+    }
+
     /*
      * The service set is verified independently of health.
      *
@@ -1381,17 +1526,30 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
      * reports every service separately so a partial restore cannot be summarised
      * as a whole one.
      */
-    const inspectActual = dependencies.inspectImageId ?? inspectImageId;
+    /*
+     * The service set is verified from a fresh read, independently of health.
+     *
+     * Health answers "is something answering on this port"; a candidate
+     * container that was never replaced answers too. This asks the same
+     * question the repair asked — is every service running the image it ran
+     * before — and reports each one separately so a partial restore cannot be
+     * summarised as a whole one.
+     */
+    const after = readStack({ layout, previousImages, composeProject })
     for (const [key, expected] of Object.entries(previousImages)) {
-        const name = layout.containers?.[key];
-        const actual = name ? inspectActual(name) : undefined;
-        services.push({
-            serviceId: key,
-            container: name,
-            expectedImageId: expected,
-            actualImageId: actual,
-            restored: actual === expected,
-        });
+      const actual = after[key]
+      services.push({
+        serviceId: key,
+        container: layout.containers?.[key],
+        expectedImageId: expected,
+        actualImageId: actual?.imageId,
+        exists: actual?.exists === true,
+        running: actual?.running === true,
+        health: actual?.health,
+        state: actual?.state,
+        action: actions[key]?.action,
+        restored: actual?.exists === true && actual?.running === true && actual?.imageId === expected,
+      })
     }
     const servicesRestored = services.every(entry => entry.restored);
     if (!servicesRestored) {

@@ -339,9 +339,51 @@ const REPORT_PREDICATES = {
   },
 
   'crash-recovery': ({ report }) => {
-    const runs = report?.runs ?? report?.results ?? []
+    /*
+     * Two shapes, two different claims, both required.
+     *
+     * The randomized matrix says "a kill at an arbitrary moment is recoverable".
+     * The checkpoint matrix says "a kill at *this named state* is recoverable" —
+     * four random kills that happen to land in the same place prove one thing
+     * four times, and cannot show that the state where every container is
+     * stopped was ever exercised.
+     *
+     * A report of one shape does not stand in for the other. The randomized
+     * document lists `cases` with an `outcome`; the checkpoint document carries
+     * `checkpoint` per case and a `verdict` of PASS only when every named
+     * checkpoint reached its expected result.
+     */
+    const problems = []
+
+    const isCheckpointMatrix = report?.schema === 'zeus.ecosystem.recovery-checkpoint-matrix/v1'
+    if (isCheckpointMatrix) {
+      if (report.verdict !== 'PASS') {
+        problems.push(`the checkpoint matrix says ${report.verdict}, not PASS`)
+      }
+      const cases = report.cases ?? []
+      if (cases.length === 0) problems.push('the checkpoint matrix records no cases')
+      const notAsExpected = cases.filter(entry => entry.outcome !== 'AS_EXPECTED')
+      if (notAsExpected.length > 0) {
+        problems.push(
+          `${notAsExpected.length} checkpoint(s) did not produce the expected recovery: ` +
+            notAsExpected.map(entry => `${entry.checkpoint}=${entry.outcome}`).join(', '),
+        )
+      }
+      const notKilled = cases.filter(entry => entry.killed !== true)
+      if (notKilled.length > 0) {
+        problems.push(
+          `${notKilled.length} checkpoint(s) were not killed with SIGKILL: ` +
+            notKilled.map(entry => entry.checkpoint).join(', '),
+        )
+      }
+      return problems
+    }
+
+    const runs = report?.runs ?? report?.results ?? report?.cases ?? []
     if (!Array.isArray(runs) || runs.length === 0) return ['the recovery report records no runs']
-    const incomplete = runs.filter(entry => entry.recovery !== 'COMPLETE' && entry.verdict !== 'COMPLETE')
+    const incomplete = runs.filter(
+      entry => entry.recovery !== 'COMPLETE' && entry.verdict !== 'COMPLETE' && entry.outcome !== 'recovered',
+    )
     if (incomplete.length > 0) return [`${incomplete.length} recovery run(s) did not reach COMPLETE`]
     return []
   },

@@ -38,6 +38,7 @@ import { fileURLToPath } from 'node:url'
 
 import { RELEASE_PRODUCTS, preflightRelease } from './publish-preflight.mjs'
 import { registryTagState } from './registry-tag-state.mjs'
+import { verifyPublishedArtifact } from './verify-artifact.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 
@@ -350,20 +351,22 @@ async function main() {
       registryStateBefore: plan.state.status,
     }
 
-    if (plan.action === 'REUSE') {
-      report.products.push({
-        ...entry,
-        status: 'REUSED',
-        manifestDigest: plan.state.manifestDigest,
-        configDigest: plan.remoteConfigDigest,
-        pulledByDigest: false,
-      })
-      writeReport({ ...report, conclusion: 'INCOMPLETE' })
-      console.log(`REUSED  ${plan.tag}  ${plan.state.manifestDigest}`)
-      continue
-    }
+    /*
+     * A reused artifact is verified exactly like a pushed one.
+     *
+     * The old path recorded `pulledByDigest: false` for REUSE, and the evidence
+     * predicate requires `true` — so a retry after a partial failure could
+     * reuse three correct images and still never produce a complete bundle. The
+     * predicate was right: "the tag exists" is not "the bytes are the accepted
+     * ones". Relaxing it would have made every reuse an unverified claim; the
+     * fix is to perform the same pull-by-digest on both paths, because on both
+     * paths there is a digest to pull.
+     */
+    const pushed =
+      plan.action === 'REUSE'
+        ? { ok: true, digest: plan.state.manifestDigest, configDigest: plan.remoteConfigDigest }
+        : pushProduct(plan)
 
-    const pushed = pushProduct(plan)
     if (!pushed.ok) {
       report.products.push({ ...entry, status: 'FAILED', manifestDigest: null, detail: pushed.why })
       writeReport({ ...report, conclusion: 'INCOMPLETE' })
@@ -376,16 +379,40 @@ async function main() {
       break
     }
 
+    const accepted = preflight.products.find(candidate => candidate.product === plan.product)
+    const verification = verifyPublishedArtifact({
+      repository: repositoryFor(plan.product),
+      manifestDigest: pushed.digest,
+      expectedImageId: accepted?.imageId,
+      expectedPlatform: accepted?.platform,
+      expectedRevision: commit,
+    })
+
+    if (!verification.ok) {
+      report.products.push({
+        ...entry,
+        status: 'FAILED',
+        manifestDigest: pushed.digest,
+        detail: verification.problems.join('; '),
+      })
+      writeReport({ ...report, conclusion: 'INCOMPLETE' })
+      console.error(`FAILED  ${plan.tag} — ${verification.problems.join('; ')}`)
+      break
+    }
+
     report.products.push({
       ...entry,
-      status: 'PUSHED',
-      manifestDigest: pushed.digest,
-      configDigest: pushed.configDigest,
-      pulledByDigest: true,
+      status: plan.action === 'REUSE' ? 'REUSED' : 'PUSHED',
+      manifestDigest: verification.manifestDigest,
+      configDigest: verification.configDigest,
+      platform: verification.platform,
+      pulledByDigest: verification.pulledByDigest,
       registryStateBefore: plan.state.status,
     })
     writeReport({ ...report, conclusion: 'INCOMPLETE' })
-    console.log(`PUSHED  ${repositoryFor(plan.product)}@${pushed.digest}`)
+    console.log(
+      `${plan.action === 'REUSE' ? 'REUSED' : 'PUSHED'}  ${verification.reference}  (${verification.platform}, config ${String(verification.configDigest).slice(7, 19)})`,
+    )
   }
 
   const complete =

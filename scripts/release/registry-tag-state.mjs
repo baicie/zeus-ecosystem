@@ -36,6 +36,7 @@
  * issue.
  */
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -112,7 +113,76 @@ export function credentialsFor(host) {
     }
   }
 
+  /*
+   * A credential helper.
+   *
+   * ## The defect this fixes
+   *
+   * Docker Desktop stores registry logins in the platform keychain and leaves
+   * `auths` as `{"ghcr.io": {}}` — an empty object. Reading only `auth` and
+   * `identitytoken` therefore concluded "no credentials" on a machine where
+   * `docker pull ghcr.io/...` worked, and the release gate refused to publish
+   * while the registry was in fact reachable and authorised.
+   *
+   * `docker-credential-<helper> get` is the same interface the daemon uses, so
+   * asking it is asking the same question Docker asks. The helper is named
+   * either globally (`credsStore`) or per host (`credHelpers`).
+   */
+  const helper =
+    config?.credHelpers?.[host] ??
+    config?.credHelpers?.[`https://${host}`] ??
+    config?.credsStore
+
+  if (typeof helper === 'string' && helper !== '') {
+    const fromHelper = credentialFromHelper(helper, host)
+    if (fromHelper) return fromHelper
+  }
+
   return undefined
+}
+
+/**
+ * Asks a Docker credential helper for one host's login.
+ *
+ * Returns `undefined` when the helper is absent, exits non-zero, or answers
+ * with the anonymous sentinel `<token>` that is passed around when no login
+ * exists. A helper that is present but broken is not a credential.
+ */
+function credentialFromHelper(helper, host) {
+  const binary = `docker-credential-${helper}`
+  let output
+  try {
+    output = execFileSync(binary, ['get'], {
+      input: host,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 10_000,
+    })
+  } catch {
+    return undefined
+  }
+
+  let parsed
+  try {
+    parsed = JSON.parse(output)
+  } catch {
+    return undefined
+  }
+
+  const username = parsed?.Username
+  const secret = parsed?.Secret
+  if (typeof secret !== 'string' || secret === '' || secret === '<token>') return undefined
+
+  /*
+   * `Username` may be `<token>` for a token-style login. GHCR expects a real
+   * account name with a PAT as the password, so a `<token>` username is passed
+   * through unchanged rather than guessed at.
+   */
+  return {
+    source: `docker credential helper (${helper})`,
+    ...(typeof username === 'string' && username !== '' ? { username } : {}),
+    password: secret,
+  }
 }
 
 /**
@@ -167,7 +237,20 @@ export async function registryTagState(reference, options = {}) {
   }
 
   const headers = { accept: MANIFEST_ACCEPT }
-  const credentials = options.credentials ?? credentialsFor(parsed.host)
+  /*
+   * `hasOwn` rather than `??`, so "no credentials" can be *said*.
+   *
+   * `options.credentials ?? credentialsFor(...)` treats an explicit
+   * `credentials: undefined` as "look them up", which is the opposite of what a
+   * caller passing `undefined` means — and it made the anonymous-404 test read
+   * this machine's real keychain, so the case it exists to prove went
+   * unexercised on any host with a registry login. Passing the key at all now
+   * decides: present means use exactly it (including `undefined` as "none"),
+   * absent means look them up.
+   */
+  const credentials = Object.hasOwn(options, 'credentials')
+    ? options.credentials
+    : credentialsFor(parsed.host)
 
   let token
   if (credentials) {

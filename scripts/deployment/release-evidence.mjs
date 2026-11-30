@@ -31,6 +31,7 @@ import path from 'node:path'
 
 import { candidateIdentity } from '../release/release-candidate.mjs'
 import { APPROVAL_PRODUCTS, validateApproval } from '../release/design-approval.mjs'
+import { ACCEPTANCE_SCHEMA, validateAcceptance } from '../release/visual-acceptance.mjs'
 
 export const BUNDLE_SCHEMA = 'zeus.release-evidence/v1'
 
@@ -226,6 +227,75 @@ export function resolveEvidencePath(root, relativePath) {
  * this id claims. A predicate that cannot answer returns a problem rather than
  * an assumption.
  */
+/**
+ * The manual approval, read by the schema a person writes.
+ *
+ * Split out of the `visual-review` predicate when the automated policy was
+ * added. The body is unchanged: `validateApproval` plus the product-object
+ * checks the schema deliberately leaves to the reader, because a hand-written
+ * check here would disagree with the validator about what a valid approval is.
+ */
+function manualApprovalProblems({ report, context }) {
+    /*
+     * The approval's own validator, not a re-implementation of it.
+     *
+     * A hand-written check here would accept a document whose `products` happen
+     * to look right while its schema, candidate binding or timestamp is wrong,
+     * and the two validators would then disagree about what a valid approval is.
+     */
+    const { errors } = validateApproval(report)
+    const problems = [...errors]
+
+    const products = Array.isArray(report.products) ? report.products : []
+    const seen = new Set()
+    for (const entry of products) {
+      if (!entry || typeof entry !== 'object') continue
+      if (seen.has(entry.productId)) problems.push(`${entry.productId} appears more than once`)
+      seen.add(entry.productId)
+      if (entry.decision === 'REJECTED') {
+        problems.push(`${entry.productId} was rejected: ${entry.decisionReference ?? 'no reason recorded'}`)
+      } else if (entry.decision !== 'APPROVED') {
+        problems.push(`${entry.productId} is ${JSON.stringify(entry.decision)}, not APPROVED`)
+      }
+    }
+    for (const product of APPROVAL_PRODUCTS) {
+      if (!seen.has(product)) problems.push(`no decision for ${product}`)
+    }
+
+    /*
+     * The candidate binding, when this reader knows what the candidate is.
+     *
+     * Two ways an approval stops applying and they are different facts: a
+     * different candidate (the tree or the images moved) and a different visual
+     * report (the screenshots changed even though the tree did not). Both are
+     * checked here rather than left to the caller, because an approval that
+     * names last week's candidate is the "required evidence with old identity"
+     * failure the bundle exists to refuse.
+     */
+    if (context?.candidateId && report.candidateId !== context.candidateId) {
+      problems.push(
+        `the approval is for candidate ${String(report.candidateId).slice(0, 19)}…, ` +
+          `this bundle is for ${context.candidateId.slice(0, 19)}…`,
+      )
+    }
+    if (context?.visualReportSha256 && report.visualReportSha256 !== context.visualReportSha256) {
+      problems.push(
+        'the approval was made against different visual report bytes than the report on disk',
+      )
+    }
+
+    /*
+     * An approval with no report to look at is a signature on nothing. The
+     * scenarios the approval claims to cover are in `index.html`; if that file
+     * is absent the approval describes evidence that no longer exists.
+     */
+    if (context?.root && !fs.existsSync(path.join(context.root, 'temp', 'visual-review', 'index.html'))) {
+      problems.push('there is no temp/visual-review/index.html for this approval to be about')
+    }
+
+    return problems
+}
+
 const REPORT_PREDICATES = {
   'unit-tests': ({ report }) => {
     if (report?.passed !== true && report?.verdict !== 'PASS') {
@@ -357,11 +427,36 @@ const REPORT_PREDICATES = {
 
     const isCheckpointMatrix = report?.schema === 'zeus.ecosystem.recovery-checkpoint-matrix/v1'
     if (isCheckpointMatrix) {
+      /*
+       * A diagnostic run is not evidence.
+       *
+       * `--only <checkpoint>` writes the same schema at the same path so a
+       * debugging run can be inspected, and a document from it must never be
+       * readable as a complete matrix. Checked first, because every other
+       * check below is about a full run.
+       */
+      if (report.diagnosticOnly === true) {
+        problems.push(
+          `the checkpoint matrix is a diagnostic run of ${(report.ranCheckpoints ?? []).join(', ') || 'one checkpoint'}, ` +
+            'not a complete matrix',
+        )
+      }
       if (report.verdict !== 'PASS') {
         problems.push(`the checkpoint matrix says ${report.verdict}, not PASS`)
       }
       const cases = report.cases ?? []
       if (cases.length === 0) problems.push('the checkpoint matrix records no cases')
+      /*
+       * The expected count, when the document states it.
+       *
+       * A run that lost a case to a busy port and quietly reported six of seven
+       * as PASS would otherwise pass this predicate — `verdict` already says
+       * INCOMPLETE for that, but the count is the field a reader checks.
+       */
+      const expected = report.summary?.expected
+      if (typeof expected === 'number' && cases.length !== expected) {
+        problems.push(`the checkpoint matrix ran ${cases.length} of ${expected} checkpoints`)
+      }
       const notAsExpected = cases.filter(entry => entry.outcome !== 'AS_EXPECTED')
       if (notAsExpected.length > 0) {
         problems.push(
@@ -389,66 +484,48 @@ const REPORT_PREDICATES = {
   },
 
   'visual-review': ({ report, context }) => {
-    if (!report || typeof report !== 'object') return ['the visual approval is not an object']
+    if (!report || typeof report !== 'object') return ['the visual record is not an object']
 
     /*
-     * The approval's own validator, not a re-implementation of it.
+     * Two policies, two shapes, and the shape decides which validator runs.
      *
-     * A hand-written check here would accept a document whose `products` happen
-     * to look right while its schema, candidate binding or timestamp is wrong,
-     * and the two validators would then disagree about what a valid approval is.
+     * `manual` is a person's `zeus.design-approval/v1`. `automated` is this
+     * repository's own measurement, `zeus.visual-acceptance/v1`. Dispatching on
+     * the declared schema rather than on a caller-supplied flag means a bundle
+     * cannot be admitted by naming the wrong policy: whichever file is present,
+     * the validator for *that* schema is what reads it.
      */
-    const { errors } = validateApproval(report)
-    const problems = [...errors]
-
-    const products = Array.isArray(report.products) ? report.products : []
-    const seen = new Set()
-    for (const entry of products) {
-      if (!entry || typeof entry !== 'object') continue
-      if (seen.has(entry.productId)) problems.push(`${entry.productId} appears more than once`)
-      seen.add(entry.productId)
-      if (entry.decision === 'REJECTED') {
-        problems.push(`${entry.productId} was rejected: ${entry.decisionReference ?? 'no reason recorded'}`)
-      } else if (entry.decision !== 'APPROVED') {
-        problems.push(`${entry.productId} is ${JSON.stringify(entry.decision)}, not APPROVED`)
+    if (report.schema === ACCEPTANCE_SCHEMA) {
+      const problems = validateAcceptance(report, { candidateId: context?.candidateId })
+      /*
+       * An automated acceptance is not a signature, so there is no person to
+       * name — but it does have to be about a visual report that exists. The
+       * screenshots it measured are on disk; an acceptance that names product
+       * verdicts while every image has been deleted is a document about
+       * nothing, and this is the check that says so.
+       */
+      if (context?.root) {
+        for (const product of report.products ?? []) {
+          const missing = (product.findings ?? [])
+            .filter(finding => finding.severity === 'critical')
+            .map(finding => finding.evidence)
+            .filter(evidence => typeof evidence === 'string' && !evidence.includes('*'))
+            .filter(evidence => !fs.existsSync(path.join(context.root, evidence)))
+          /*
+           * Only the evidence files that *are* paths are checked; a finding may
+           * quote a report path rather than an image, and both exist on disk
+           * when the acceptance was produced. Reporting one missing file once
+           * is enough — the list is deduplicated.
+           */
+          for (const file of new Set(missing)) {
+            problems.push(`${product.productId}: the acceptance cites ${file}, which is not on disk`)
+          }
+        }
       }
-    }
-    for (const product of APPROVAL_PRODUCTS) {
-      if (!seen.has(product)) problems.push(`no decision for ${product}`)
+      return problems
     }
 
-    /*
-     * The candidate binding, when this reader knows what the candidate is.
-     *
-     * Two ways an approval stops applying and they are different facts: a
-     * different candidate (the tree or the images moved) and a different visual
-     * report (the screenshots changed even though the tree did not). Both are
-     * checked here rather than left to the caller, because an approval that
-     * names last week's candidate is the "required evidence with old identity"
-     * failure the bundle exists to refuse.
-     */
-    if (context?.candidateId && report.candidateId !== context.candidateId) {
-      problems.push(
-        `the approval is for candidate ${String(report.candidateId).slice(0, 19)}…, ` +
-          `this bundle is for ${context.candidateId.slice(0, 19)}…`,
-      )
-    }
-    if (context?.visualReportSha256 && report.visualReportSha256 !== context.visualReportSha256) {
-      problems.push(
-        'the approval was made against different visual report bytes than the report on disk',
-      )
-    }
-
-    /*
-     * An approval with no report to look at is a signature on nothing. The
-     * scenarios the approval claims to cover are in `index.html`; if that file
-     * is absent the approval describes evidence that no longer exists.
-     */
-    if (context?.root && !fs.existsSync(path.join(context.root, 'temp', 'visual-review', 'index.html'))) {
-      problems.push('there is no temp/visual-review/index.html for this approval to be about')
-    }
-
-    return problems
+    return manualApprovalProblems({ report, context })
   },
 
   'image-delivery': ({ report, context }) => {

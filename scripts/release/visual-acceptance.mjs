@@ -753,46 +753,24 @@ export function readAcceptance(root) {
 /**
  * Writes the acceptance document for the tree this is run in.
  *
- * The candidate id is computed the same way every other gate computes it —
- * from the commit, the lockfile and the four images — so the visual acceptance
- * and the release candidate cannot disagree about which candidate they are
- * about.
+ * The candidate id is computed by the same function the release candidate uses,
+ * over the same inputs — not by a second implementation that happens to look
+ * similar. Two derivations of one identity disagree the first time either side
+ * changes, and the failure reads as "the acceptance is about another
+ * candidate": a correct refusal for the wrong reason, which sends a reader
+ * looking at the tree instead of at the code.
  */
 export async function writeAcceptance({ root, mode = 'automated', write = undefined }) {
-  const { candidateIdentity } = await import('./release-candidate.mjs')
-  const { execFileSync } = await import('node:child_process')
+  const { buildCandidate } = await import('./release-candidate.mjs')
   const { writeFileSync, mkdirSync } = await import('node:fs')
 
-  const commit = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
-  const lockfileSha256 = sha256(readFileSync(join(root, 'pnpm-lock.yaml')))
-  const pair = readJson(join(root, 'infra/contracts/published-pair.json'))
-
   /*
-   * The images, as the delivery records name them.
-   *
-   * Absent when nothing has been built; the candidate id still resolves,
-   * because it is a digest of what is known rather than of what exists.
+   * The candidate aggregate already computes the identity from the commit, the
+   * lockfile and the four images, and it is what every other evidence reader
+   * compares against. It is cheap enough to run for this.
    */
-  const images = {}
-  for (const [product, file] of Object.entries({
-    playground: 'delivery/images/image-playground.json',
-    admin: 'delivery/images/image-admin.json',
-    'ai-host': 'delivery/images/image-ai-host.json',
-    'ai-workbench': 'delivery/images/image-ai-workbench.json',
-  })) {
-    const record = readJson(join(root, file))
-    if (record?.imageId) images[product] = record.imageId
-  }
-
-  const identity = candidateIdentity({
-    commit,
-    lockfileSha256,
-    pair: {
-      core: { commit: pair?.core?.commit, version: pair?.core?.version },
-      ui: { commit: pair?.ui?.commit, version: pair?.ui?.version },
-    },
-    images,
-  })
+  const candidate = buildCandidate(root, { offline: true })
+  const identity = candidate.identity
 
   const document = buildAcceptance({ root, candidateId: identity.candidateId, identity, mode })
 

@@ -321,6 +321,20 @@ AI 跨版本演练                              26/26，七维全 PASS
 
 ---
 
+## 提交
+
+| SHA | 内容 |
+| --- | --- |
+| `b69ea47` | 五项主体：演练、聚合、证据核验、镜像交付、三 GUI 视觉 |
+| `5743b15` | inventory 同时认 `commit` 与 `sourceCommit` |
+| `4d14ee0` | 记录本树重跑通过的门禁 |
+| `784bcba` | `--unit-tests-passed` 真正写出 `unit-tests.json` |
+| `21629fd` | 更正 BYOK 下限与 unit-tests 缺口的解释 |
+| `9435bb0` | 审查包自带填写说明 |
+| `85148fb` | 四个读取器缺陷的清单 |
+
+PR: [#23](https://github.com/baicie/zeus-ecosystem/pull/23)
+
 ## 交给维护者的清单
 
 这些需要授权或人工决定，本 Agent 不自行执行。

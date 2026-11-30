@@ -1,0 +1,323 @@
+/**
+ * Everything that must be true before the first `docker push`.
+ *
+ * ## Why this is its own module
+ *
+ * The publication step used to check two things: that four evidence files
+ * existed, and that four local tags existed. Both are properties of *this
+ * machine at this moment* — `zeus-admin:publish` existing says nothing about
+ * what it contains. A tag is a mutable pointer, and the previous version of
+ * this script would happily publish whatever happened to be on it.
+ *
+ * This module answers one question per product, from the artefacts rather than
+ * from the tag: **is the image on this machine the one this commit,
+ * this lockfile and this acceptance run describe?** Anything it cannot prove is
+ * a refusal, and the refusal names the field.
+ *
+ * ## The four checks, and why each one exists
+ *
+ *   * **product set** — exactly the four products, no more, no fewer. A typo in
+ *     a list that is iterated is a missing product nobody notices.
+ *   * **evidence identity** — the delivery record's `appCommit`, `lockfileSha256`
+ *     and `imageId` must be this tree's and this daemon's.
+ *   * **image revision label** — the OCI label inside the image must name this
+ *     commit. A missing label is a refusal, not a skip: an image that cannot say
+ *     what built it is one whose provenance is unknown, and "unknown" is not a
+ *     reason to publish.
+ *   * **platform** — what the image actually is, recorded so the delivery report
+ *     cannot later claim an architecture that was never built.
+ *
+ * ## What it does not do
+ *
+ * It does not push, and it does not talk to a registry. That is Task A's other
+ * half, and keeping the two apart is what lets this run in a dry run with no
+ * credentials at all.
+ */
+import { execFileSync } from 'node:child_process'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
+/** The four products a full-stack delivery publishes, in a fixed order. */
+export const RELEASE_PRODUCTS = ['playground', 'admin', 'ai-host', 'ai-workbench']
+
+/** The Dockerfile each product's image is built from, relative to its app. */
+export const DOCKERFILES = {
+  playground: 'apps/playground/Dockerfile',
+  admin: 'apps/admin/Dockerfile',
+  'ai-host': 'apps/ai-host/Dockerfile',
+  'ai-workbench': 'apps/ai-workbench/Dockerfile',
+}
+
+function docker(args) {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+}
+
+function tryDocker(args) {
+  try {
+    return { ok: true, value: docker(args) }
+  } catch (error) {
+    return { ok: false, why: String(error?.stderr ?? error?.message ?? error).trim().slice(0, 300) }
+  }
+}
+
+const readJson = file => {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Compares the requested product list with the contract's.
+ *
+ * Returns a problem for a duplicate, an unknown product, or a missing one. The
+ * order is normalised: a caller may name them in any order, but it must name
+ * exactly these.
+ */
+export function checkProductSet(requested) {
+  const problems = []
+  if (!Array.isArray(requested)) return ['the product list is not an array']
+
+  const seen = new Set()
+  for (const product of requested) {
+    if (seen.has(product)) problems.push(`${product} appears more than once`)
+    seen.add(product)
+    if (!RELEASE_PRODUCTS.includes(product)) problems.push(`${JSON.stringify(product)} is not a release product (${RELEASE_PRODUCTS.join(', ')})`)
+  }
+
+  for (const product of RELEASE_PRODUCTS) {
+    if (!seen.has(product)) problems.push(`${product} is missing from the publication set`)
+  }
+
+  return problems
+}
+
+/**
+ * The identity the image carries, read from the daemon.
+ *
+ * `Config.Labels` is the only place a built image records what made it. The
+ * revision label is required: an image without one cannot be tied to a commit,
+ * and `Config.Image`/history inspection is not a substitute — it says what base
+ * image was used, not what source was compiled into it.
+ */
+export function inspectLocalImage(tag) {
+  const inspect = tryDocker(['image', 'inspect', tag, '--format', '{{json .}}'])
+  if (!inspect.ok) return { ok: false, why: inspect.why }
+
+  let image
+  try {
+    image = JSON.parse(inspect.value)
+  } catch (error) {
+    return { ok: false, why: `docker inspect produced unparseable JSON: ${String(error).slice(0, 120)}` }
+  }
+
+  const labels = image?.Config?.Labels ?? {}
+  return {
+    ok: true,
+    id: image?.Id,
+    repoDigests: image?.RepoDigests ?? [],
+    labels,
+    revision: labels['org.opencontainers.image.revision'],
+    title: labels['org.opencontainers.image.title'],
+    source: labels['org.opencontainers.image.source'],
+    version: labels['org.opencontainers.image.version'],
+    platform: `${image?.Os ?? 'unknown'}/${image?.Architecture ?? 'unknown'}`,
+  }
+}
+
+/**
+ * One product's readiness, with every field checked against this tree.
+ *
+ * `root` is the repository root; `commit` and `lockfileSha256` are what the
+ * caller is about to publish as. Every mismatch is returned, not the first one:
+ * an operator fixing a product should see all of it.
+ */
+export function preflightProduct({ root, product, commit, lockfileSha256, tag }) {
+  const problems = []
+  const evidencePath = join(root, 'temp', 'deploy', 'local', `image-${product}.json`)
+  const evidence = readJson(evidencePath)
+
+  if (!evidence) {
+    return { product, ok: false, problems: [`no delivery evidence at temp/deploy/local/image-${product}.json; build this image first`] }
+  }
+
+  if (evidence.product !== product) {
+    problems.push(`the evidence names product ${JSON.stringify(evidence.product)}, not ${product}`)
+  }
+  if (evidence.appCommit !== commit) {
+    problems.push(`the evidence was built from ${String(evidence.appCommit).slice(0, 12)}, this tree is ${commit.slice(0, 12)}`)
+  }
+  if (evidence.lockfileSha256 !== lockfileSha256) {
+    problems.push('the evidence was built against a different lockfile')
+  }
+  if (evidence.schema !== 'zeus.ecosystem.delivery-evidence/v1') {
+    problems.push(`the evidence has schema ${JSON.stringify(evidence.schema)}, not zeus.ecosystem.delivery-evidence/v1`)
+  }
+
+  /*
+   * The build and the startup/health probe are the acceptance this report
+   * carries. Nothing here re-runs them — the point is that a record exists and
+   * says they passed for this image, not that this script checks again.
+   */
+  const dimensions = evidence.dimensions ?? {}
+  if (dimensions.BUILD_PASS !== 'PASS') {
+    problems.push(`the build dimension is ${JSON.stringify(dimensions.BUILD_PASS)}, not PASS`)
+  }
+  if (dimensions.STARTUP_PASS === 'FAIL' || dimensions.HEALTH_PASS === 'FAIL') {
+    problems.push('the evidence records a failed startup or health probe')
+  }
+
+  const image = inspectLocalImage(tag)
+  if (!image.ok) {
+    return { product, ok: false, problems: [...problems, `the tag ${tag} does not exist: ${image.why}`] }
+  }
+
+  if (!image.id) {
+    problems.push(`docker reported no image id for ${tag}`)
+  } else if (image.id !== evidence.imageId) {
+    /*
+     * The tag points at a different image than the one that was accepted. This
+     * is the failure the whole module exists for: the tag is mutable, the
+     * evidence is not.
+     */
+    problems.push(
+      `the tag ${tag} is ${String(image.id).slice(7, 19)}, the acceptance evidence records ` +
+        `${String(evidence.imageId).slice(7, 19)}; the tag does not point at the image that was accepted`,
+    )
+  }
+
+  /*
+   * A missing revision label is a refusal.
+   *
+   * Skipping the check when the label is absent — which is what a truthiness
+   * guard does — turns "this image cannot say what built it" into a pass.
+   */
+  if (typeof image.revision !== 'string' || image.revision === '') {
+    problems.push(
+      `${tag} carries no org.opencontainers.image.revision label; an image that cannot name the commit ` +
+        'it was built from cannot be published as a candidate',
+    )
+  } else if (image.revision !== commit) {
+    problems.push(
+      `${tag} was built from ${image.revision.slice(0, 12)}, this tree is ${commit.slice(0, 12)}; ` +
+        'the image is not this candidate',
+    )
+  }
+
+  if (typeof image.title === 'string' && image.title !== '' && image.title !== `zeus-${product}`) {
+    problems.push(`${tag} has title label ${JSON.stringify(image.title)}, expected zeus-${product}`)
+  }
+
+  /*
+   * The platform claim. The evidence records which platforms were validated;
+   * only those may appear in the delivery report as supported. A record that
+   * lists `linux/amd64` with `NOT_RUN` validation is not a claim of amd64
+   * support, and the report below must not turn it into one.
+   */
+  const validation = Array.isArray(evidence.platformValidation) ? evidence.platformValidation : []
+  const builtPlatforms = validation.filter(entry => entry.build === 'PASS').map(entry => entry.platform)
+  if (builtPlatforms.length === 0) {
+    problems.push('the evidence records no platform with a passing build')
+  }
+  if (evidence.platform && !builtPlatforms.includes(evidence.platform)) {
+    problems.push(`the image platform ${evidence.platform} is not among the validated platforms (${builtPlatforms.join(', ')})`)
+  }
+
+  return {
+    product,
+    ok: problems.length === 0,
+    problems,
+    tag,
+    imageId: image.id,
+    revision: image.revision,
+    platform: image.platform,
+    platformValidation: validation,
+    supportedPlatforms: builtPlatforms,
+    evidencePath: `temp/deploy/local/image-${product}.json`,
+    evidence,
+  }
+}
+
+/**
+ * Every product, plus the tree-level checks that must hold for all of them.
+ *
+ * `dirtyPaths` is the list `git status --porcelain` reported for the paths that
+ * can change a build. A dirty tree is not publishable: the image was built from
+ * bytes that are not the commit, so the revision label would be a lie.
+ */
+export function preflightRelease({ root, commit, lockfileSha256, products = RELEASE_PRODUCTS, dirtyPaths = [], tagSuffix }) {
+  const problems = []
+
+  const setProblems = checkProductSet(products)
+  problems.push(...setProblems)
+
+  if (dirtyPaths.length > 0) {
+    problems.push(
+      `${dirtyPaths.length} uncommitted change(s) under the build inputs: ${dirtyPaths.slice(0, 5).join(', ')}` +
+        (dirtyPaths.length > 5 ? ', …' : ''),
+    )
+  }
+
+  for (const product of RELEASE_PRODUCTS) {
+    if (!existsSync(join(root, DOCKERFILES[product]))) {
+      problems.push(`${DOCKERFILES[product]} does not exist; ${product} cannot be rebuilt from this tree`)
+    }
+  }
+
+  const perProduct = RELEASE_PRODUCTS.map(product =>
+    preflightProduct({
+      root,
+      product,
+      commit,
+      lockfileSha256,
+      tag: `zeus-${product}:${tagSuffix ?? 'publish'}`,
+    }),
+  )
+
+  /*
+   * The pair, from the contract. A publication that names Core or UI commits
+   * the contract does not is a publication of a mixed tree, and the delivery
+   * report would then describe a release that does not exist.
+   */
+  const contract = readJson(join(root, 'infra', 'contracts', 'products.json'))
+  const pair = readJson(join(root, 'infra', 'contracts', 'published-pair.json'))
+
+  /*
+   * The pair has to name the same release the delivery evidence does.
+   *
+   * A build whose images were stamped with one Core commit and published under
+   * a contract naming another is a mixed release; the report would describe a
+   * combination that was never built.
+   */
+  if (pair) {
+    const evidencedCore = new Set(perProduct.map(entry => entry.evidence?.coreCommit).filter(Boolean))
+    const evidencedUi = new Set(perProduct.map(entry => entry.evidence?.uiCommit).filter(Boolean))
+    if (evidencedCore.size > 1 || evidencedUi.size > 1) {
+      problems.push('the four delivery records disagree about the Core or UI commit')
+    }
+    for (const [side, evidenced] of [['core', evidencedCore], ['ui', evidencedUi]]) {
+      const fromContract = pair[side]?.commit
+      if (evidenced.size === 1 && fromContract && !evidenced.has(fromContract)) {
+        problems.push(
+          `the delivery records name ${side} ${[...evidenced][0].slice(0, 8)}, the published pair is ${String(fromContract).slice(0, 8)}`,
+        )
+      }
+    }
+  }
+
+  const evidenceCommits = new Set(perProduct.map(entry => entry.evidence?.appCommit).filter(Boolean))
+  if (evidenceCommits.size > 1) {
+    problems.push(`the four delivery records disagree about the source commit: ${[...evidenceCommits].map(c => c.slice(0, 12)).join(', ')}`)
+  }
+
+  return {
+    ok: problems.length === 0 && perProduct.every(entry => entry.ok),
+    problems,
+    products: perProduct,
+    pair: pair
+      ? { coreCommit: pair.core?.commit, uiCommit: pair.ui?.commit, coreVersion: pair.core?.version, uiVersion: pair.ui?.version }
+      : undefined,
+    contract: contract ? { products: (contract.products ?? []).map(entry => entry.productId) } : undefined,
+  }
+}

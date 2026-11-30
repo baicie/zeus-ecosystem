@@ -1985,17 +1985,49 @@ export function acquireDeploymentLock(stateDir) {
  * stale *and* reported, which is what `acquireDeploymentLock` does.
  */
 function lockIsStale(file) {
+    let raw;
+    try {
+        raw = fs.readFileSync(file, 'utf8');
+    }
+    catch {
+        return { stale: true, reason: 'the lock file disappeared while being read' };
+    }
+    /*
+     * An empty file is the window between `open(O_EXCL)` and the write that
+     * follows it — not corruption.
+     *
+     * This used to fall into the `JSON.parse` failure below and be reported as
+     * "unreadable", which the caller treats as stale and takes over. Two
+     * processes starting at the same instant then both win: A creates the file,
+     * B reads it before A's write lands, B is told it is stale, and B renames
+     * A's lock out of the way. That is the `ACQUIRED, ACQUIRED` the concurrency
+     * test produced, and the grace branch underneath was unreachable for the
+     * one case it was written for.
+     */
+    if (raw.trim() === '') {
+        try {
+            const stat = fs.statSync(file);
+            if (Date.now() - stat.mtimeMs < LOCK_WRITE_GRACE_MS) {
+                return { stale: false, reason: 'another process is writing the lock right now' };
+            }
+        }
+        catch {
+            return { stale: true, reason: 'the lock disappeared while being read' };
+        }
+        return { stale: true, reason: 'the lock is empty and is not new' };
+    }
+
     let value;
     try {
-        value = JSON.parse(fs.readFileSync(file, 'utf8'));
+        value = JSON.parse(raw);
     }
     catch {
         /*
-         * An unreadable lock file is not a running deployment: the writer
-         * failed before finishing the write, or the file was truncated. Leaving
-         * it would block every future deployment with no diagnosis.
+         * A file that has content and cannot be parsed is a different case: the
+         * writer failed partway through a write, or something truncated it.
+         * Leaving it would block every future deployment with no diagnosis.
          */
-        return { stale: true, reason: 'the lock file is unreadable' };
+        return { stale: true, reason: 'the lock file is unparseable' };
     }
     if (typeof value.pid !== 'number') {
         /*

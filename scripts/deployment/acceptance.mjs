@@ -773,25 +773,48 @@ async function assertSandboxIsolation(page, product, mode) {
      * The wait is bounded and the error keeps the observed URLs, so a real
      * absence is still reported as an absence.
      */
+    /*
+     * The frame is re-read on every attempt, not re-used.
+     *
+     * Finding the frame and then evaluating in it are two steps, and the
+     * product replaces its preview iframe when a compile finishes — which is
+     * exactly what the smoke check just triggered. The element found a moment
+     * earlier is detached by then, and Playwright reports that as
+     * `frame.evaluate: Frame was detached`, which reads like a broken product
+     * rather than a frame that was replaced between two lines.
+     *
+     * So the whole find-and-read is retried. A frame that is genuinely missing
+     * still fails, with the URLs it did see.
+     */
     const deadline = Date.now() + 20_000;
-    let frame;
+    let opaque;
+    let lastError;
     while (Date.now() < deadline) {
-        frame = page
+        const frame = page
             .frames()
             .find(candidate => candidate !== page.mainFrame() &&
             candidate.url().startsWith(sandboxOrigin));
-        if (frame)
-            break;
+        if (frame) {
+            try {
+                opaque = await frame.evaluate(() => globalThis.origin);
+                break;
+            }
+            catch (error) {
+                /* Detached between the lookup and the read: try the new frame. */
+                lastError = error;
+            }
+        }
         await page.waitForTimeout(200);
     }
-    if (!frame) {
+    if (opaque === undefined) {
         const seen = page
             .frames()
             .map(candidate => candidate.url())
             .join(', ');
-        throw new Error(`playground sandbox frame is missing; frames seen: ${seen}`);
+        throw new Error(lastError
+            ? `the sandbox frame was replaced while it was being read (${String(lastError.message).slice(0, 120)}); frames seen: ${seen}`
+            : `playground sandbox frame is missing; frames seen: ${seen}`);
     }
-    const opaque = await frame.evaluate(() => globalThis.origin);
     if (opaque !== 'null') {
         throw new Error(`playground sandbox origin is ${String(opaque)}, expected opaque`);
     }

@@ -80,6 +80,7 @@ import {
 } from './deployment/journal.mjs'
 import {
   checkBundleAgainst,
+  checkReport,
   buildBundle,
 } from './deployment/release-evidence.mjs'
 import {
@@ -91,6 +92,7 @@ import {
   validateApprovedPlan,
 } from './deployment/approved-plan.mjs'
 import { readLayout, validateLayout } from './deployment/layout.mjs'
+import { approvalApplies, readApproval } from './release/design-approval.mjs'
 import {
   assertCredentialSeparation,
   createLocalLayout,
@@ -128,6 +130,7 @@ const MANIFEST_PRODUCTS = ['webc-studio', 'native-lab', 'admin', 'ai-workbench']
 
 const STAGES = [
   'plan',
+  'inventory',
   'evidence',
   'approve',
   'preflight',
@@ -941,6 +944,218 @@ async function stageLocal(values) {
  * deployment by asserting success, which is the one thing an evidence bundle
  * exists to prevent.
  */
+/**
+ * The evidence inventory: what exists, what is missing, and what is stale.
+ *
+ * ## Why this is not `evidence`
+ *
+ * `evidence` produces a bundle, and a bundle is a document that authorises a
+ * deployment — it refuses to exist at all when the images are local, which is
+ * correct and means it cannot be produced before the images are published. That
+ * ordering left every path-and-schema problem undiscovered until after the push
+ * and the authorisation.
+ *
+ * This stage runs the same reading, the same predicates and the same identity,
+ * and writes an inventory instead of a bundle. It says plainly that it is not
+ * production evidence, and it names each gap with what would close it. Nothing
+ * here can be fed to `deploy:production`: the schema is different and
+ * `checkBundleAgainst` refuses a document that is not a bundle.
+ */
+async function stageInventory(values) {
+  const out = resolve(values.out ?? join(defaultOutput('inventory'), 'evidence-inventory.json'))
+
+  const pair = pairIdentity()
+  const ecosystemCommit = values['ecosystem-commit'] ?? git('rev-parse', 'HEAD')
+  const lockfileSha256 = readLockfileDigest()
+
+  const deliveryReport = readJson(join(root, 'temp', 'release', 'image-delivery.json'))
+  const published = new Map(
+    (deliveryReport?.products ?? [])
+      .filter(record => typeof record?.manifestDigest === 'string' && record.manifestDigest !== '')
+      .map(record => [record.product, `${record.reference}@${record.manifestDigest}`]),
+  )
+  const localIdentities = {}
+  for (const product of PRODUCT_ORDER) {
+    const record = readJson(join(root, 'temp', 'deploy', 'local', `image-${product}.json`))
+    if (record?.imageId) localIdentities[product] = record.imageId
+  }
+  /*
+   * The identity is computed over the *published* digests when they exist and
+   * the local ones otherwise. Recording which products fell back is the point
+   * of the inventory: it is the difference between "this candidate could be
+   * deployed" and "these four bytes exist on this laptop".
+   */
+  const images = {}
+  const awaitingPush = []
+  for (const product of PRODUCT_ORDER) {
+    if (published.has(product)) images[product] = published.get(product)
+    else if (localIdentities[product]) {
+      images[product] = localIdentities[product]
+      awaitingPush.push(product)
+    }
+  }
+
+  const identity = candidateIdentity({
+    commit: ecosystemCommit,
+    lockfileSha256,
+    pair: {
+      core: { commit: pair.coreCommit, version: pair.coreVersion },
+      ui: { commit: pair.uiCommit, version: pair.uiVersion },
+    },
+    images,
+  })
+
+  const sources = [
+    { id: 'unit-tests', kind: 'engineering', path: 'temp/release/unit-tests.json' },
+    { id: 'browser-gates', kind: 'product', path: 'temp/release-candidate.json', field: 'browser-gates' },
+    { id: 'cross-version', kind: 'product', path: 'temp/release-candidate.json', field: 'cross-version' },
+    { id: 'fault-matrix', kind: 'deployment', path: 'temp/deploy/fault-matrix.json', glob: true },
+    { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery/recovery.json', glob: true },
+    { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
+    { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
+    { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
+  ]
+
+  /*
+   * `stale` is a report that exists and is not this candidate's. The
+   * `sourceCommit` field is what makes that answerable; a report without one is
+   * `unstamped`, which is its own category because it needs a different fix.
+   */
+  const entries = []
+  for (const source of sources) {
+    const file = source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
+    if (!file || !existsSync(file)) {
+      entries.push({
+        id: source.id,
+        kind: source.kind,
+        state: 'MISSING',
+        next: nextStepFor(source.id),
+      })
+      continue
+    }
+    const report = readJson(file)
+    const verdict = reportVerdict(report, source)
+    /*
+     * The candidate document spells it `commit`; the gate reports spell it
+     * `sourceCommit`. Reading only the second marked every candidate-backed
+     * dimension UNSTAMPED — a reader that could not see the field it was
+     * looking for, reported as "the report has no identity".
+     */
+    const reportCommit =
+      typeof report?.sourceCommit === 'string'
+        ? report.sourceCommit
+        : typeof report?.commit === 'string'
+          ? report.commit
+          : undefined
+    const problems = checkReport({
+      id: source.id,
+      path: relative(root, file),
+      root,
+      entry: { id: source.id, verdict },
+    })
+    entries.push({
+      id: source.id,
+      kind: source.kind,
+      path: relative(root, file),
+      sha256: sha256OfFile(file),
+      verdict,
+      state:
+        verdict !== 'PASS'
+          ? 'FAILED'
+          : reportCommit === undefined
+            ? 'UNSTAMPED'
+            : reportCommit === ecosystemCommit
+              ? 'CURRENT'
+              : 'STALE',
+      ...(reportCommit ? { sourceCommit: reportCommit } : {}),
+      ...(problems.length > 0 ? { problems } : {}),
+      ...(verdict === 'PASS' ? {} : { next: nextStepFor(source.id) }),
+    })
+  }
+
+  const inventory = {
+    schema: 'zeus.ecosystem.evidence-inventory/v1',
+    /*
+     * The sentence a person needs before they read a single field.
+     */
+    productionUsable: false,
+    note: 'This document is an inventory, not release evidence. It cannot authorise a deployment: production accepts only a zeus.release-evidence/v1 bundle whose reports are current and whose images are registry digests.',
+    generatedAt: new Date().toISOString(),
+    ecosystemCommit,
+    lockfileSha256,
+    candidateId: identity.candidateId,
+    pair: {
+      core: { commit: pair.coreCommit, version: pair.coreVersion },
+      ui: { commit: pair.uiCommit, version: pair.uiVersion },
+    },
+    images: PRODUCT_ORDER.map(product => ({
+      product,
+      identity: images[product],
+      kind: published.has(product) ? 'registry-digest' : localIdentities[product] ? 'local-image-id' : 'absent',
+    })),
+    awaitingPush,
+    evidence: entries,
+    summary: {
+      current: entries.filter(entry => entry.state === 'CURRENT').length,
+      stale: entries.filter(entry => entry.state === 'STALE').length,
+      unstamped: entries.filter(entry => entry.state === 'UNSTAMPED').length,
+      failed: entries.filter(entry => entry.state === 'FAILED').length,
+      missing: entries.filter(entry => entry.state === 'MISSING').length,
+    },
+  }
+
+  /*
+   * The visual approval, checked the way `design-approval` checks it, without
+   * requiring it to exist. `approvalApplies` needs the candidate's id and the
+   * report digest, both of which are known here.
+   */
+  const approval = readApproval(root)
+  const visualReport = join(root, 'temp', 'visual-review', 'index.html')
+  inventory.visualApproval = approval
+    ? {
+        present: true,
+        applies:
+          existsSync(visualReport)
+            ? approvalApplies({
+                approval,
+                candidateId: identity.candidateId,
+                visualReportSha256: sha256OfFile(visualReport),
+              })
+            : { applies: false, reason: 'the approval names a visual report that is not on disk' },
+      }
+    : { present: false, applies: { applies: false, reason: 'no approval record' } }
+
+  write(out, inventory)
+
+  console.log(`INVENTORY ${relative(root, out)}`)
+  console.log(`  candidate:  ${identity.candidateId.slice(0, 26)}…  (NOT production evidence)`)
+  console.log(`  commit:     ${ecosystemCommit.slice(0, 12)}`)
+  console.log(`  images:     ${awaitingPush.length === 0 ? 'all four have registry digests' : `awaiting push: ${awaitingPush.join(', ')}`}`)
+  for (const entry of entries) {
+    console.log(`  ${entry.state.padEnd(10)} ${entry.id}${entry.verdict && entry.state !== 'CURRENT' ? ` (${entry.verdict})` : ''}`)
+  }
+  const { current, stale, unstamped, failed, missing } = inventory.summary
+  console.log(`  summary:    ${current} current, ${stale} stale, ${unstamped} unstamped, ${failed} failed, ${missing} missing`)
+  if (inventory.visualApproval.present && !inventory.visualApproval.applies.applies) {
+    console.log(`  approval:   does not apply — ${inventory.visualApproval.applies.reason}`)
+  }
+  return inventory
+}
+
+/** What would close one missing or stale piece of evidence, in one line. */
+function nextStepFor(id) {
+  return {
+    'unit-tests': 'run the test suite and record it: pnpm --filter … test, or pass --unit-tests-passed when aggregating a green CI run',
+    'browser-gates': 'run the per-app browser gates for this commit (pnpm check:admin-browser, check:playground-*, check:ai-*), then pnpm check:candidate',
+    'cross-version': 'run the unit rehearsal for this candidate: cross-version-rehearsal.mjs --unit admin, ai-rehearsal.mjs, playground check:upgrade',
+    'fault-matrix': 'run pnpm check:fault-matrix against the candidate images',
+    'crash-recovery': 'run the SIGKILL recovery matrix: deploy:recover --matrix',
+    'visual-review': 'generate pnpm visual:review and have a person write temp/visual-review/approval.json',
+    'data-compatibility': 'pnpm check:candidate — it aggregates the three rehearsals per unit; all three must pass',
+    'image-delivery': 'publish the four images: bash scripts/release/publish-images.sh --confirm <sha>',
+  }[id] ?? 'produce this evidence'
+}
+
 async function stageEvidence(values) {
   const out = resolve(values.out ?? join(defaultOutput('evidence'), 'release-evidence.json'))
 
@@ -952,12 +1167,59 @@ async function stageEvidence(values) {
    * images means no delivery candidate, and `buildBundle` refuses it rather
    * than producing a bundle that names nothing.
    */
-  const images = {}
+  /*
+   * ## Where the image identities come from
+   *
+   * Two records exist and they answer different questions:
+   *
+   *   temp/deploy/local/image-<product>.json   what this machine built
+   *   temp/release/image-delivery.json         what the registry returned
+   *
+   * The first is a build record: its `imageId` is a local config digest. The
+   * second is written by `publish-images.sh` after a push, and carries the
+   * manifest digest read back by pulling. A deployment needs the second, and
+   * this loop used to read only the first — so a successful push changed
+   * nothing here and the evidence step still refused every image as local.
+   *
+   * The delivery report wins when it covers the product. A partial report (a
+   * push that failed on the fourth image) leaves the other products on their
+   * local identities, and the refusal below names exactly those.
+   */
+  const deliveryReport = readJson(join(root, 'temp', 'release', 'image-delivery.json'))
+  const published = new Map(
+    (deliveryReport?.products ?? [])
+      .filter(record => typeof record?.manifestDigest === 'string' && record.manifestDigest !== '')
+      .map(record => [record.product, `${record.reference}@${record.manifestDigest}`]),
+  )
+
+  const localIdentities = {}
   for (const product of PRODUCT_ORDER) {
     const record = readJson(join(root, 'temp', 'deploy', 'local', `image-${product}.json`))
-    if (record?.imageId) {
-      images[product] = record.imageId
-    }
+    if (record?.imageId) localIdentities[product] = record.imageId
+  }
+
+  const images = {}
+  for (const product of PRODUCT_ORDER) {
+    const pinned = published.get(product)
+    if (pinned) images[product] = pinned
+    else if (localIdentities[product]) images[product] = localIdentities[product]
+  }
+
+  /*
+   * A delivery report that names a different tree than the one being built is
+   * not a delivery record for this candidate, however well formed it is.
+   */
+  if (deliveryReport?.sourceCommit && deliveryReport.sourceCommit !== ecosystemCommit) {
+    return fail(
+      `temp/release/image-delivery.json was written for ${deliveryReport.sourceCommit.slice(0, 12)}, ` +
+        `this tree is ${ecosystemCommit.slice(0, 12)}; the pushed images do not belong to this candidate`,
+    )
+  }
+  if (deliveryReport?.sourceCommit && deliveryReport?.lockfileSha256 && deliveryReport.lockfileSha256 !== lockfileSha256) {
+    return fail(
+      'temp/release/image-delivery.json was written against a different lockfile; ' +
+        'the pushed images were built from other dependencies',
+    )
   }
 
   /*
@@ -991,7 +1253,7 @@ async function stageEvidence(values) {
     { id: 'fault-matrix', kind: 'deployment', path: 'temp/deploy/fault-matrix.json', glob: true },
     { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery/recovery.json', glob: true },
     { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
-    { id: 'data-compatibility', kind: 'product', path: 'temp/release/data-compatibility.json' },
+    { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
     { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
   ]
 
@@ -1034,14 +1296,36 @@ async function stageEvidence(values) {
     )
   }
 
+  /*
+   * Every entry re-read through its predicate, before the bundle is written.
+   *
+   * The bundle's `verdict` is what this step *believes*. `checkReport` is what
+   * the report *says*, and the two are computed from different inputs on
+   * purpose — a producer that only ever writes its own opinion has no way to
+   * notice it is wrong. The failures travel with the bundle so a person reading
+   * it sees them next to the verdict they qualify, and the verdict cannot be
+   * PASS while any of them stands.
+   */
+  const reportProblems = evidence.flatMap(entry =>
+    checkReport({ id: entry.id, path: entry.path, root, entry }).map(problem => `${entry.id}: ${problem}`),
+  )
+
   const bundle = buildBundle({
     root,
     identity,
     evidence,
-    verdict: absent.length === 0 && evidence.every(entry => entry.verdict === 'PASS') ? 'PASS' : 'INCOMPLETE',
+    verdict:
+      absent.length === 0 &&
+      reportProblems.length === 0 &&
+      evidence.every(entry => entry.verdict === 'PASS')
+        ? 'PASS'
+        : 'INCOMPLETE',
   })
   if (absent.length > 0) {
     bundle.absent = absent
+  }
+  if (reportProblems.length > 0) {
+    bundle.reportProblems = reportProblems
   }
   write(out, bundle)
   console.log(`EVIDENCE ${out}`)
@@ -1052,6 +1336,9 @@ async function stageEvidence(values) {
   }
   if (absent.length > 0) {
     console.log(`  missing:   ${absent.join(', ')}`)
+  }
+  for (const problem of reportProblems) {
+    console.log(`  problem:   ${problem}`)
   }
   if (bundle.verdict !== 'PASS') process.exitCode = 1
   return bundle
@@ -1072,9 +1359,18 @@ function reportVerdict(report, source) {
   if (report.passed === true) return 'PASS'
   if (report.decision === 'PASS' || report.decision === 'MATCH' || report.decision === 'COMPLETE') return 'PASS'
   if (report.verdict === 'PASS' || report.verdict === 'MATCH' || report.verdict === 'COMPLETE') return 'PASS'
+  /*
+   * The delivery report states its outcome as `conclusion`, and the two values
+   * that mean the push completed are `PUSHED` and, for a retry that found its
+   * own work already done, `PUSHED` again after `REUSED` per product. Reading
+   * neither made every real delivery report `UNKNOWN` — a gate that could not
+   * see the evidence it was handed.
+   */
+  if (report.conclusion === 'PUSHED') return 'PASS'
   if (report.passed === false) return 'FAIL'
   if (report.decision) return report.decision
   if (report.verdict) return report.verdict
+  if (report.conclusion) return report.conclusion
   return 'UNKNOWN'
 }
 
@@ -1882,6 +2178,7 @@ async function stageAcceptance(values) {
 const HELP = `zeus-deploy — product deployment for the four Zeus applications
 
   plan        write a plan naming image digests; touches nothing
+  inventory   what evidence exists, is stale or is missing; never deployable
   preflight   answer "could this deploy?" from images, layout and secrets
   simulate    full transaction on a local layout; starts containers
   local       build the four images from this checkout, then simulate
@@ -1972,6 +2269,7 @@ function main() {
   const run = {
     plan: stagePlan,
     evidence: stageEvidence,
+    inventory: stageInventory,
     approve: stageApprove,
     preflight: stagePreflight,
     simulate: stageSimulate,

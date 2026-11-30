@@ -30,7 +30,7 @@
  * run under. Nothing else can change a build output.
  *
  * `scripts/**` is deliberately partial: most of it is tooling, but
- * `apps/*/vite.config.ts` imports `scripts/release/build-info.mjs`, so a blanket
+ * each app's `vite.config.ts` imports `scripts/release/build-info.mjs`, so a blanket
  * "scripts never matter" would be false. The import closure is computed rather
  * than listed — see `productBuildClosure` — so a script that becomes a build
  * input is picked up the moment a config imports it.

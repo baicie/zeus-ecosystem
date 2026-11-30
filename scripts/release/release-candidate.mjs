@@ -47,7 +47,7 @@ import { createHash } from 'node:crypto'
 
 import { withGateIdentity } from './gate-identity.mjs'
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { approvalApplies, readApproval } from './design-approval.mjs'
@@ -923,20 +923,39 @@ export function buildCandidate(root, options = {}) {
   )
 
   /*
-   * Unit tests have no report file — they are the CI job. Their evidence is
-   * the CI conclusion, which this script cannot read without a token, so the
-   * dimension is answered by the caller or stays INCOMPLETE. Saying PASS on
-   * the strength of "the tests are in the workflow" would be a claim about the
-   * workflow, not about a run.
+   * Unit tests, from the strongest evidence available.
+   *
+   * `run-unit-tests.mjs` writes `temp/release/unit-tests.json` from a real run:
+   * the counts and the exit code are the runner's, stamped with the commit and
+   * lockfile it ran against. That is the record the evidence bundle consumes,
+   * so it is also the right source here — a candidate aggregate that says
+   * "no run recorded" while that file exists disagrees with the bundle built
+   * from the same tree.
+   *
+   * The caller's declaration is the fallback for a tree where no run was
+   * recorded, and it says so in the detail, because a claim is not a record.
    */
+  const unitRecordFile = join(root, 'temp', 'release', 'unit-tests.json')
+  const unitRecord = readJson(unitRecordFile)
+  const unitRecordMatches = unitRecord ? reportMatchesCandidate(unitRecord, identity) === 'MATCHES' : false
+
   dimensions.push(
-    options.unitTestsPassed === true
-      ? dimension('unit-tests', 'PASS', options.unitTestsDetail ?? 'reported by the caller')
-      : dimension(
+    unitRecord && unitRecordMatches
+      ? dimension(
           'unit-tests',
-          'INCOMPLETE',
-          'no run recorded; pass --unit-tests-passed when aggregating from a green CI run',
-        ),
+          unitRecord.passed === true && unitRecord.failedCount === 0 ? 'PASS' : 'INCOMPLETE',
+          `${unitRecord.passedCount ?? '?'}/${unitRecord.total ?? '?'} from the runner, exit ${unitRecord.exitCode} (${unitRecord.command ?? 'command not recorded'})`,
+          [relative(root, unitRecordFile)],
+        )
+      : options.unitTestsPassed === true
+        ? dimension('unit-tests', 'PASS', options.unitTestsDetail ?? 'reported by the caller, not a machine record')
+        : dimension(
+            'unit-tests',
+            'INCOMPLETE',
+            unitRecord
+              ? `the run recorded in temp/release/unit-tests.json is from ${String(unitRecord.sourceCommit ?? 'an unknown tree').slice(0, 12)}, not this candidate`
+              : 'no run recorded; run node scripts/release/run-unit-tests.mjs, or pass --unit-tests-passed for a caller claim',
+          ),
   )
 
   /* ---- visual -------------------------------------------------------- */

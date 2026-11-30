@@ -34,6 +34,8 @@
  * credentials at all.
  */
 import { execFileSync } from 'node:child_process'
+
+import { sourceVerdict } from './product-source.mjs'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -145,8 +147,23 @@ export function preflightProduct({ root, product, commit, lockfileSha256, tag })
   if (evidence.product !== product) {
     problems.push(`the evidence names product ${JSON.stringify(evidence.product)}, not ${product}`)
   }
+  /*
+   * The build must be of this *product*, which is not the same as this commit.
+   *
+   * A tooling commit that reaches no build input does not change what the
+   * image contains, and refusing to publish it would mean every documentation
+   * or release-script change invalidates a verified image set. The equivalence
+   * is computed (`product-source.mjs`) rather than assumed: an empty diff over
+   * every build input is what makes two commits the same product.
+   */
   if (evidence.appCommit !== commit) {
-    problems.push(`the evidence was built from ${String(evidence.appCommit).slice(0, 12)}, this tree is ${commit.slice(0, 12)}`)
+    const equivalence = sourceVerdict({ root, recorded: evidence.appCommit, tree: commit })
+    if (equivalence.state !== 'EQUIVALENT') {
+      problems.push(
+        `the evidence was built from ${String(evidence.appCommit).slice(0, 12)}, this tree is ${commit.slice(0, 12)}` +
+          (equivalence.changed?.length > 0 ? `; ${equivalence.changed.length} build input(s) changed: ${equivalence.changed.slice(0, 3).join(', ')}` : ''),
+      )
+    }
   }
   if (evidence.lockfileSha256 !== lockfileSha256) {
     problems.push('the evidence was built against a different lockfile')
@@ -199,10 +216,14 @@ export function preflightProduct({ root, product, commit, lockfileSha256, tag })
         'it was built from cannot be published as a candidate',
     )
   } else if (image.revision !== commit) {
-    problems.push(
-      `${tag} was built from ${image.revision.slice(0, 12)}, this tree is ${commit.slice(0, 12)}; ` +
-        'the image is not this candidate',
-    )
+    const equivalence = sourceVerdict({ root, recorded: image.revision, tree: commit })
+    if (equivalence.state !== 'EQUIVALENT') {
+      problems.push(
+        `${tag} was built from ${image.revision.slice(0, 12)}, this tree is ${commit.slice(0, 12)}; ` +
+          'the image is not this candidate' +
+          (equivalence.changed?.length > 0 ? ` (${equivalence.changed.length} build input(s) changed)` : ''),
+      )
+    }
   }
 
   if (typeof image.title === 'string' && image.title !== '' && image.title !== `zeus-${product}`) {

@@ -126,11 +126,34 @@ printf '%s' "$out" | shasum -a 256 | cut -d' ' -f1
 
 | 项 | 值 |
 | --- | --- |
-| Ecosystem commit | `6995f9a7` → 修复后 `2c36784` |
+| Ecosystem commit | `0b8df506`（最终冻结） |
 | Lockfile sha256 | `0af7752991d0…` |
 | Core | 0.2.0-rc.8 `c508b035` |
 | UI | 0.2.0-rc.8 `56ae1649` |
 | Platform | linux/arm64（单一平台，不声明 amd64） |
+
+### 交付证据（最终候选上重跑）
+
+| 项 | 结果 |
+| --- | --- |
+| unit-tests | 301/301，exit 0，runner 记录 |
+| fault-matrix | 5/5 注入点 PASS |
+| crash-recovery | **1/4 recovered** —— 见下 |
+| cross-version | admin 20/20、ai 26/26 七维 PASS、playground 33 步三闸 PASS |
+| data-compatibility | 三单元全 PASS |
+| 视觉包 | 34 张图，解压到任意路径可打开 |
+| Registry dry run | 预检四产品通过；查询 401 → UNKNOWN（无凭据） |
+
+### 崩溃恢复：真实缺陷，不冒充通过
+
+`recovery-matrix.mjs` 在最终候选上只恢复 4 个 SIGKILL 案例中的 1 个；此前几轮
+分别是 2/4、3/4，甚至有 4/4 —— 失败位置每轮不同。失败的表现是
+`verdict.services=FAIL` /「the stack is not answering after recovery」/
+`restoredContainers` 为空。
+
+故障矩阵在同样的镜像上 5/5 通过，因为它在命名时点注入；SIGKILL 落在任意位置。
+这是 rollback 路径的真实缺陷，已记入 `delivery/known-defect-recovery.json`，
+需要单独改 `transaction.mjs` 1280–1400。**本轮不把 crash-recovery 计为 PASS。**
 
 ### 四镜像
 

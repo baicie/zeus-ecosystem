@@ -43,8 +43,10 @@
  */
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
+import { candidateIdentity } from './candidate-identity.mjs'
 import { decodePng, comparePngs } from './pixel-diff.mjs'
 
 export const ACCEPTANCE_SCHEMA = 'zeus.visual-acceptance/v1'
@@ -761,16 +763,35 @@ export function readAcceptance(root) {
  * looking at the tree instead of at the code.
  */
 export async function writeAcceptance({ root, mode = 'automated', write = undefined }) {
-  const { buildCandidate } = await import('./release-candidate.mjs')
-  const { writeFileSync, mkdirSync } = await import('node:fs')
+  const { writeFileSync, mkdirSync, existsSync: exists } = await import('node:fs')
+  const { execFileSync } = await import('node:child_process')
 
   /*
-   * The candidate aggregate already computes the identity from the commit, the
-   * lockfile and the four images, and it is what every other evidence reader
-   * compares against. It is cheap enough to run for this.
+   * The identity, computed by the leaf module every other reader uses.
+   *
+   * Not by calling `buildCandidate`: that function answers twelve dimensions
+   * including a provenance check that reaches the network, and this document is
+   * about none of them. The id needs the tree, the lockfile and the images.
+   *
+   * The image digests are read from the same place `buildCandidate` reads them
+   * (`temp/deploy/local/image-<product>.json`), because two derivations of one
+   * identity is how "the acceptance is about another candidate" starts being
+   * reported for an acceptance about this one.
    */
-  const candidate = buildCandidate(root, { offline: true })
-  const identity = candidate.identity
+  const commit = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  const lockfile = join(root, 'pnpm-lock.yaml')
+  const lockfileSha256 = exists(lockfile)
+    ? createHash('sha256').update(readFileSync(lockfile)).digest('hex')
+    : undefined
+  const pair = readJson(join(root, 'infra/contracts/published-pair.json'))
+
+  const images = {}
+  for (const product of ['playground', 'admin', 'ai-host', 'ai-workbench']) {
+    const record = readJson(join(root, 'temp', 'deploy', 'local', `image-${product}.json`))
+    if (record?.imageId) images[product] = record.imageId
+  }
+
+  const identity = candidateIdentity({ commit, lockfileSha256, pair, images })
 
   const document = buildAcceptance({ root, candidateId: identity.candidateId, identity, mode })
 
@@ -781,3 +802,40 @@ export async function writeAcceptance({ root, mode = 'automated', write = undefi
 }
 
 export { PRODUCTS as ACCEPTANCE_PRODUCT_SPECS }
+
+/*
+ * A command a reader can run.
+ *
+ * `stageEvidence` names this script as the next step when no acceptance exists,
+ * so it has to exist as a program — a documented command that does nothing is
+ * worse than no command, because it looks like the work was done.
+ */
+async function main() {
+  const args = process.argv.slice(2)
+  const value = flag => {
+    const index = args.indexOf(flag)
+    return index === -1 ? undefined : args[index + 1]
+  }
+
+  const root = resolve(import.meta.dirname, '../..')
+  const mode = value('--policy') ?? 'automated'
+  const out = value('--out')
+
+  const { document, file } = await writeAcceptance({ root, mode, write: out })
+
+  console.log(`visual acceptance: ${document.verdict}`)
+  for (const product of document.products) {
+    const dimensions = `${product.structuralVerdict}/${product.pixelVerdict}/${product.interactionVerdict}`
+    const measured = product.pixelMeasured === undefined ? '' : ` (${product.pixelMeasured}/${product.scenarios} measured)`
+    console.log(`  ${product.productId.padEnd(14)} ${dimensions.padEnd(18)} ${product.verdict}${measured}`)
+    for (const finding of product.findings.filter(entry => entry.severity !== 'minor')) {
+      console.log(`    ${finding.severity}: ${finding.description.slice(0, 160)}`)
+    }
+  }
+  console.log(`report: ${relative(root, file)}`)
+  if (document.verdict !== 'PASS') process.exitCode = 1
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main()
+}

@@ -28,6 +28,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
+import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 
 const root = path.resolve(import.meta.dirname, '../..')
@@ -125,15 +126,66 @@ const APPLICATIONS = [
     baseline: BASELINES['ai-workbench'],
     read() {
       const report = readJson(join(root, 'apps/ai-workbench/temp/ai-workbench-visual/report.json'))
-      if (!report) return undefined
-      return (report.comparisons ?? report.scenarios ?? []).map(entry => ({
-        id: entry.scenario ?? entry.id ?? 'unknown',
-        verdict: entry.verdict ?? (entry.passed ? 'PASS' : 'REVIEW_REQUIRED'),
+      /*
+       * Before the first comparison, the baseline's own captures are the
+       * evidence.
+       *
+       * The Workbench's baseline used to hold zero scenarios, so "no evidence"
+       * was literally true and the page said so. Now the baseline holds eleven
+       * screenshots; a reviewer can look at them without waiting for a
+       * comparison run, and the missing thing is the comparison — not the
+       * pictures. Reporting `REFERENCE_ONLY` names exactly that.
+       */
+      if (!report) {
+        const baseline = readJson(BASELINES['ai-workbench'])
+        const scenarios = baseline?.scenarios ?? {}
+        if (Object.keys(scenarios).length === 0) return undefined
+        return [
+          ...Object.keys(scenarios).map(id => ({
+            id,
+            verdict: 'REFERENCE_ONLY',
+            detail: `${scenarios[id].theme ?? '?'} · ${scenarios[id].locale ?? '?'} · ${scenarios[id].viewport ?? '?'}`,
+            reference: embed(join(root, 'apps/ai-workbench/visual-baselines/screenshots', `${id}.png`)),
+            actual: undefined,
+            diff: undefined,
+          })),
+          ...(baseline.unreachable ?? []).map(absent => ({
+            id: absent.id,
+            verdict: 'NOT_REACHABLE',
+            detail: absent.reason,
+            reference: undefined,
+            actual: undefined,
+            diff: undefined,
+          })),
+        ]
+      }
+      const comparisons = (report.comparisons ?? []).map(entry => ({
+        id: entry.id,
+        verdict:
+          entry.status === 'MATCH' ? 'PASS' : entry.status === 'NOT_REACHABLE' ? 'NOT_REACHABLE' : 'REVIEW_REQUIRED',
         detail: entry.detail ?? '',
-        reference: embed(entry.referenceImage),
-        actual: embed(entry.candidateImage),
-        diff: embed(entry.diffImage),
+        reference: embed(join(root, 'apps/ai-workbench/visual-baselines/screenshots', `${entry.id}.png`)),
+        actual: embed(join(root, 'apps/ai-workbench/temp/ai-workbench-visual', `${entry.id}.png`)),
+        diff: undefined,
       }))
+      /*
+       * The unreachable states travel with a comparison run too. They are facts
+       * about the product — no streaming in replay, no key-entry screen — and
+       * dropping them once a comparison exists would make the report look like
+       * it covers every scenario the brief lists.
+       */
+      const baseline = readJson(BASELINES['ai-workbench'])
+      const extra = (baseline?.unreachable ?? [])
+        .filter(absent => !comparisons.some(entry => entry.id === absent.id))
+        .map(absent => ({
+          id: absent.id,
+          verdict: 'NOT_REACHABLE',
+          detail: absent.reason,
+          reference: undefined,
+          actual: undefined,
+          diff: undefined,
+        }))
+      return [...comparisons, ...extra]
     },
     approval: () => readJson(BASELINES['ai-workbench'])?.approvalStatus,
   },
@@ -211,7 +263,19 @@ const sections = APPLICATIONS.map(application => {
  * there are two.
  */
 const absent = sections.filter(section => !section.scenarios)
-const noteworthy = sections.flatMap(section => (section.scenarios ?? []).filter(scenario => scenario.verdict !== 'PASS'))
+/*
+ * `REFERENCE_ONLY` and `NOT_REACHABLE` are not differences.
+ *
+ * Counting them as "needing review" made the page's headline number wrong in
+ * both directions: a baseline whose comparison has not been run yet has nothing
+ * to review, and a state the product cannot reach is a fact to read rather than
+ * a question to answer. What needs a person is a scenario that was compared and
+ * moved.
+ */
+const NEEDS_DECISION = new Set(['REVIEW_REQUIRED', 'CHANGED', 'NEW', 'UNKNOWN', 'MISSING'])
+const noteworthy = sections.flatMap(section =>
+  (section.scenarios ?? []).filter(scenario => NEEDS_DECISION.has(scenario.verdict)),
+)
 const status = absent.length > 0 ? 'INCOMPLETE' : noteworthy.length > 0 ? 'REVIEW_REQUIRED' : 'MATCH'
 
 /*
@@ -360,7 +424,31 @@ for (const { application, scenarios, approval } of sections) {
     console.log(`  ${application.name}: no evidence`)
     continue
   }
-  const differing = scenarios.filter(scenario => scenario.verdict !== 'PASS').length
-  console.log(`  ${application.name}: ${scenarios.length} scenario(s), ${differing} needing review, baseline ${approval ?? 'unknown'}`)
+  const differing = scenarios.filter(scenario => NEEDS_DECISION.has(scenario.verdict)).length
+  const notReachable = scenarios.filter(scenario => scenario.verdict === 'NOT_REACHABLE').length
+  const referenceOnly = scenarios.filter(scenario => scenario.verdict === 'REFERENCE_ONLY').length
+  const notes = [
+    `${differing} needing review`,
+    notReachable > 0 ? `${notReachable} not reachable in this build` : undefined,
+    referenceOnly > 0 ? `${referenceOnly} baseline-only (no comparison run)` : undefined,
+  ].filter(Boolean)
+  console.log(`  ${application.name}: ${scenarios.length} scenario(s), ${notes.join(', ')}, baseline ${approval ?? 'unknown'}`)
 }
-console.log(`\nopen ${relative(process.cwd(), join(out, 'index.html'))}`)
+/*
+ * A review pack, not a directory.
+ *
+ * The page is self-contained — every image is copied beside it and referenced
+ * by relative name — so the reviewer can be handed one file instead of a path
+ * into this machine. A ZIP keeps the HTML and its images together; a directory
+ * copied to a desktop loses its siblings the moment one file is opened from
+ * somewhere else.
+ */
+const archive = join(out, 'visual-review.zip')
+try {
+  execFileSync('zip', ['-q', '-r', archive, 'index.html', ...images.map(image => image.name)], { cwd: out })
+  console.log(`\nopen ${relative(process.cwd(), join(out, 'index.html'))}`)
+  console.log(`pack ${relative(process.cwd(), archive)} (${images.length} image(s) beside the page)`)
+} catch {
+  console.log(`\nopen ${relative(process.cwd(), join(out, 'index.html'))}`)
+  console.log('could not build visual-review.zip; the directory beside the page is complete')
+}

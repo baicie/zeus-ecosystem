@@ -32,7 +32,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { gateIdentity } from './gate-identity.ts'
+import { gateIdentity } from './gate-identity.mjs'
 
 const root = resolve(import.meta.dirname, '../..')
 const outDir = join(root, 'temp/rehearsal')

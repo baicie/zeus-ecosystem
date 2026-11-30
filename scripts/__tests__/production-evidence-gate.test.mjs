@@ -16,17 +16,21 @@
  */
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 const { join } = path
 import { describe, it } from 'node:test'
+
+import { candidateIdentity } from '../release/release-candidate.mjs'
 
 import {
   BUNDLE_SCHEMA,
   REQUIRED_EVIDENCE,
   buildBundle,
   checkBundleAgainst,
+  checkReport,
+  resolveEvidencePath,
   validateBundle,
 } from '../deployment/release-evidence.mjs'
 
@@ -43,7 +47,84 @@ function temporaryRoot() {
   return root
 }
 
-function writeReport(root, name, body = { passed: true }) {
+/**
+ * A report of the shape the real gate writes, for one evidence id.
+ *
+ * These used to be `{ passed: true }` for every id. That was enough while the
+ * bundle's own `verdict` string was all the gate read; now that each id has a
+ * predicate over the report's content, a stub is a report that fails its
+ * predicate — which is the behaviour the predicates exist for.
+ */
+function reportBody(id, overrides = {}) {
+  const dimensions = ['browser-gates', 'cross-version']
+  switch (id) {
+    case 'unit-tests':
+      return { schema: 'zeus.ecosystem.unit-tests/v1', passed: true, failed: 0, ...overrides }
+    case 'browser-gates':
+    case 'cross-version':
+      return {
+        schema: 'zeus.ecosystem.release-candidate/v1',
+        dimensions: [...dimensions, 'data-compatibility'].map(name => ({
+          name,
+          verdict: overrides.dimensionVerdict?.[name] ?? 'PASS',
+        })),
+      }
+    case 'data-compatibility':
+      return {
+        schema: 'zeus.ecosystem.release-candidate/v1',
+        dimensions: [
+          { name: 'browser-gates', verdict: 'PASS' },
+          { name: 'cross-version', verdict: 'PASS' },
+          { name: 'data-compatibility', verdict: 'PASS' },
+        ],
+        dataCompatibility: ['admin', 'ai', 'playground'].map(unit => ({
+          unit,
+          forward: 'PASS',
+          candidateWrite: 'PASS',
+          backward: 'PASS',
+        })),
+        ...overrides,
+      }
+    case 'fault-matrix':
+      return {
+        schema: 'zeus.ecosystem.fault-matrix/v1',
+        verdict: 'PASS',
+        cases: [{ name: 'kill-during-switch', expected: 'RECOVERY_REQUIRED', observed: 'RECOVERY_REQUIRED' }],
+        ...overrides,
+      }
+    case 'crash-recovery':
+      return {
+        schema: 'zeus.ecosystem.recovery/v1',
+        runs: [{ scenario: 'sigkill-4-of-4', recovery: 'COMPLETE' }],
+        ...overrides,
+      }
+    case 'visual-review':
+      return {
+        schema: 'zeus.design-approval/v1',
+        products: ['admin', 'ai-workbench', 'playground'].map(productId => ({
+          productId,
+          decision: 'APPROVED',
+          acceptedDifferences: [],
+        })),
+        ...overrides,
+      }
+    case 'image-delivery':
+      return {
+        schema: 'zeus.ecosystem.image-delivery/v1',
+        conclusion: 'PUSHED',
+        products: ['playground', 'admin', 'ai-host', 'ai-workbench'].map(product => ({
+          product,
+          manifestDigest: `sha256:${'3'.repeat(64)}`,
+          pulledByDigest: true,
+        })),
+        ...overrides,
+      }
+    default:
+      return { passed: true, ...overrides }
+  }
+}
+
+function writeReport(root, name, body) {
   const file = path.join(root, 'reports', name)
   writeFileSync(file, `${JSON.stringify(body)}\n`)
   const sha = `sha256:${createHash('sha256').update(`${JSON.stringify(body)}\n`).digest('hex')}`
@@ -52,7 +133,7 @@ function writeReport(root, name, body = { passed: true }) {
 
 function fullEvidence(root, overrides = {}) {
   return REQUIRED_EVIDENCE.map(required => {
-    const report = writeReport(root, `${required.id}.json`)
+    const report = writeReport(root, `${required.id}.json`, reportBody(required.id))
     return {
       id: required.id,
       kind: required.kind,
@@ -65,10 +146,25 @@ function fullEvidence(root, overrides = {}) {
   })
 }
 
+/**
+ * The id the identity fields recompute to.
+ *
+ * The bundle's `candidateId` is a digest over its own identity, and
+ * `checkBundleAgainst` recomputes it — so a fixture with an arbitrary id is a
+ * fixture that has been "edited". Deriving it here keeps the negative tests
+ * about the thing they name.
+ */
+const CANDIDATE_ID = candidateIdentity({
+  commit: ECO,
+  lockfileSha256: LOCK,
+  pair: { core: { commit: CORE }, ui: { commit: UI } },
+  images: { playground: IMAGE },
+}).candidateId
+
 function bundleFor(evidence, overrides = {}) {
   return {
     schema: BUNDLE_SCHEMA,
-    candidateId: `sha256:${'9'.repeat(64)}`,
+    candidateId: CANDIDATE_ID,
     identity: {
       ecosystemCommit: ECO,
       lockfileSha256: LOCK,
@@ -326,5 +422,272 @@ describe('plan staleness', () => {
   it('accepts "absent" only against a host where nothing runs', () => {
     assert.deepEqual(compare({ playground: 'absent' }, {}), [])
     assert.equal(compare({ playground: 'absent' }, { playground: { imageId: IMAGE } }).length, 1)
+  })
+})
+
+/* ------------------------------------------------------------------------ *
+ * The report behind the bundle
+ *
+ * A bundle is a JSON document. Its `verdict: PASS` is a claim about a report,
+ * and these cases are the ways that claim can be false while the bundle itself
+ * stays well formed: the report failed, the report is about another candidate,
+ * the report says something the id does not cover, or the path does not lead to
+ * a report at all.
+ * ------------------------------------------------------------------------ */
+
+describe('the report a bundle entry points at', () => {
+  /** A root with one report at `reports/<name>.json`, and its digest. */
+  function rootWith(name, body) {
+    const root = temporaryRoot()
+    const report = writeReport(root, name, body)
+    return { root, report }
+  }
+
+  it('refuses a bundle entry whose report records a failure', () => {
+    /*
+     * The bundle says PASS for unit-tests; the report it names says two tests
+     * failed. Before the predicate, only the digest was compared, and the
+     * digest of a failing report matches as well as any other.
+     */
+    const { root, report } = rootWith('unit-tests.json', { passed: true, failed: 2 })
+    try {
+      const problems = checkReport({ id: 'unit-tests', path: report.path, root, entry: { verdict: 'PASS' } })
+      assert.ok(problems.some(problem => /2 failing test/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a data-compatibility report with a unit that never ran', () => {
+    /*
+     * The aggregation defect, re-read from the document: a dimension that says
+     * PASS while one unit's structured detail says NOT_RUN.
+     */
+    const { root, report } = rootWith(
+      'data-compatibility.json',
+      reportBody('data-compatibility', {
+        dataCompatibility: [
+          { unit: 'admin', forward: 'PASS', candidateWrite: 'PASS', backward: 'PASS' },
+          { unit: 'ai', forward: 'NOT_RUN', candidateWrite: 'NOT_RUN', backward: 'NOT_RUN' },
+          { unit: 'playground', forward: 'PASS', candidateWrite: 'PASS', backward: 'PASS' },
+        ],
+      }),
+    )
+    try {
+      const problems = checkReport({ id: 'data-compatibility', path: report.path, root, entry: { verdict: 'PASS' } })
+      assert.ok(problems.some(problem => /the ai unit is forward=NOT_RUN/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a delivery report that calls a local image id a manifest digest', () => {
+    /*
+     * `sha256:<image id>` is 64 hex characters, so a shape check passes and the
+     * value is still not a registry identity. The predicate asks for the pull
+     * by digest as well, which a local tag cannot satisfy.
+     */
+    const { root, report } = rootWith(
+      'image-delivery.json',
+      reportBody('image-delivery', {
+        conclusion: 'DRY_RUN',
+        products: [{ product: 'admin', manifestDigest: null, pulledByDigest: false }],
+      }),
+    )
+    try {
+      const problems = checkReport({ id: 'image-delivery', path: report.path, root, entry: { verdict: 'PASS' } })
+      assert.ok(problems.some(problem => /no manifest digest/.test(problem)), problems.join('; '))
+      assert.ok(problems.some(problem => /conclusion is "DRY_RUN"/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a visual approval missing a product', () => {
+    const { root, report } = rootWith(
+      'visual-review.json',
+      reportBody('visual-review', {
+        products: [{ productId: 'admin', decision: 'APPROVED', acceptedDifferences: [] }],
+      }),
+    )
+    try {
+      const problems = checkReport({ id: 'visual-review', path: report.path, root, entry: { verdict: 'PASS' } })
+      assert.ok(problems.some(problem => /no APPROVED decision for ai-workbench, playground/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses an evidence id with no predicate rather than assuming it passed', () => {
+    const { root, report } = rootWith('custom.json', { passed: true })
+    try {
+      const problems = checkReport({ id: 'something-new', path: report.path, root, entry: { verdict: 'PASS' } })
+      assert.ok(problems.some(problem => /no predicate/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a hand-edited bundle cannot re-declare a failing report as PASS', () => {
+    /*
+     * End to end through `checkBundleAgainst`: every file is present, every
+     * digest matches, and one report's content says the run failed. The bundle
+     * is refused.
+     */
+    const root = temporaryRoot()
+    try {
+      const evidence = fullEvidence(root)
+      const fault = evidence.find(entry => entry.id === 'fault-matrix')
+      // Rewrite the report, then fix the digest so only the content disagrees.
+      const rewritten = writeReport(root, 'fault-matrix.json', reportBody('fault-matrix', {
+        cases: [{ name: 'kill-during-switch', expected: 'RECOVERY_REQUIRED', observed: 'COMMITTED' }],
+      }))
+      fault.sha256 = rewritten.sha256
+
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root })
+      assert.ok(problems.some(problem => /did not behave as declared/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('identity agreement between a bundle and its plan', () => {
+  it('refuses a bundle whose candidateId was pasted from another candidate', () => {
+    /*
+     * The id is well formed, the fields are well formed, and the id is about
+     * something else. Only recomputing it catches this.
+     */
+    const root = temporaryRoot()
+    try {
+      const bundle = bundleFor(fullEvidence(root), {
+        candidateId: `sha256:${'8'.repeat(64)}`,
+      })
+      const problems = checkBundleAgainst({ bundle, plan: planFor(), root })
+      assert.ok(problems.some(problem => /recomputes to/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a bundle whose ecosystem commit is not the plan\'s', () => {
+    const root = temporaryRoot()
+    try {
+      const problems = checkBundleAgainst({
+        bundle: bundleFor(fullEvidence(root)),
+        plan: planFor({ candidateId: CANDIDATE_ID, ecosystemCommit: 'a'.repeat(40) }),
+        root,
+      })
+      assert.ok(problems.some(problem => /the plan was approved on/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a bundle for a candidate the plan was not approved for', () => {
+    const root = temporaryRoot()
+    try {
+      const problems = checkBundleAgainst({
+        bundle: bundleFor(fullEvidence(root)),
+        plan: planFor({ candidateId: `sha256:${'7'.repeat(64)}`, ecosystemCommit: ECO }),
+        root,
+      })
+      assert.ok(problems.some(problem => /the plan was approved for/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('accepts a bundle whose plan names the same candidate and tree', () => {
+    const root = temporaryRoot()
+    try {
+      const problems = checkBundleAgainst({
+        bundle: bundleFor(fullEvidence(root)),
+        plan: planFor({ candidateId: CANDIDATE_ID, ecosystemCommit: ECO }),
+        root,
+      })
+      assert.deepEqual(problems, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('evidence paths', () => {
+  it('refuses a path that climbs out of the repository', () => {
+    const root = temporaryRoot()
+    try {
+      const result = resolveEvidencePath(root, 'reports/../../../etc/passwd')
+      assert.match(result.problem, /contains \.\./)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses an absolute path', () => {
+    const root = temporaryRoot()
+    try {
+      const result = resolveEvidencePath(root, '/etc/passwd')
+      assert.match(result.problem, /absolute/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a symlink out of the repository', () => {
+    const root = temporaryRoot()
+    try {
+      const outside = mkdtempSync(join(os.tmpdir(), 'zeus-outside-'))
+      writeFileSync(join(outside, 'secret.json'), '{"passed":true}\n')
+      symlinkSync(join(outside, 'secret.json'), join(root, 'reports', 'link.json'))
+      try {
+        const result = resolveEvidencePath(root, 'reports/link.json')
+        assert.ok(result.problem, 'a symlink to a file outside the root was accepted')
+      } finally {
+        rmSync(outside, { recursive: true, force: true })
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a directory', () => {
+    const root = temporaryRoot()
+    try {
+      const result = resolveEvidencePath(root, 'reports')
+      assert.match(result.problem, /not a regular file/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('an inventory is not evidence', () => {
+  it('refuses a document that declares itself an inventory', () => {
+    /*
+     * The inventory stage exists so the path and schema problems surface before
+     * the images are published. That only stays safe while its output cannot
+     * authorise anything: if `checkBundleAgainst` accepted it, a pre-push
+     * document would be deployable evidence.
+     */
+    const root = temporaryRoot()
+    try {
+      const inventory = {
+        schema: 'zeus.ecosystem.evidence-inventory/v1',
+        productionUsable: false,
+        candidateId: CANDIDATE_ID,
+        identity: bundleFor([]).identity,
+        evidence: [],
+        verdict: 'PASS',
+      }
+      const problems = checkBundleAgainst({ bundle: inventory, plan: planFor(), root })
+      assert.ok(
+        problems.some(problem => problem.includes('zeus.release-evidence/v1')),
+        problems.join('; '),
+      )
+      assert.ok(problems.some(problem => /no .* evidence/.test(problem)), problems.join('; '))
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 })

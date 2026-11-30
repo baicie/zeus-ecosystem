@@ -40,6 +40,9 @@ import net from 'node:net'
 import path from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
+import { createHash } from 'node:crypto'
+
+import { gateIdentity } from './gate-identity.mjs'
 
 const root = path.resolve(import.meta.dirname, '../..')
 const outDir = path.join(root, 'temp/rehearsal')
@@ -319,6 +322,204 @@ async function readLog(base) {
   return { ok: true, body: await response.text() }
 }
 
+/**
+ * The workspace the host keeps beside the database.
+ *
+ * ## Why this goes through the product's own API
+ *
+ * The workspace is a directory on a volume, so a rehearsal could write a file
+ * with `docker exec` and read it back. That proves the volume survived; it
+ * proves nothing about whether a *user's* write — proposed by the agent,
+ * approved by a person, applied by the product — survives a version change.
+ * The two endpoints below are that path: `changeset.propose` stages a write and
+ * returns the approval it needs, `approval.resolve` applies it.
+ *
+ * `approval.resolve` needs the revision the proposal reported. Reading it from
+ * the response rather than assuming `1` is what makes the second write in a run
+ * work: a re-proposal of the same file increments it.
+ */
+async function proposeWrite(base, workbenchName, files, workspaceId) {
+  /*
+   * `target` is required on every command, and for a workspace write it names
+   * the workspace. Omitting it answers `AI_COMMAND_INVALID: target.kind and
+   * target.id are required` — a 200 with `accepted: false`, which reads like a
+   * rejected change set rather than a malformed envelope.
+   */
+  const response = await post(
+    `${base}/ai-host/commands`,
+    command('changeset.propose', {
+      target: { kind: 'workspace', id: workspaceId },
+      payload: { files },
+    }),
+  )
+
+  if (!response.ok) {
+    let workbenchLog = ''
+    try {
+      workbenchLog = docker(['logs', '--tail', '8', workbenchName]).slice(-600)
+    } catch {
+      /* container already gone */
+    }
+    return { ok: false, why: `changeset.propose answered HTTP ${response.status}: ${(await response.text()).slice(0, 200)}${workbenchLog ? `\n--- workbench log ---\n${workbenchLog}` : ''}` }
+  }
+
+  const ack = await response.json()
+  return { ok: true, ack }
+}
+
+/** The pending approvals the host is holding, through the product's read route. */
+async function readWorkspace(base) {
+  const response = await fetch(`${base}/ai-host/workspace`, { headers: auth })
+
+  if (!response.ok) return { ok: false, status: response.status }
+
+  const body = await response.json()
+  return { ok: true, workspace: body.workspace, files: body.files ?? [], approvals: body.approvals ?? [] }
+}
+
+/** The workspace a unit serves, as the host reports it. */
+async function workspaceIdOf(base) {
+  const workspace = await readWorkspace(base)
+  return workspace.ok ? workspace.workspace : undefined
+}
+
+/**
+ * The approval a proposal created, by the id the proposal's events carried.
+ *
+ * The command's ack names the operation, not the approval; the approval is one
+ * of the events it emitted. Reading the pending list back is how an operator
+ * finds it too, and it avoids depending on an ack shape that is the operation
+ * log's business rather than the approval's.
+ */
+async function pendingApproval(base, expectedPath) {
+  const workspace = await readWorkspace(base)
+  if (!workspace.ok) return { ok: false, why: `workspace read answered HTTP ${workspace.status}`, workspace }
+
+  /*
+   * One pending approval is the normal case. More than one means a previous
+   * proposal was never resolved, and picking the newest by array order would
+   * be picking by luck — so the summary, which names the file count, is not
+   * enough either and the caller is told there is an ambiguity.
+   */
+  const pending = workspace.approvals
+  if (pending.length === 0) return { ok: false, why: `no pending approval for ${expectedPath}`, workspace }
+  if (pending.length > 1) return { ok: false, why: `${pending.length} pending approvals; cannot tell which is the write for ${expectedPath}`, workspace }
+
+  return { ok: true, approval: pending[0], workspace }
+}
+
+/** Applies a staged write by approving it, through the product's own route. */
+async function approveWrite(base, approval) {
+  const response = await post(`${base}/ai-host/commands`, command('approval.resolve', {
+    target: { kind: 'approval', id: approval.id },
+    expectedRevision: approval.revision,
+    payload: { decision: 'approved', scope: approval.scope },
+  }))
+
+  if (!response.ok) {
+    return { ok: false, why: `approval.resolve answered HTTP ${response.status}: ${(await response.text()).slice(0, 300)}` }
+  }
+
+  /*
+   * A resolved approval is not necessarily an applied one.
+   *
+   * `resolve` reports `{ ok, status }` inside the ack for a rejection or a
+   * stale revision, so HTTP 200 means "the command was routed", not "the file
+   * was written". The file's digest is checked separately by the caller; this
+   * only reports what the command said.
+   */
+  const ack = await response.json()
+  return { ok: true, ack }
+}
+
+/**
+ * The host's SQLite file, read from its volume — as evidence, not as the assertion.
+ *
+ * ## Why `cp` is honest here and was not for the baseline backup
+ *
+ * The baseline backup is taken from a *running* host, so `cp` of a WAL-mode
+ * database can miss the WAL and produce a file that opens with its most recent
+ * commits absent. This copy is taken from a stopped unit, where the WAL has been
+ * checkpointed on close and the main file is the whole database.
+ *
+ * `integrity_check` is run on the copy with the host's own sqlite from this
+ * machine, not from inside the image — installing sqlite3 into a production
+ * image to make a rehearsal pass is the thing the brief forbids.
+ */
+function inspectDatabase(volume, label) {
+  const host = `ai-db-inspect-${label}-${process.pid}`
+  const destination = path.join(outDir, `ai-db-${label}-${Date.now().toString(36)}.sqlite`)
+  remove(host)
+
+  try {
+    docker(['run', '-d', '--name', host, '-v', `${volume}:/data`, '--entrypoint', 'sh', 'alpine:3.20', '-c', 'sleep 300'])
+  } catch (error) {
+    return { ok: false, why: `could not mount the volume: ${error instanceof Error ? error.message : String(error)}` }
+  }
+
+  try {
+    docker(['cp', `${host}:/data/host.sqlite`, destination])
+  } catch (error) {
+    remove(host)
+    rmIfPresent(destination)
+    return { ok: false, why: `no host.sqlite on the volume: ${error instanceof Error ? error.message.slice(0, 300) : String(error)}` }
+  } finally {
+    remove(host)
+  }
+
+  try {
+    const integrity = execFileSync('sqlite3', [destination, 'PRAGMA integrity_check;'], { encoding: 'utf8' }).trim()
+    const tables = execFileSync(
+      'sqlite3',
+      [destination, "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name;"],
+      { encoding: 'utf8' },
+    )
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+    /*
+     * The tables this host actually keeps: an append-only `events` log keyed by
+     * stream, a `commands` table for idempotency, and `meta`. There is no
+     * `conversations` table — a conversation is a stream id, and its messages
+     * are `message.*` events — so counting "conversation rows" would be
+     * counting a table that does not exist and reporting zero as data loss.
+     */
+    const count = sql => {
+      try {
+        return Number(execFileSync('sqlite3', [destination, sql], { encoding: 'utf8' }).trim())
+      } catch {
+        return null
+      }
+    }
+    const eventRows = count('SELECT count(*) FROM events;')
+    const streams = count('SELECT count(DISTINCT stream_id) FROM events;')
+    const messageEvents = count("SELECT count(*) FROM events WHERE type LIKE 'message.%';")
+    const sha256 = createHash('sha256').update(fs.readFileSync(destination)).digest('hex')
+
+    return {
+      ok: integrity === 'ok',
+      integrity,
+      tables,
+      events: eventRows,
+      streams,
+      messageEvents,
+      bytes: fs.statSync(destination).size,
+      sha256,
+      path: path.relative(root, destination),
+    }
+  } catch (error) {
+    return { ok: false, why: error instanceof Error ? error.message.slice(0, 300) : String(error) }
+  }
+}
+
+function rmIfPresent(file) {
+  try {
+    fs.rmSync(file, { force: true })
+  } catch {
+    /* already gone */
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2)
   const value = flag => {
@@ -344,7 +545,16 @@ async function main() {
 
   const report = {
     schema: 'zeus.ecosystem.ai-rehearsal/v1',
+    /*
+     * The gate identity: which tree wrote this report, and against which
+     * lockfile. The release candidate refuses a rehearsal it cannot attribute
+     * to its own commit, and this is what makes that answer possible — a run on
+     * a moved tree produces a different stamp, so a stale report cannot be
+     * offered as evidence for today's candidate.
+     */
+    ...gateIdentity(root),
     runId,
+    unit: 'ai',
     startedAt: new Date().toISOString(),
     baseline: { host: baselineHost, workbench: baselineWorkbench },
     candidate: { host: candidateHost, workbench: candidateWorkbench },
@@ -380,6 +590,20 @@ async function main() {
 
   const conversationA = 'rehearsal-a'
   const conversationB = 'rehearsal-b'
+  /*
+   * The workspace file names. One is created by the baseline and modified by
+   * the candidate; the other exists only under the candidate. Keeping them
+   * distinct is what makes the rollback check meaningful: a file the candidate
+   * added is data the baseline has never seen, and reading it back after a
+   * rollback is the difference between "the volume survived" and "the old
+   * version can still serve the new version's workspace".
+   */
+  const workspaceBaselinePath = 'notes/baseline.txt'
+  const workspaceCandidatePath = 'notes/candidate-added.txt'
+  const editedText = `written by the baseline ${runId}`
+  const modifiedText = `modified by the candidate ${runId}`
+  const addedText = `added by the candidate ${runId}`
+  const sha256OfText = text => createHash('sha256').update(text, 'utf8').digest('hex')
   let baselineUnit = null
   let candidateUnit = null
 
@@ -437,6 +661,68 @@ async function main() {
     )
 
     report.baseline.written = { conversation: conversationA, bytes: baselineLog.ok ? baselineLog.body.length : 0 }
+
+    /* ---- 2a. a workspace file, written through proposal + approval ---- */
+    /*
+     * The same two commands a user's write goes through: the agent proposes a
+     * change set, a person approves it, the host applies it. Going around that
+     * with `docker exec` would test the volume and not the product.
+     */
+    const baselineWorkspaceId = await workspaceIdOf(baselineUnit.base)
+
+    const proposed = await proposeWrite(baselineUnit.base, baselineUnit.workbench, [
+      { path: workspaceBaselinePath, content: editedText },
+    ], baselineWorkspaceId)
+
+    step(
+      'the baseline proposes a workspace write',
+      proposed.ok,
+      proposed.why ?? `operation ${proposed.ack?.operationId ?? 'unknown'}`,
+    )
+
+    const pendingBaseline = proposed.ok
+      ? await pendingApproval(baselineUnit.base, workspaceBaselinePath)
+      : { ok: false, why: 'no proposal to approve' }
+
+    step(
+      'the proposal is pending until someone approves it',
+      pendingBaseline.ok,
+      pendingBaseline.why ?? `${pendingBaseline.approval?.id} at revision ${pendingBaseline.approval?.revision}`,
+    )
+
+    const approvedBaseline = pendingBaseline.ok
+      ? await approveWrite(baselineUnit.base, pendingBaseline.approval)
+      : { ok: false, why: 'not approved' }
+
+    const baselineWorkspace = await readWorkspace(baselineUnit.base)
+    const baselineFile = baselineWorkspace.ok
+      ? baselineWorkspace.files.find(file => file.path === workspaceBaselinePath)
+      : undefined
+    const baselineDigest = sha256OfText(editedText)
+
+    step(
+      'the approved write lands in the workspace with the digest it was given',
+      approvedBaseline.ok && baselineFile?.digest === baselineDigest,
+      baselineFile
+        ? `${baselineFile.path} sha256:${String(baselineFile.digest).slice(0, 16)}…`
+        : baselineWorkspace.ok
+          ? `${workspaceBaselinePath} is not in the workspace listing`
+          : `workspace read answered HTTP ${baselineWorkspace.status}`,
+    )
+
+    report.baseline.workspace = {
+      workspaceId: baselineWorkspace.workspace,
+      file: baselineWorkspace.ok
+        ? {
+            path: workspaceBaselinePath,
+            sha256: baselineFile?.digest,
+            expectedSha256: baselineDigest,
+            bytes: Buffer.byteLength(editedText),
+            source: 'baseline, changeset.propose + approval.resolve, through the workbench proxy',
+          }
+        : undefined,
+      files: baselineWorkspace.ok ? baselineWorkspace.files.length : 0,
+    }
 
     /* ---- 2b. prepare the volume for the candidate's user ---- */
     /*
@@ -585,6 +871,82 @@ async function main() {
 
     report.candidate.written = { appendedTo: conversationA, created: conversationB }
 
+    /*
+     * ---- 6b. the candidate's workspace changes ----
+     *
+     * Two operations, deliberately different in kind: modifying a file the
+     * baseline created, and creating one the baseline has never seen. A
+     * rollback that returns the old binaries but loses the second is a rollback
+     * that drops a user's work, and only the second file can detect that — a
+     * modified file could be "restored" from the baseline's own history and
+     * still read correctly.
+     */
+    const candidateWorkspaceId = await workspaceIdOf(candidateUnit.base)
+
+    const modifyProposed = await proposeWrite(candidateUnit.base, candidateUnit.workbench, [
+      { path: workspaceBaselinePath, content: modifiedText },
+    ], candidateWorkspaceId)
+    const modifyPending = modifyProposed.ok
+      ? await pendingApproval(candidateUnit.base, workspaceBaselinePath)
+      : { ok: false, why: modifyProposed.why ?? 'no proposal' }
+    const modifyApproved = modifyPending.ok
+      ? await approveWrite(candidateUnit.base, modifyPending.approval)
+      : { ok: false, why: modifyPending.why ?? 'not approved' }
+
+    const addProposed = await proposeWrite(candidateUnit.base, candidateUnit.workbench, [
+      { path: workspaceCandidatePath, content: addedText },
+    ], candidateWorkspaceId)
+    const addPending = addProposed.ok
+      ? await pendingApproval(candidateUnit.base, workspaceCandidatePath)
+      : { ok: false, why: addProposed.why ?? 'no proposal' }
+    const addApproved = addPending.ok
+      ? await approveWrite(candidateUnit.base, addPending.approval)
+      : { ok: false, why: addPending.why ?? 'not approved' }
+
+    const candidateWorkspace = await readWorkspace(candidateUnit.base)
+    const modifiedFile = candidateWorkspace.ok
+      ? candidateWorkspace.files.find(file => file.path === workspaceBaselinePath)
+      : undefined
+    const addedFile = candidateWorkspace.ok
+      ? candidateWorkspace.files.find(file => file.path === workspaceCandidatePath)
+      : undefined
+    const modifiedDigest = sha256OfText(modifiedText)
+    const addedDigest = sha256OfText(addedText)
+
+    step(
+      'the candidate modifies the workspace file the baseline created',
+      modifyApproved.ok && modifiedFile?.digest === modifiedDigest,
+      modifiedFile
+        ? `sha256:${String(modifiedFile.digest).slice(0, 16)}…`
+        : modifyApproved.why ?? 'the file is not in the workspace listing',
+    )
+
+    step(
+      'the candidate adds a workspace file the baseline never saw',
+      addApproved.ok && addedFile?.digest === addedDigest,
+      addedFile
+        ? `sha256:${String(addedFile.digest).slice(0, 16)}…`
+        : addApproved.why ?? 'the file is not in the workspace listing',
+    )
+
+    report.candidate.workspace = {
+      workspaceId: candidateWorkspace.workspace,
+      modified: {
+        path: workspaceBaselinePath,
+        sha256: modifiedFile?.digest,
+        expectedSha256: modifiedDigest,
+        bytes: Buffer.byteLength(modifiedText),
+        source: 'candidate, changeset.propose + approval.resolve',
+      },
+      added: {
+        path: workspaceCandidatePath,
+        sha256: addedFile?.digest,
+        expectedSha256: addedDigest,
+        bytes: Buffer.byteLength(addedText),
+        source: 'candidate, changeset.propose + approval.resolve',
+      },
+    }
+
     /* ---- 7. restart the candidate: data must survive a process restart ---- */
     await stopUnit(candidateUnit)
     candidateUnit = null
@@ -607,6 +969,28 @@ async function main() {
         'both conversations survive the restart',
         afterRestart.ok && afterRestart.body.includes(conversationA) && afterRestart.body.includes(conversationB),
         afterRestart.ok ? `${afterRestart.body.length} bytes` : `HTTP ${afterRestart.status}`,
+      )
+
+      /*
+       * The workspace is a second store, and a restart can lose it while the
+       * database is fine: the files live under the same volume but are written
+       * by a different code path, and a host that treats the workspace as a
+       * cache would pass the conversation check and fail this one.
+       */
+      const workspaceAfterRestart = await readWorkspace(candidateUnit.base)
+      const restoredModified = workspaceAfterRestart.ok
+        ? workspaceAfterRestart.files.find(file => file.path === workspaceBaselinePath)
+        : undefined
+      const restoredAdded = workspaceAfterRestart.ok
+        ? workspaceAfterRestart.files.find(file => file.path === workspaceCandidatePath)
+        : undefined
+
+      step(
+        'both workspace changes survive the restart',
+        restoredModified?.digest === modifiedDigest && restoredAdded?.digest === addedDigest,
+        workspaceAfterRestart.ok
+          ? `${workspaceAfterRestart.files.length} file(s), digests ${restoredModified?.digest === modifiedDigest && restoredAdded?.digest === addedDigest ? 'match' : 'differ'}`
+          : `workspace read answered HTTP ${workspaceAfterRestart.status}`,
       )
     }
 
@@ -643,6 +1027,95 @@ async function main() {
         afterRollback.ok && afterRollback.body.includes('appended by the candidate'),
         afterRollback.ok ? `${afterRollback.body.length} bytes` : `HTTP ${afterRollback.status}`,
       )
+
+      step(
+        'the baseline reads the conversation the candidate created',
+        afterRollback.ok && afterRollback.body.includes(conversationB),
+        afterRollback.ok ? `${afterRollback.body.includes(conversationB) ? 'found' : 'absent'} in ${afterRollback.body.length} bytes` : `HTTP ${afterRollback.status}`,
+      )
+
+      /*
+       * The workspace, in both directions.
+       *
+       * These fail independently of the conversation checks and for their own
+       * reason: the workspace is files on the volume, not rows in the database,
+       * so a version whose database is backward compatible can still be one
+       * that cannot enumerate a file the newer build added.
+       */
+      const workspaceAfterRollback = await readWorkspace(baselineUnit.base)
+      const rolledBackModified = workspaceAfterRollback.ok
+        ? workspaceAfterRollback.files.find(file => file.path === workspaceBaselinePath)
+        : undefined
+      const rolledBackAdded = workspaceAfterRollback.ok
+        ? workspaceAfterRollback.files.find(file => file.path === workspaceCandidatePath)
+        : undefined
+
+      step(
+        'the baseline reads the workspace file the candidate modified',
+        rolledBackModified?.digest === modifiedDigest,
+        workspaceAfterRollback.ok
+          ? rolledBackModified
+            ? `sha256:${String(rolledBackModified.digest).slice(0, 16)}…`
+            : `${workspaceBaselinePath} is not in the workspace listing`
+          : `workspace read answered HTTP ${workspaceAfterRollback.status}`,
+      )
+
+      step(
+        'the baseline reads the workspace file the candidate added',
+        rolledBackAdded?.digest === addedDigest,
+        workspaceAfterRollback.ok
+          ? rolledBackAdded
+            ? `sha256:${String(rolledBackAdded.digest).slice(0, 16)}…`
+            : `${workspaceCandidatePath} is not in the workspace listing`
+          : `workspace read answered HTTP ${workspaceAfterRollback.status}`,
+      )
+
+      report.rollback = {
+        hostImageId: imageAfterRollback,
+        workspace: {
+          workspaceId: workspaceAfterRollback.workspace,
+          modified: { path: workspaceBaselinePath, sha256: rolledBackModified?.digest, expectedSha256: modifiedDigest },
+          added: { path: workspaceCandidatePath, sha256: rolledBackAdded?.digest, expectedSha256: addedDigest },
+        },
+      }
+
+      /* One real business request under the rolled-back version. */
+      const businessAfterRollback = await writeConversation(baselineUnit.base, 'rehearsal-rollback', `written after rollback ${runId}`, baselineUnit.workbench)
+      step(
+        'the rolled-back version accepts a new business request',
+        businessAfterRollback.ok,
+        businessAfterRollback.why ?? `operation ${businessAfterRollback.operationId}`,
+      )
+      report.rollback.businessRequest = businessAfterRollback.ok ? 'accepted' : businessAfterRollback.why
+
+      /*
+       * ---- 9. the database, from the host's own volume ----
+       *
+       * Everything above is the product's protocol. This is the file it keeps,
+       * copied out of a stopped unit and checked with the sqlite3 on this
+       * machine — never one installed into a product image. It is supporting
+       * evidence: the run's claims are the protocol reads, and this is what
+       * makes the word "persisted" mean something.
+       *
+       * The unit is stopped first and not restarted: a copy of a WAL-mode
+       * database taken while a host holds it open can miss the WAL, which is
+       * the same reason the live `.backup` above is preferred to `cp`. With the
+       * unit down, sqlite has checkpointed on close and the main file is whole.
+       */
+      await stopUnit(baselineUnit)
+      baselineUnit = null
+
+      const database = inspectDatabase(volume, 'final')
+
+      step(
+        'the database on the volume passes integrity_check',
+        database.ok === true,
+        database.ok
+          ? `${database.integrity}, ${database.events} event(s) across ${database.streams} stream(s), ${database.messageEvents} message event(s)`
+          : database.why ?? `integrity_check said ${database.integrity}`,
+      )
+
+      report.database = database
     }
   } catch (error) {
     step('the rehearsal completed', false, error instanceof Error ? error.message.slice(0, 400) : String(error))
@@ -654,7 +1127,7 @@ async function main() {
     if (keep) {
       report.note = `volume ${volume} kept for inspection`
     } else {
-      for (const suffix of ['a', 'a2', 'b', 'b2']) {
+      for (const suffix of ['a', 'a2', 'a3', 'b', 'b2']) {
         try {
           docker(['network', 'rm', `${networkBase}-${suffix}`])
         } catch {
@@ -671,11 +1144,80 @@ async function main() {
 
     report.finishedAt = new Date().toISOString()
     report.durationMs = Date.parse(report.finishedAt) - Date.parse(report.startedAt)
-    report.passed = report.steps.length > 0 && report.steps.every(entry => entry.ok)
+
+    /*
+     * Seven verdicts, computed separately, plus the overall one.
+     *
+     * ## Why not just `steps.every(ok)`
+     *
+     * Because a reader needs to know *which* question failed. "The rehearsal
+     * failed" does not say whether the upgrade lost data, whether the rollback
+     * was exercised at all, or whether the workspace was ever written by the
+     * product rather than into its volume by hand. Each verdict below names its
+     * own steps, so a missing dimension reports `NOT_RUN` and never inherits a
+     * pass from a neighbour.
+     *
+     * `IMAGE_ROLLBACK` is deliberately about which image ran after the switch,
+     * not about whether the step "backing up the image" succeeded: a rollback
+     * that starts the candidate's image again is not a rollback, whatever the
+     * other steps say.
+     */
+    const byName = new Map(report.steps.map(entry => [entry.name, entry.ok === true]))
+    const verdictOf = (...names) => {
+      if (names.some(name => byName.get(name) === false)) return 'FAIL'
+      if (names.every(name => byName.get(name) === true)) return 'PASS'
+      return 'NOT_RUN'
+    }
+
+    report.verdicts = {
+      FORWARD_READ: verdictOf(
+        'the candidate reads the conversation the baseline wrote',
+        'the candidate appends to the existing conversation',
+      ),
+      CANDIDATE_WRITE: verdictOf(
+        'the candidate creates a new conversation',
+        'the candidate modifies the workspace file the baseline created',
+        'the candidate adds a workspace file the baseline never saw',
+      ),
+      CANDIDATE_RESTART: verdictOf(
+        'the candidate restarts on the same volume',
+        'both conversations survive the restart',
+        'both workspace changes survive the restart',
+      ),
+      BACKWARD_READ: verdictOf(
+        'the baseline reads the conversation the candidate appended to',
+        'the baseline reads the conversation the candidate created',
+      ),
+      WORKSPACE_COMPATIBILITY: verdictOf(
+        'the approved write lands in the workspace with the digest it was given',
+        'the baseline reads the workspace file the candidate modified',
+        'the baseline reads the workspace file the candidate added',
+      ),
+      IMAGE_ROLLBACK: verdictOf(
+        'the baseline unit starts again on the upgraded database',
+        'the rollback container is the baseline image',
+      ),
+      BUSINESS_ACCEPTANCE: verdictOf(
+        'the rolled-back version accepts a new business request',
+        'the database on the volume passes integrity_check',
+      ),
+    }
+
+    const verdictValues = Object.values(report.verdicts)
+    report.verdict = verdictValues.includes('FAIL')
+      ? 'FAIL'
+      : verdictValues.includes('NOT_RUN')
+        ? 'INCOMPLETE'
+        : 'PASS'
+    report.passed = report.verdict === 'PASS' && report.steps.length > 0 && report.steps.every(entry => entry.ok)
 
     fs.writeFileSync(path.join(outDir, `ai-${runId}.json`), `${JSON.stringify(report, null, 2)}\n`)
 
-    console.log(`\n${report.passed ? 'PASS' : 'FAIL'} — ${report.steps.filter(s => s.ok).length}/${report.steps.length} steps in ${(report.durationMs / 1000).toFixed(1)}s`)
+    console.log('')
+    for (const [name, value] of Object.entries(report.verdicts)) {
+      console.log(`  ${value.padEnd(9)} ${name}`)
+    }
+    console.log(`\n${report.passed ? 'PASS' : 'FAIL'} — ${report.steps.filter(s => s.ok).length}/${report.steps.length} steps in ${(report.durationMs / 1000).toFixed(1)}s (${report.verdict})`)
   }
 
   if (!report.passed) process.exit(1)

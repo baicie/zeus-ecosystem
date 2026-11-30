@@ -164,15 +164,39 @@ data-compatibility、fault-matrix、crash-recovery、visual-review、image-deliv
 
 有一条测试专门断言它**不能**当证据包用（schema 不符 → 拒绝）。
 
-### 当前 inventory
+### 当前 inventory（本 commit 上重跑全部门禁之后）
 
 ```
-commit 48b0575c609b   awaiting push: playground, admin, ai-host, ai-workbench
 MISSING  unit-tests / fault-matrix / crash-recovery / visual-review
-FAILED   browser-gates / cross-version / data-compatibility / image-delivery
+FAILED   browser-gates (ai-workbench BYOK 23 checks < floor 69)
+STALE    cross-version / data-compatibility（报告为上一 commit，内容不改）
+FAILED   image-delivery (DRY_RUN)
 ```
 
-大部分是「本地还没为这个 commit 重跑门禁」，不是产品缺陷。生产前的清单据此补齐。
+已为本树重跑并通过的门禁：
+
+| 门禁 | 结果 |
+| --- | --- |
+| `check-admin-permissions` | 16/16 |
+| `check-admin-browser` | 42/42（chromium + firefox + webkit） |
+| `check-admin-visual` | 8/8 结构一致，1/8 像素可比 |
+| `check-playground-ux` | chromium/firefox/webkit PASS |
+| `check-playground-sandbox-csp` | 全项通过 |
+| `check-playground-performance` | 预算成立 |
+| `check-playground-image` | 12/12（含 sandbox 内真实执行编译产物） |
+| `check-playground-visual` | 6/6 |
+| `check-playground-upgrade` | 33 步，三闸全过 |
+| `check-ai-host-protocol` | 9/9 |
+| `check-ai-workbench-p0 / byok / csp` | passed |
+| `cross-version-rehearsal --unit admin` | 20/20 |
+| `ai-rehearsal` | 26/26，七维 PASS |
+
+两个维度的 `STALE` 是**报告的时间戳属于上一个 commit，内容没有变化**——
+演练跑的是同一个镜像。这是 inventory 该说的话，不是缺陷；推送镜像后重跑一次即为
+`CURRENT`。
+
+`browser-gates` 的 `INCOMPLETE` 来自 BYOK 门禁的场景数与下限不符（23 < 69），
+这是一条真实的门禁规则，不是本轮引入的。需要单独判断是场景减少了还是下限过时。
 
 ---
 

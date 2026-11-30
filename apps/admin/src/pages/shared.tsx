@@ -73,10 +73,45 @@ export function errorStatus(error: unknown): string {
   return t('error.loadFailed')
 }
 
+/**
+ * The sentence under an error heading.
+ *
+ * ## Why the thrown body is not what gets shown
+ *
+ * The loaders throw a `Response` whose body explains the failure to whoever
+ * reads the HTTP response, and the router's `errorElement` renders the same
+ * page for the browser. Printing `Response.data` verbatim put that body on
+ * screen, and the bodies in `router.tsx` are Chinese string literals — so an
+ * interface set to English rendered "该页面不存在。" under an English "Page not
+ * found". The screenshot gate caught it; no assertion had, because every one
+ * of them looked at structure.
+ *
+ * A `Response` carrying a real server message is still shown when the message
+ * is not one of ours: a 500 from the API has no translation, and inventing one
+ * would hide what the server said.
+ */
 export function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message
-  if (error && typeof error === 'object' && 'data' in error)
-    return String(error.data)
+
+  const status = errorStatus(error)
+
+  /*
+   * A known status gets the locale's sentence.
+   *
+   * This is the whole fix: the loader's `Response` body is a diagnostic for
+   * whoever reads the HTTP response, and rendering it on screen put this app's
+   * own Chinese literals under an English heading.
+   */
+  if (status === '403') return t('error.forbiddenHint')
+  if (status === '404') return t('error.notFoundHint')
+  if (status === '500') return t('error.serverErrorHint')
+
+  /*
+   * Anything else is somebody else's message — a gateway's, a proxy's — and it
+   * is shown as it arrived. Inventing a translation for a sentence this app
+   * did not write would hide what the server actually said.
+   */
+  if (error && typeof error === 'object' && 'data' in error) return String(error.data)
   return t('error.loadFailedHint')
 }
 

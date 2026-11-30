@@ -51,6 +51,7 @@ import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { approvalApplies, readApproval } from './design-approval.mjs'
+import { readAcceptance, validateAcceptance } from './visual-acceptance.mjs'
 
 const FULL_SHA = /^[0-9a-f]{40}$/
 
@@ -1003,26 +1004,71 @@ export function buildCandidate(root, options = {}) {
     ? approvalApplies({ approval, candidateId: identity.candidateId, visualReportSha256 })
     : { applies: false, reason: 'no visual report to approve' }
 
-  const rejected = (approval?.products ?? []).filter(product => product.decision === 'REJECTED')
-  dimensions.push(
-    rejected.length > 0
-      ? dimension(
-          'design-review',
-          'BLOCKED',
-          `${rejected.map(product => product.productId).join(', ')} rejected by ${approval.approvedBy}`,
-        )
-      : approvalVerdict.applies
+  /*
+   * Two policies, and which one applies is the maintainer's decision, recorded.
+   *
+   * The manual path is what this dimension always did: a person's record, bound
+   * to the candidate and to the report bytes it was made against. The automated
+   * path reads the measurement instead, and the difference that matters is that
+   * its PASS is *derived* — a document whose products read INCOMPLETE cannot
+   * claim PASS, because `validateAcceptance` refuses it.
+   *
+   * `manual` is chosen when an approval record exists and no acceptance does;
+   * otherwise the automated record is the one to read. Nothing here silently
+   * falls back from one to the other: a tree with both is read as automated and
+   * says so, so a stale approval cannot outvote a measured acceptance.
+   */
+  const acceptance = readAcceptance(root)
+  const visualPolicy = acceptance ? 'automated' : approval ? 'manual' : 'automated'
+
+  if (visualPolicy === 'automated') {
+    const acceptanceProblems = acceptance
+      ? validateAcceptance(acceptance, { candidateId: identity.candidateId })
+      : ['there is no automated visual acceptance; run node scripts/release/visual-acceptance.mjs --write']
+
+    const failing = (acceptance?.products ?? []).filter(product => product.verdict === 'FAIL')
+    const incomplete = (acceptance?.products ?? []).filter(product => product.verdict === 'INCOMPLETE')
+
+    dimensions.push(
+      acceptanceProblems.length > 0
         ? dimension(
             'design-review',
-            'PASS',
-            `approved by ${approval.approvedBy} at ${approval.approvedAt} (${approval.decisionReference})`,
+            acceptance?.verdict === 'FAIL' || failing.length > 0 ? 'BLOCKED' : 'INCOMPLETE',
+            acceptanceProblems.join('; '),
           )
         : dimension(
             'design-review',
-            'BLOCKED',
-            `only a person can approve a visual difference; ${approvalVerdict.reason}`,
+            'PASS',
+            `${acceptance.products.length} product(s) measured: ` +
+              acceptance.products
+                .map(product => `${product.productId} ${product.structuralVerdict}/${product.pixelVerdict}/${product.interactionVerdict}`)
+                .join(', ') +
+              (incomplete.length > 0 ? ` (${incomplete.length} incomplete)` : '') +
+              ` — policy automated, ${acceptance.visualReportSha256.slice(0, 19)}…`,
           ),
-  )
+    )
+  } else {
+    const rejected = (approval?.products ?? []).filter(product => product.decision === 'REJECTED')
+    dimensions.push(
+      rejected.length > 0
+        ? dimension(
+            'design-review',
+            'BLOCKED',
+            `${rejected.map(product => product.productId).join(', ')} rejected by ${approval.approvedBy}`,
+          )
+        : approvalVerdict.applies
+          ? dimension(
+              'design-review',
+              'PASS',
+              `approved by ${approval.approvedBy} at ${approval.approvedAt} (${approval.decisionReference})`,
+            )
+          : dimension(
+              'design-review',
+              'BLOCKED',
+              `only a person can approve a visual difference; ${approvalVerdict.reason}`,
+            ),
+    )
+  }
 
   /* ---- cross-version ------------------------------------------------- */
   /*
@@ -1436,6 +1482,25 @@ export function buildCandidate(root, options = {}) {
     generatedAt: new Date().toISOString(),
     commit,
     dirty,
+    /*
+     * The identity every other evidence reader compares against.
+     *
+     * It was computed here and used for nine comparisons, then dropped from the
+     * document — so a consumer that needed the candidate id had to derive it a
+     * second time, and any difference between the two derivations surfaced as
+     * "this evidence is about another candidate". That is a correct refusal for
+     * the wrong reason: it sends a reader to look at the tree instead of at the
+     * code. Emitting it means there is one derivation and a reader can take it
+     * rather than reconstruct it.
+     */
+    identity: {
+      candidateId: identity.candidateId,
+      ecosystemCommit: identity.ecosystemCommit,
+      lockfileSha256: identity.lockfileSha256,
+      coreCommit: identity.coreCommit,
+      uiCommit: identity.uiCommit,
+      images: identity.images,
+    },
     pair: pair
       ? {
           core: { version: pair.core.version, commit: pair.core.commit },

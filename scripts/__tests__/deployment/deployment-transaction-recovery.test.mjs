@@ -685,7 +685,7 @@ describe('workspace archive entry validation', () => {
     });
 });
 describe('rollback partial recovery reporting', () => {
-    itLong('reports databases restored, workspace failure and manual intervention', () => {
+    itLong('reports databases restored, workspace failure and manual intervention', async () => {
         const root = temporary('partial');
         const dataDir = path.join(root, 'data');
         const backupDir = path.join(root, 'backup');
@@ -816,7 +816,7 @@ describe('rollback partial recovery reporting', () => {
              * `the service set is not the previous one` — a correct answer to a
              * question the test never meant to ask.
              */
-            rollbackResult = rollbackDeployment(previous, layout, backups, options, path.join(root, 'runtime.env'), {
+            rollbackResult = await rollbackDeployment(previous, layout, backups, options, path.join(root, 'runtime.env'), {
                 composeStop: () => { },
                 restoreDatabase: (_file, _dataDir, name) => {
                     events.push(`db:${name}`);

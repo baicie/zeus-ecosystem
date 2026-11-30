@@ -95,6 +95,12 @@ const CASES = [
     why: 'every container holds the right image and none is running — the state the image-id rule skipped',
   },
   {
+    checkpoint: 'AFTER_PARTIAL_CANDIDATE_UP',
+    expect: ['COMPLETE'],
+    expectState: 'all-four-running',
+    why: 'half the candidate is up on the new images and half the previous set is stopped; recovery has to end on the previous set either way',
+  },
+  {
     checkpoint: 'AFTER_CANDIDATE_UP',
     expect: ['COMPLETE'],
     expectState: 'all-four-running',
@@ -105,6 +111,30 @@ const CASES = [
     expect: ['COMPLETE'],
     expectState: 'all-four-running',
     why: 'the acceptance phase was interrupted; the previous stack has to come back',
+  },
+  {
+    /*
+     * The recovery interrupted, not the deployment.
+     *
+     * Every case above kills the transaction. This one kills the repair: the
+     * transaction is first parked and killed at `AFTER_ALL_PREVIOUS_STOPPED`
+     * (four containers stopped, all on the previous image), then a recovery is
+     * started and killed at its own barrier, and only then is a second recovery
+     * run. The state the second one reads is neither "before" nor "after" — it
+     * is whatever the first got done — and the assertion is that it still ends
+     * with four running containers.
+     *
+     * Two ways to be wrong, both tested by the assertion: refusing (the host
+     * stays down) and running the whole thing again blindly (a container
+     * renamed twice).
+     */
+    checkpoint: 'DURING_RECOVERY',
+    expect: ['COMPLETE'],
+    expectState: 'all-four-running',
+    /* The transaction must be killed here first, so the recovery has work. */
+    after: 'AFTER_ALL_PREVIOUS_STOPPED',
+    killsRecovery: true,
+    why: 'the repair itself was killed halfway; a second recovery must finish it, not refuse and not repeat',
   },
 ]
 
@@ -282,6 +312,81 @@ async function startAndKill({ caseSpec, tenant, stateDir, outDir }) {
   }
 }
 
+/**
+ * Kills a deployment at `checkpoint`, then optionally kills the recovery too.
+ *
+ * ## The two-kill case
+ *
+ * `killsRecovery` is a second kill, not a different first one. The sequence is
+ *
+ *     kill at AFTER_ALL_PREVIOUS_STOPPED      (the four containers are stopped)
+ *     start a recovery with DURING_RECOVERY   (it repairs, then parks)
+ *     kill that recovery
+ *     run a second recovery, and assert what Docker shows afterwards
+ *
+ * `startAndKill` is reused for the first kill with the case's own checkpoint
+ * replaced by `after`, and the recovery is started the same way a deployment
+ * is: spawned with the environment that enables the barrier.
+ */
+async function startAndKillRecovery({ caseSpec, stateDir, outDir }) {
+  const checkpointDir = join(outDir, 'recovery-checkpoints')
+  mkdirSync(checkpointDir, { recursive: true })
+
+  const child = spawn(
+    process.execPath,
+    [join(root, 'scripts', 'deploy.mjs'), 'recover', '--state-dir', stateDir, '--out', join(outDir, 'recover-first')],
+    {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        ZEUS_TEST_CHECKPOINTS: caseSpec.checkpoint,
+        ZEUS_TEST_CHECKPOINT_DIR: checkpointDir,
+      },
+    },
+  )
+
+  let output = ''
+  child.stdout.on('data', chunk => {
+    output += String(chunk)
+  })
+  child.stderr.on('data', chunk => {
+    output += String(chunk)
+  })
+
+  const arrivalFile = join(checkpointDir, `${caseSpec.checkpoint}.reached`)
+  const deadline = Date.now() + 240_000
+  let reached = false
+  while (Date.now() < deadline && child.exitCode === null) {
+    if (existsSync(arrivalFile)) {
+      reached = true
+      break
+    }
+    await new Promise(done => setTimeout(done, 300))
+  }
+
+  if (!reached) {
+    if (child.exitCode === null) child.kill('SIGKILL')
+    await new Promise(done => {
+      if (child.exitCode !== null) return done()
+      child.on('exit', done)
+      setTimeout(done, 5_000)
+    })
+    return { reached: false, killed: false, output: output.slice(-2500) }
+  }
+
+  const atCheckpoint = snapshot(caseSpec.__tenant)
+  child.kill('SIGKILL')
+  const killed = await new Promise(done => {
+    const timer = setTimeout(() => done(false), 10_000)
+    child.on('exit', () => {
+      clearTimeout(timer)
+      done(true)
+    })
+  })
+  return { reached: true, killed, atCheckpoint, output: output.slice(-2500) }
+}
+
 async function main() {
   mkdirSync(OUT, { recursive: true })
 
@@ -291,6 +396,20 @@ async function main() {
     for (const image of missing) console.error(`  missing ${image}`)
     return 2
   }
+
+  const selected = CASES.filter(caseSpec => !only || caseSpec.checkpoint === only)
+
+  /*
+   * A single checkpoint is a diagnostic, not a matrix.
+   *
+   * `--only` exists to debug one case. The document it produces carries
+   * `diagnosticOnly: true` and its verdict can never be `PASS`, because a
+   * matrix that passes because it ran one of seven cases is the failure mode
+   * the whole file was written to avoid — and the evidence bundle reads a fixed
+   * path, so a diagnostic run that overwrote it would silently un-prove the
+   * crash-recovery evidence.
+   */
+  const diagnosticOnly = selected.length !== CASES.length
 
   const cases = []
   for (const [index, caseSpec] of CASES.entries()) {
@@ -336,7 +455,18 @@ async function main() {
     }
 
     await waitForPorts()
-    const killed = await startAndKill({ caseSpec, tenant, stateDir, outDir })
+
+    /*
+     * A case that kills the recovery kills the transaction first.
+     *
+     * `after` names the checkpoint the deployment is killed at; the case's own
+     * `checkpoint` is then where the *recovery* is killed. Without this the
+     * deployment would be killed at `DURING_RECOVERY`, which no transaction
+     * ever reaches, and the case would report NOT_RUN with a reason that reads
+     * like a defect.
+     */
+    const deploymentKill = caseSpec.after ? { ...caseSpec, checkpoint: caseSpec.after } : caseSpec
+    const killed = await startAndKill({ caseSpec: deploymentKill, tenant, stateDir, outDir })
 
     if (!killed.reached || !killed.killed) {
       cases.push({
@@ -345,7 +475,7 @@ async function main() {
         killed: killed.killed,
         reason: killed.reached
           ? 'the process did not die on SIGKILL'
-          : `the transaction never reached ${caseSpec.checkpoint}: ${killed.output.slice(-600)}`,
+          : `the transaction never reached ${deploymentKill.checkpoint}: ${killed.output.slice(-600)}`,
       })
       cleanup(tenant)
       continue
@@ -362,6 +492,32 @@ async function main() {
     const unfinished = journals
       .filter(journal => journal.phase !== 'COMMITTED' && journal.phase !== 'ROLLED_BACK')
       .sort((left, right) => String(right.updatedAt).localeCompare(String(left.updatedAt)))[0]
+
+    /*
+     * The recovery — and, for a case that kills one, the recovery before it.
+     *
+     * The first recovery parks at the case's own checkpoint with the barrier
+     * environment, and is killed there. The second runs with no barrier at all:
+     * it is the operator arriving on a host whose repair was interrupted, and
+     * it has to finish from whatever state that left.
+     */
+    let interruptedRecovery
+    if (caseSpec.killsRecovery) {
+      caseSpec.__tenant = tenant
+      interruptedRecovery = await startAndKillRecovery({ caseSpec, stateDir, outDir })
+      if (!interruptedRecovery.reached || !interruptedRecovery.killed) {
+        cases.push({
+          checkpoint: caseSpec.checkpoint,
+          outcome: 'NOT_RUN',
+          killed: interruptedRecovery.killed,
+          reason: interruptedRecovery.reached
+            ? 'the recovery did not die on SIGKILL'
+            : `the recovery never reached ${caseSpec.checkpoint}: ${interruptedRecovery.output.slice(-600)}`,
+        })
+        cleanup(tenant)
+        continue
+      }
+    }
 
     const recovered = runNode([
       join(root, 'scripts', 'deploy.mjs'),
@@ -414,9 +570,10 @@ async function main() {
       why: caseSpec.why,
       killed: true,
       killedPid: killed.pid,
-      reachedCheckpoint: killed.checkpoint,
+      reachedCheckpoint: caseSpec.after ? `${killed.checkpoint} → ${caseSpec.checkpoint}` : killed.checkpoint,
       journalPhase: unfinished?.phase,
       containersAtCheckpoint: killed.atCheckpoint,
+      ...(interruptedRecovery ? { recoveryKilledAt: caseSpec.checkpoint, containersDuringRecovery: interruptedRecovery.atCheckpoint } : {}),
       recoverExit: recovered.ok ? 0 : 1,
       recoveryDecision: report?.decision,
       recoveryVerdict,
@@ -464,20 +621,31 @@ async function main() {
     schema: 'zeus.ecosystem.recovery-checkpoint-matrix/v1',
     runId: RUN_ID,
     startedAt: new Date().toISOString(),
+    /*
+     * A diagnostic run says so where the evidence reader looks.
+     *
+     * `--only` is a debugging tool, and a document it produced must not be
+     * readable as a complete matrix. The flag is on the document and the
+     * verdict is forced below PASS; the bundle predicate refuses a document
+     * with `diagnosticOnly: true`, so an accidental `--only` cannot overwrite
+     * the evidence with a one-case "PASS".
+     */
+    ...(diagnosticOnly ? { diagnosticOnly: true, ranCheckpoints: selected.map(entry => entry.checkpoint) } : {}),
     cases,
     summary: {
       total: cases.length,
+      expected: CASES.length,
       asExpected: asExpected.length,
       unexpected: cases.filter(entry => entry.outcome === 'UNEXPECTED').length,
       notRun: cases.filter(entry => entry.outcome === 'NOT_RUN').length,
     },
     /*
      * Every case, every expectation. A matrix that passes because it skipped a
-     * case is the failure mode this file was written to avoid.
+     * case is the failure mode this file was written to avoid — including the
+     * case where the skip was asked for.
      */
     verdict:
-      cases.length === CASES.filter(entry => !only || entry.checkpoint === only).length &&
-      asExpected.length === cases.length
+      !diagnosticOnly && cases.length === CASES.length && asExpected.length === cases.length
         ? 'PASS'
         : 'INCOMPLETE',
   })

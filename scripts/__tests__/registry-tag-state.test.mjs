@@ -15,7 +15,7 @@
  */
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
+import { chmodSync, mkdtempSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, test } from 'node:test'
@@ -307,6 +307,81 @@ describe('credentials', () => {
       assert.equal(credentials.password, 'a-secret-token')
     } finally {
       process.env.HOME = previous
+    }
+  })
+
+  test('an empty auth entry falls through to the credential helper', async () => {
+    /*
+     * The shape Docker Desktop writes: the host is listed, the entry is empty,
+     * and the secret is in the platform keychain behind `credsStore`. Reading
+     * only `auth`/`identitytoken` concluded "no credentials" on a machine where
+     * `docker pull ghcr.io/...` worked, and the publish gate refused while the
+     * registry was reachable and authorised.
+     *
+     * The helper is stubbed by putting a `docker-credential-<name>` executable
+     * first on PATH, which is exactly how the real one is found. Its answer is
+     * a real helper's JSON on stdout.
+     */
+    const home = mkdtempSync(join(tmpdir(), 'zeus-docker-'))
+    mkdirSync(join(home, '.docker'), { recursive: true })
+    writeFileSync(
+      join(home, '.docker', 'config.json'),
+      JSON.stringify({ auths: { 'ghcr.io': {} }, credsStore: 'zeustest' }),
+    )
+
+    const bin = mkdtempSync(join(tmpdir(), 'zeus-bin-'))
+    const helper = join(bin, 'docker-credential-zeustest')
+    writeFileSync(
+      helper,
+      `#!/bin/sh\ncat >/dev/null\nprintf '%s' '{"Username":"baicie","Secret":"keychain-password"}'\n`,
+    )
+    chmodSync(helper, 0o755)
+
+    const previousHome = process.env.HOME
+    const previousPath = process.env.PATH
+    process.env.HOME = home
+    process.env.PATH = `${bin}:${previousPath}`
+    try {
+      const module = await import(`../release/registry-tag-state.mjs?helper=${Date.now()}`)
+      const credentials = module.credentialsFor('ghcr.io')
+      assert.ok(credentials, 'the helper should have answered')
+      assert.equal(credentials.username, 'baicie')
+      assert.equal(credentials.password, 'keychain-password')
+      assert.match(credentials.source, /credential helper/)
+    } finally {
+      process.env.HOME = previousHome
+      process.env.PATH = previousPath
+    }
+  })
+
+  test('an anonymous helper answer is not a credential', async () => {
+    /*
+     * Docker's helpers answer `<token>` for the username and `<token>` for the
+     * secret when no login exists. Taking that for a password makes the auth
+     * call fail in a way that reads like a bad token rather than a missing one.
+     */
+    const home = mkdtempSync(join(tmpdir(), 'zeus-docker-'))
+    mkdirSync(join(home, '.docker'), { recursive: true })
+    writeFileSync(
+      join(home, '.docker', 'config.json'),
+      JSON.stringify({ auths: { 'ghcr.io': {} }, credsStore: 'zeusanon' }),
+    )
+
+    const bin = mkdtempSync(join(tmpdir(), 'zeus-bin-'))
+    const helper = join(bin, 'docker-credential-zeusanon')
+    writeFileSync(helper, `#!/bin/sh\ncat >/dev/null\nprintf '%s' '{"Username":"<token>","Secret":"<token>"}'\n`)
+    chmodSync(helper, 0o755)
+
+    const previousHome = process.env.HOME
+    const previousPath = process.env.PATH
+    process.env.HOME = home
+    process.env.PATH = `${bin}:${previousPath}`
+    try {
+      const module = await import(`../release/registry-tag-state.mjs?anon=${Date.now()}`)
+      assert.equal(module.credentialsFor('ghcr.io'), undefined)
+    } finally {
+      process.env.HOME = previousHome
+      process.env.PATH = previousPath
     }
   })
 })

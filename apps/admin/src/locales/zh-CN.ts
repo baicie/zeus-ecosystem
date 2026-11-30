@@ -375,8 +375,11 @@ export const zhCN = {
   'error.loadFailed': '页面加载失败',
   'error.loadFailedHint': '加载出现异常，请返回用户列表重试。',
   'error.forbidden': '没有访问权限',
+  'error.forbiddenHint': '此页面需要管理员权限。',
   'error.notFound': '页面不存在',
+  'error.notFoundHint': '该页面不存在。',
   'error.serverError': '服务端出现错误',
+  'error.serverErrorHint': '服务端无法完成这次请求。',
 
   /* --------------------------------------------------------------- status */
   'status.active': '活跃',

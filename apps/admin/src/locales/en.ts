@@ -392,8 +392,11 @@ export const en = {
   'error.loadFailedHint':
     'Something went wrong while loading. Go back to the user list and retry.',
   'error.forbidden': 'No access',
+  'error.forbiddenHint': 'This page needs an administrator session.',
   'error.notFound': 'Page not found',
+  'error.notFoundHint': 'There is no page at this address.',
   'error.serverError': 'Server error',
+  'error.serverErrorHint': 'The server could not complete this request.',
 
   /* --------------------------------------------------------------- status */
   'status.active': 'Active',

@@ -38,7 +38,9 @@
     "deploy:evidence": "node scripts/deploy.mjs evidence",
     "check:unit-record": "node scripts/release/run-unit-tests.mjs",
     "check:recovery": "node scripts/release/recovery-matrix.mjs",
-    "check:publish-preflight": "node scripts/release/publish-images.mjs --confirm \"$(git rev-parse --short=12 HEAD)\" --dry-run"
+    "check:publish-preflight": "node scripts/release/publish-images.mjs --confirm \"$(git rev-parse --short=12 HEAD)\" --dry-run",
+    "check:recovery-checkpoints": "node scripts/release/recovery-checkpoints.mjs",
+    "check:recovery-reproduce": "node scripts/release/reproduce-recovery-stop.mjs"
   },
   "devDependencies": {
     "@playwright/test": "catalog:",

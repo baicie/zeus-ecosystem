@@ -129,10 +129,20 @@ async function composerState(page: Page): Promise<ComposerSnapshot[]> {
  * deadline, and reporting whatever it last saw — keeps the assertion strict
  * and removes the timing dependence.
  */
+/**
+ * Waits for the composer set to reach a state.
+ *
+ * The budget is 30 s, not 5 s. Switching modes tears down one composer and
+ * mounts another, and on a CI runner that mount is noticeably slower than on a
+ * developer machine: the gate failed with `[{"kind":"byok","value":"","focused":false}]`
+ * — the element present and not yet populated — on a build where the same
+ * 20 round trips pass locally. Five seconds was long enough for the machine it
+ * was written on and not for the one it runs on.
+ */
 async function waitForComposer(
   page: Page,
   expected: (state: ComposerSnapshot[]) => boolean,
-  timeoutMs = 5_000,
+  timeoutMs = 30_000,
 ): Promise<ComposerSnapshot[]> {
   const deadline = Date.now() + timeoutMs
   let last = await composerState(page)

@@ -25,7 +25,7 @@ import { createAiDeploymentEnvironment } from './ai-environment.mjs';
 import { createOnlineManifest, readLayout, resolveTrustedDeploymentFile, sha256File, validateLayout, verifyLayoutDigest, } from './layout.mjs';
 import { restoreWorkspaceArchive, } from './workspace-restore.mjs';
 import { actionFor, inspectStack } from './service-state.mjs';
-import { reachCheckpoint } from './checkpoints.mjs';
+import { reachCheckpoint, checkpointEnabled } from './checkpoints.mjs';
 export const TRANSACTION_REPORT_SCHEMA = 'zeus.deployment-transaction/v1';
 const SHA_PATTERN = /^sha256:[0-9a-f]{64}$/i;
 const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;
@@ -224,6 +224,27 @@ export async function runDeploymentTransaction(options) {
             );
             await reachCheckpoint('AFTER_ALL_PREVIOUS_STOPPED', { mode: options.mode });
             injectFailure(options.failureInjection, 'before-up');
+            /*
+             * The candidate's own start, observed halfway.
+             *
+             * `AFTER_CANDIDATE_UP` is a kill with the whole new stack running;
+             * this is a kill with *some* of it running and the rest not yet
+             * created — the state `docker compose up` produces on the way. It
+             * recovers differently: there are containers on the candidate image
+             * that must be replaced, and containers on the previous image that
+             * must be left alone or restarted, in one pass.
+             *
+             * `composeUp` is one blocking call, so the moment is taken by
+             * asking the compose file for the service list and starting half of
+             * it. That is more machinery than the other checkpoints need, and it
+             * is the only way to observe this state without a fixed sleep.
+             */
+            if (checkpointEnabled('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode })) {
+                const services = composeServices(options);
+                const half = services.slice(0, Math.max(1, Math.floor(services.length / 2)));
+                compose(options, runtime.envFile, ['up', '-d', '--no-deps', ...half]);
+                await reachCheckpoint('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode });
+            }
             composeUp(options, runtime.envFile);
             injectFailure(options.failureInjection, 'after-up');
             await reachCheckpoint('AFTER_CANDIDATE_UP', { mode: options.mode });
@@ -282,7 +303,7 @@ export async function runDeploymentTransaction(options) {
                 throw Object.assign(new Error(failure), { transactionReport: report });
             }
             try {
-                rollback = rollbackDeployment(previous, layout, backups, options, runtime.envFile);
+                rollback = await rollbackDeployment(previous, layout, backups, options, runtime.envFile);
                 report = {
                     ...reportBase,
                     finishedAt: new Date().toISOString(),
@@ -1155,7 +1176,16 @@ async function stopPreviousContainers(previous, onRenamed, onStopped) {
         if (onStopped) await onStopped(stoppedCount);
     }
 }
-export function rollbackDeployment(previous, layout, backups, options, envFile, dependencies = {}) {
+/*
+ * Async, because a checkpoint inside it parks the process.
+ *
+ * The function's body is synchronous apart from the barriers: every Docker call
+ * is `spawnSync` and every reader is injected. Returning a promise from what
+ * used to be a synchronous function is safe for the callers that already
+ * `await` it, and the one that does not — the transaction's own rollback — is
+ * inside an `async` function and awaits it too.
+ */
+export async function rollbackDeployment(previous, layout, backups, options, envFile, dependencies = {}) {
     const startedAt = new Date().toISOString();
     const restoredDatabases = [];
     const restoredWorkspaces = [];
@@ -1461,6 +1491,26 @@ export function rollbackDeployment(previous, layout, backups, options, envFile, 
     if (refused.length > 0) {
       errors.push(`refusing to repair containers this deployment does not own: ${refused.join('; ')}`)
     }
+
+    /*
+     * A kill inside the recovery itself.
+     *
+     * ## Why this is the hardest of the seven
+     *
+     * Every other checkpoint interrupts a deployment that has an untouched
+     * previous stack behind it. This one interrupts the repair: some services
+     * may have been renamed back, some restarted, and the compose call that
+     * would finish the set has not run. A second recovery then reads a state
+     * that is neither "before" nor "after", and the two ways to get it wrong
+     * are to refuse (the host stays down) and to run the whole thing again
+     * blindly (a container renamed twice, a database restored over live
+     * writes).
+     *
+     * The barrier sits *after* the state-aware pass has decided and *before*
+     * the compose call acts, which is the window where the second recovery's
+     * decision differs from the first's.
+     */
+    await reachCheckpoint('DURING_RECOVERY', { mode: options.mode });
 
     /*
      * The rename map is applied for containers that are absent or wrong, and
@@ -1795,6 +1845,32 @@ function composeDown(options, envFile, volumes = false) {
     if (result.status !== 0) {
         console.warn('[stage2] compose down returned a non-zero status');
     }
+}
+/**
+ * The service names the transaction's compose file declares.
+ *
+ * `docker compose config --services` reads the file, so this is the list the
+ * daemon will actually act on rather than a copy of it — a service added to the
+ * compose file is started by the partial-start checkpoint without this function
+ * changing.
+ */
+function composeServices(options) {
+    const result = spawnSync('docker', [
+        'compose',
+        '--project-name',
+        options.projectName,
+        '-f',
+        options.composeFile,
+        'config',
+        '--services',
+    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    if (result.status !== 0) {
+        throw new Error(`docker compose config --services failed: ${(result.stderr ?? '').trim().slice(0, 300)}`);
+    }
+    const services = result.stdout.split('\n').map(line => line.trim()).filter(Boolean);
+    if (services.length === 0)
+        throw new Error('the compose file declares no services');
+    return services;
 }
 function compose(options, envFile, args, required = true) {
     const result = spawnSync('docker', [

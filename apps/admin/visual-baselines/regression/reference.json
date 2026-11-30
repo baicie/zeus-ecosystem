@@ -1,0 +1,190 @@
+{
+  "sourceCommit": "d9b479de4bd0e7d168f8a18bd0f5c38f01cdfd6d",
+  "lockfileSha256": "0af7752991d06233a2b067356aa1d83767b904399007b2b37d2847629e29beba",
+  "recordedAt": "2026-11-30T15:33:44.895Z",
+  "schema": "zeus.ecosystem.admin-regression/v1",
+  "baselineKind": "self-capture",
+  "note": "A regression baseline captured from this build, not from a previous release. It can say \"this build renders what it rendered last time\"; it cannot say anything about a published version.",
+  "reproducibility": [
+    {
+      "scenario": "overview",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    },
+    {
+      "scenario": "users",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    },
+    {
+      "scenario": "roles",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    },
+    {
+      "scenario": "settings",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    },
+    {
+      "scenario": "audit",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": [
+        "the table time column is the time each audit row was written"
+      ]
+    },
+    {
+      "scenario": "reports",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    },
+    {
+      "scenario": "upload",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    },
+    {
+      "scenario": "not-found",
+      "differenceRatio": 0,
+      "textSame": true,
+      "landmarksSame": true,
+      "masked": []
+    }
+  ],
+  "reproducible": true,
+  "capture": {
+    "viewport": {
+      "width": 1440,
+      "height": 900
+    },
+    "locale": "en-US",
+    "timezone": "UTC",
+    "reducedMotion": "reduce"
+  },
+  "scenarios": {
+    "overview": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nOverview\nOverview\nSearch\n⌘\nK\nAL\nOverview\nMembers, teams and audit activity for this workspace, returned by the server after the session is verified.\nView reports\nOverview\nMembers\nTeam members\n8\nEveryone in this workspace\nTeams\n5\nDistinct teams members belong to\nActive members\n4\nMembers with status active\nAudit events\n2\nSign-ins and writes recorded by the server\nTeam distribution\nSorted by member count, from the member directory.\n2\n1\n0\n基础设施\n工具链\n平台\n编译器\n运行时\nRecent members\nFirst few members from the directory, sorted by name.\nAL\nAda Lovelace\nada@example.test\n平台\nDR\nDennis Ritchie\ndennis@example.test\n运行时\nGH\nGrace Hopper\ngrace@example.test\n编译器\nGV\nGuido van Rossum\nguido@example.test\n工具链\nLT\nLinus Torvalds\nlinus@example.test\n基础设施",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Overview",
+        "h1:Overview",
+        "h2:Overview",
+        "h3:Team members",
+        "h3:Teams",
+        "h3:Active members",
+        "h3:Audit events",
+        "h3:Team distribution",
+        "h3:Recent members"
+      ],
+      "sha256": "sha256:ed3d866687053f375c1d2022ac27dccb608df8e8932927e02b977ec721b9961b"
+    },
+    "users": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nUsers\nUsers\nSearch\n⌘\nK\nAL\nUser list\nManage members and their roles here.\nView details\nFailed to load this view\nAdd member\nStatus\nActive\nInvited\nSuspended\n8 members\nName\nEmail\nTeam\nStatus\nAda Lovelace\nada@example.test\n平台\nActive\nDennis Ritchie\ndennis@example.test\n运行时\nSuspended\nGrace Hopper\ngrace@example.test\n编译器\nActive\n8 members\nPage 1 of 3\n1\n2\n3\nPage 1 of 3",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Users",
+        "h1:Users",
+        "h2:User list",
+        "div:NameEmailTeamStatusAda Lovelaceada@examp"
+      ],
+      "sha256": "sha256:eb0d8d28e9d2a1824581e5a2275b16a6d9dbcac8f84f4b138a873b15df9e42e6"
+    },
+    "roles": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nRoles & permissions\nRoles & permissions\nSearch\n⌘\nK\nAL\nRoles & permissions\nThe browser role only shapes the interface. Every read and write is re-checked by the server session.\nAdministrator\n1 member\nManage members, roles, settings and audit records.\nA\nAda Lovelace\n平台\nRead-only member\n7 members\nRead-only access to users, reports and settings.\nD\nDennis Ritchie\n运行时\nG\nGrace Hopper\n编译器\nG\nGuido van Rossum\n工具链\nL\nLinus Torvalds\n基础设施\nCapability matrix\nRead a row to answer whether a role is allowed to do it.\nCapability\nAdministrator\nRead-only member\nRead members\nCreate and edit members\nDelete members\nRead reports\nRead the audit log\nRead workspace settings\nChange workspace settings\nUpload files\nAssign a role\nChanges take effect on the member’s next request.\nMember\nPick a member\nAda Lovelace\n·\n平台\nDennis Ritchie\n·\n运行时\nGrace Hopper\n·\n编译器\nGuido van Rossum\n·\n工具链\nLinus Torvalds\n·\n基础设施\nMargaret Hamilton\n·\n平台\nRadia Perlman\n·\n基础设施\nYukihiro Matsumoto\n·\n工具链\nRole\nRead-only member\nAdministrator\nAssign",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Roles & permissions",
+        "h1:Roles & permissions",
+        "h2:Roles & permissions",
+        "h3:Administrator",
+        "h3:Read-only member",
+        "h3:Capability matrix",
+        "table:CapabilityAdministratorRead-only memberR",
+        "h3:Assign a role",
+        "form:MemberPick a memberAda Lovelace · 平台Denn"
+      ],
+      "sha256": "sha256:162801bde8605328d33f3a55a25537cd632bf5dc20b8c9c1674b41f9c1f0b1bc"
+    },
+    "settings": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nSettings\nSettings\nSearch\n⌘\nK\nAL\nSettings\nManage the workspace name, language and theme; saving writes to the server SQLite.\nWorkspace\nAppearance\nUpload\nWorkspace\nThese settings apply to every member.\nWorkspace name\nShown in the sidebar and on the sign-in page, up to 80 characters.\nMy display language\n简体中文\nEnglish\nOnly changes what you see. It does not change the workspace default.\nWorkspace default language\n简体中文\nEnglish\nThe starting language for members who have not chosen one. Saving this affects everyone.\nTheme\nLight\nDark\nSaved to the server, so it survives a refresh or restart.\nSave settings",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Settings",
+        "h1:Settings",
+        "h2:Settings",
+        "h3:Workspace",
+        "form:Workspace nameShown in the sidebar and o"
+      ],
+      "sha256": "sha256:16e77f4319d75af2484e0a9ff3f8e23b19ed70862cdb456e7e4ff4c1ba8822d3"
+    },
+    "audit": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nAudit log\nAudit log\nSearch\n⌘\nK\nAL\nAudit log\nSign-ins, authorization failures and writes are recorded by the server in SQLite, not in browser memory.\nRefresh\nTime\nAction\nTarget\nOutcome\n<dynamic>\nlogin\nada\nsuccess\n<dynamic>\nseed\ndatabase\nsuccess\n2 records\nPage 1 of 1\nPage 1 of 1",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Audit log",
+        "h1:Audit log",
+        "h2:Audit log",
+        "table:TimeActionTargetOutcome11/30/2026, 03:33"
+      ],
+      "sha256": "sha256:e4bd1c4fbc3976c767e04473c4505a5d71a4d97eb2c5ec64c66f795fef04b7d9"
+    },
+    "reports": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nReports\nReports\nSearch\n⌘\nK\nAL\nReports\nMember and team totals for this workspace, returned by the server after the role check.\nTotal members\n8\nAcross all teams\nTeams\n5\nTeams created\nAudit events\n2\nOperations recorded by the server\nTeam distribution\nSorted by member count.\n2\n1\n0\n平台\n运行时\n编译器\n工具链\n基础设施",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Reports",
+        "h1:Reports",
+        "h2:Reports",
+        "h3:Total members",
+        "h3:Teams",
+        "h3:Audit events",
+        "h3:Team distribution"
+      ],
+      "sha256": "sha256:1d5c203b42b58eae3c3d39c940cbbea7c915f0d0312f31142e6ef066fb5d0d22"
+    },
+    "upload": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nFile upload\nFile upload\nSearch\n⌘\nK\nAL\nFile upload\nText, Markdown, JSON and PNG only, up to 64 KiB. The server rejects path separators and hidden filenames.\nChoose a file\nThe server returns the file digest and SHA-256 after upload.\nFile\nUpload",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/File upload",
+        "h1:File upload",
+        "h2:File upload",
+        "form:Choose a fileThe server returns the file",
+        "h3:Choose a file"
+      ],
+      "sha256": "sha256:4a4efdeebe95f259849af99307577a89cf0b0a34612a78fa8f5022649e7ae9b8"
+    },
+    "not-found": {
+      "text": "Skip to main content\nZ\nZeus Admin\nNative · Router · Query\nGeneral\nOverview\nUsers\nAdministration\nRoles & permissions\nAudit log\nReports\nWorkspace\nFile upload\nSettings\nReference\nComponents\nAL\nAda Lovelace\nada@example.test\nOverview\nUsers\nReports\nSettings\nZeus Admin\n/\nPages\nPages\nSearch\n⌘\nK\nAL\n404\nPage not found\nThere is no page at this address.\nBack to user list\nBack to overview",
+      "landmarks": [
+        "nav:GeneralOverviewUsersAdministrationRoles ",
+        "nav:OverviewUsersReportsSettings",
+        "nav:Zeus Admin/Pages",
+        "h1:Pages",
+        "h2:Page not found"
+      ],
+      "sha256": "sha256:dc3494ca07ea0c31e64d98c45e87de73993d3058daae4506db81e7647b245b5c"
+    }
+  }
+}

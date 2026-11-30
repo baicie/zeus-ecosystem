@@ -95,6 +95,11 @@ import {
 import { readLayout, validateLayout } from './deployment/layout.mjs'
 import { approvalApplies, readApproval } from './release/design-approval.mjs'
 import {
+  ACCEPTANCE_FILE,
+  ACCEPTANCE_SCHEMA,
+  validateAcceptance,
+} from './release/visual-acceptance.mjs'
+import {
   assertCredentialSeparation,
   createLocalLayout,
   readProductionSecrets,
@@ -1021,10 +1026,22 @@ async function stageInventory(values) {
      * fallback for a tree where only that has been run.
      */
     { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery-checkpoints.json' },
-    { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
+    { id: 'visual-review', kind: 'visual', path: 'AUTO:visual' },
     { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
     { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
   ]
+
+  /*
+   * The inventory reports whichever visual record this tree has.
+   *
+   * It used to name `approval.json` unconditionally, so a tree that had a
+   * complete automated acceptance still read `MISSING visual-review` — an
+   * inventory that could not see the evidence it was written to find. Which
+   * policy applies is recorded on the entry, because "missing" means a
+   * different next step under each.
+   */
+  const visualPolicy = values['visual-policy'] ?? (existsSync(join(root, ACCEPTANCE_FILE)) ? 'automated' : 'manual')
+  const visualPath = visualPolicy === 'automated' ? ACCEPTANCE_FILE : 'temp/visual-review/approval.json'
 
   /*
    * `stale` is a report that exists and is not this candidate's. The
@@ -1033,7 +1050,7 @@ async function stageInventory(values) {
    */
   const entries = []
   for (const source of sources) {
-    const file = source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
+    const file = source.path === 'AUTO:visual' ? join(root, visualPath) : source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
     if (!file || !existsSync(file)) {
       entries.push({
         id: source.id,
@@ -1044,19 +1061,41 @@ async function stageInventory(values) {
       continue
     }
     const report = readJson(file)
-    const verdict = reportVerdict(report, source)
+    /*
+     * The visual record is read by its own rules here too.
+     *
+     * `reportVerdict` cannot read either shape: a manual approval carries
+     * `products[].decision`, and the automated acceptance carries a derived
+     * `verdict` that this reader would trust without checking. Routing it
+     * through the generic path made a complete automated acceptance read as
+     * `UNKNOWN` in the inventory while `stageEvidence` accepted it — two
+     * readers disagreeing about one file.
+     */
+    const verdict =
+      source.id === 'visual-review'
+        ? visualPolicy === 'automated'
+          ? automatedVerdict({ acceptance: report, candidateId: identity.candidateId })
+          : approvalVerdict({ approval: report, candidateId: identity.candidateId, root })
+        : reportVerdict(report, source)
     /*
      * The candidate document spells it `commit`; the gate reports spell it
      * `sourceCommit`. Reading only the second marked every candidate-backed
      * dimension UNSTAMPED — a reader that could not see the field it was
      * looking for, reported as "the report has no identity".
+     *
+     * The automated acceptance binds by `candidateId`, not by commit: it is
+     * about a candidate's bytes, and the same tree can produce two candidates
+     * if an image is rebuilt. Its own validator answers staleness, so it is
+     * not compared by commit here.
      */
     const reportCommit =
-      typeof report?.sourceCommit === 'string'
-        ? report.sourceCommit
-        : typeof report?.commit === 'string'
-          ? report.commit
-          : undefined
+      source.id === 'visual-review' && visualPolicy === 'automated'
+        ? ecosystemCommit
+        : typeof report?.sourceCommit === 'string'
+          ? report.sourceCommit
+          : typeof report?.commit === 'string'
+            ? report.commit
+            : undefined
     const problems = checkReport({
       id: source.id,
       path: relative(root, file),
@@ -1067,6 +1106,7 @@ async function stageInventory(values) {
       id: source.id,
       kind: source.kind,
       path: relative(root, file),
+      ...(source.id === 'visual-review' ? { policy: visualPolicy } : {}),
       sha256: sha256OfFile(file),
       verdict,
       state:
@@ -1271,36 +1311,65 @@ async function stageEvidence(values) {
      * fallback for a tree where only that has been run.
      */
     { id: 'crash-recovery', kind: 'deployment', path: 'temp/deploy/recovery-checkpoints.json' },
-    { id: 'visual-review', kind: 'visual', path: 'temp/visual-review/approval.json' },
+    { id: 'visual-review', kind: 'visual', path: 'AUTO:visual' },
     { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
     { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
   ]
 
+  /*
+   * Which visual record this tree is entitled to claim.
+   *
+   * Two policies, two files, and the choice is not a preference: `manual`
+   * reads a person's `approval.json`, `automated` reads the measurement this
+   * repository produced. `automated` is the default because the maintainer of
+   * this project has stated they will not read three hundred screenshots per
+   * candidate, and a signature collected to satisfy a gate is worse than no
+   * signature.
+   *
+   * The choice is recorded in the bundle, not inferred at read time: a reader
+   * has to be able to tell which of the two a given bundle was admitted under.
+   */
+  const visualPolicy = values['visual-policy'] ?? (existsSync(join(root, ACCEPTANCE_FILE)) ? 'automated' : 'manual')
+  const visualSource =
+    visualPolicy === 'automated'
+      ? { path: ACCEPTANCE_FILE, schema: ACCEPTANCE_SCHEMA }
+      : { path: 'temp/visual-review/approval.json', schema: 'zeus.design-approval/v1' }
+
   const evidence = []
   const absent = []
   for (const source of sources) {
-    const file = source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
+    const file = source.path === 'AUTO:visual' ? join(root, visualSource.path) : source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
     if (!file || !existsSync(file)) {
       absent.push(source.id)
       continue
     }
     const report = readJson(file)
     /*
-     * The visual approval is read by its own rules.
+     * The visual record is read by its own rules.
      *
-     * `reportVerdict` looks for `verdict`/`passed`/`conclusion`; an approval has
-     * none of them, because its shape is `products[].decision` — what a person
-     * writes. Passing it through the generic reader is what made a valid
-     * three-product approval come out `UNKNOWN`.
+     * `reportVerdict` looks for `verdict`/`passed`/`conclusion`; a manual
+     * approval has none of them, because its shape is `products[].decision` —
+     * what a person writes. Passing it through the generic reader is what made
+     * a valid three-product approval come out `UNKNOWN`.
+     *
+     * The automated record *does* carry a verdict, and is still read by its
+     * own validator: a document whose products are all INCOMPLETE and whose
+     * verdict says PASS has been edited or produced by a bug, and both are
+     * reasons to refuse it rather than to read the word.
      */
+    const visual =
+      source.id !== 'visual-review'
+        ? undefined
+        : visualPolicy === 'automated'
+          ? automatedVerdict({ acceptance: report, candidateId: identity.candidateId })
+          : approvalVerdict({ approval: report, candidateId: identity.candidateId, root })
+
     evidence.push({
       id: source.id,
       kind: source.kind,
       path: relative(root, file),
-      verdict:
-        source.id === 'visual-review'
-          ? approvalVerdict({ approval: report, candidateId: identity.candidateId, root })
-          : reportVerdict(report, source),
+      ...(source.id !== 'visual-review' ? {} : { policy: visualPolicy }),
+      verdict: visual ?? reportVerdict(report, source),
     })
   }
 
@@ -1392,6 +1461,42 @@ async function stageEvidence(values) {
  *   REJECTED  a product was explicitly refused
  *   FAIL      structurally invalid, or no approval at all is BLOCKED below
  */
+/**
+ * The automated visual acceptance, read by its own rules.
+ *
+ * Four answers, and the difference between them is the decision:
+ *
+ *   PASS        three products, measured, all three dimensions each
+ *   FAIL        a product failed a dimension
+ *   INCOMPLETE  something was not measured — a missing report, an unreachable
+ *               state, a structural match whose pixels were never compared
+ *   STALE       the document is valid but describes another candidate
+ *
+ * Deliberately not a `reportVerdict` call. That reader answers "does the word
+ * PASS appear", and the whole point of the automated record is that the word
+ * is derived from the measurements rather than asserted.
+ */
+function automatedVerdict({ acceptance, candidateId }) {
+  if (!acceptance || typeof acceptance !== 'object') return 'BLOCKED'
+
+  const problems = validateAcceptance(acceptance, { candidateId })
+
+  /*
+   * A valid document about another candidate is `STALE`, not `FAIL`.
+   *
+   * They need different fixes: a stale one is re-run, a failed one is
+   * investigated. Reporting both as FAIL sent a reader to look at a product
+   * that had not changed.
+   */
+  const onlyCandidateMismatch =
+    problems.length === 1 && /this bundle is for/.test(problems[0])
+  if (onlyCandidateMismatch) return 'STALE'
+  if (problems.length > 0) {
+    return acceptance.verdict === 'FAIL' ? 'FAIL' : 'INCOMPLETE'
+  }
+  return acceptance.verdict === 'PASS' ? 'PASS' : acceptance.verdict
+}
+
 function approvalVerdict({ approval, candidateId, root }) {
   if (!approval) return 'BLOCKED'
 

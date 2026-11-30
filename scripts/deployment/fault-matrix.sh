@@ -36,7 +36,15 @@ RUN_ID="fm$$$(date +%s)"
 TENANT="fm$RUN_ID"
 PROJECT="zeus-fm-$RUN_ID"
 STATE="${STATE_DIR:-/tmp/zeus-fault-matrix-$RUN_ID}"
+# The aggregate lands where `deploy:inventory` and `deploy:evidence` read it.
+#
+# It used to go to a fresh `/tmp` directory per run, so a matrix that passed was
+# invisible to the inventory — which then reported `fault-matrix MISSING` on a
+# tree that had just run it. The per-case logs stay in the temporary directory;
+# only the document that answers "did the matrix pass" is placed.
 OUT="${OUT_DIR:-/tmp/zeus-fault-matrix-out-$RUN_ID}"
+REPORT_DIR="${REPORT_DIR:-$(pwd)/temp/deploy}"
+mkdir -p "$REPORT_DIR"
 PORTS=(8080 8081 8082 8083)
 
 CASES=(before-up after-up after-health after-acceptance after-backup)
@@ -174,7 +182,7 @@ $NODE scripts/deployment/fault-matrix-aggregate.mjs \
   --source-commit "$(git rev-parse HEAD)" \
   --dir "$OUT" \
   --cases "${CASES[@]}" \
-  --out "$OUT/fault-matrix.json"
+  --out "$REPORT_DIR/fault-matrix.json"
 
 STATUS=$?
 if [ "$STATUS" -ne 0 ]; then

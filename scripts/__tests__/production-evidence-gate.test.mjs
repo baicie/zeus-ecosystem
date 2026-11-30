@@ -59,7 +59,18 @@ function reportBody(id, overrides = {}) {
   const dimensions = ['browser-gates', 'cross-version']
   switch (id) {
     case 'unit-tests':
-      return { schema: 'zeus.ecosystem.unit-tests/v1', passed: true, failed: 0, ...overrides }
+      /* The shape `run-unit-tests.mjs` writes: a runner's record, not a claim. */
+      return {
+        schema: 'zeus.ecosystem.unit-tests/v1',
+        passed: true,
+        exitCode: 0,
+        command: 'node --test --test-reporter=tap scripts/__tests__/**/*.test.mjs',
+        total: 301,
+        passedCount: 301,
+        failedCount: 0,
+        skippedCount: 0,
+        ...overrides,
+      }
     case 'browser-gates':
     case 'cross-version':
       return {
@@ -101,6 +112,11 @@ function reportBody(id, overrides = {}) {
     case 'visual-review':
       return {
         schema: 'zeus.design-approval/v1',
+        candidateId: CANDIDATE_ID,
+        visualReportSha256: VISUAL_REPORT_SHA,
+        approvedBy: 'maintainer',
+        approvedAt: '2026-11-30T00:00:00.000Z',
+        decisionReference: 'https://example.invalid/decision',
         products: ['admin', 'ai-workbench', 'playground'].map(productId => ({
           productId,
           decision: 'APPROVED',
@@ -131,7 +147,23 @@ function writeReport(root, name, body) {
   return { path: `reports/${name}`, sha256: sha }
 }
 
+/**
+ * The bytes the approval claims to have been made against.
+ *
+ * The predicate compares this value with the file on disk instead of trusting
+ * the approval's own claim, so the fixture has to put a real report there.
+ */
+let VISUAL_REPORT_SHA = `sha256:${'0'.repeat(64)}`
+
+function writeVisualReport(root) {
+  const file = join(root, 'temp', 'visual-review', 'index.html')
+  mkdirSync(join(root, 'temp', 'visual-review'), { recursive: true })
+  writeFileSync(file, '<html>scenarios</html>\n')
+  VISUAL_REPORT_SHA = `sha256:${createHash('sha256').update('<html>scenarios</html>\n').digest('hex')}`
+}
+
 function fullEvidence(root, overrides = {}) {
+  writeVisualReport(root)
   return REQUIRED_EVIDENCE.map(required => {
     const report = writeReport(root, `${required.id}.json`, reportBody(required.id))
     return {
@@ -178,6 +210,12 @@ function bundleFor(evidence, overrides = {}) {
   }
 }
 
+/** The contract a full-stack release is checked against. */
+const CONTRACT = {
+  deploymentUnits: ['admin', 'ai', 'playground'],
+  releaseProducts: ['playground', 'admin', 'ai-host', 'ai-workbench'],
+}
+
 function planFor(overrides = {}) {
   return {
     coreRelease: { commit: CORE, version: '0.2.0-rc.8' },
@@ -193,7 +231,7 @@ describe('release evidence bundle', () => {
     try {
       const bundle = bundleFor(fullEvidence(root))
       assert.deepEqual(validateBundle(bundle).errors, [])
-      assert.deepEqual(checkBundleAgainst({ bundle, plan: planFor(), root }), [])
+      assert.deepEqual(checkBundleAgainst({ bundle, plan: planFor(), root, contract: CONTRACT }), [])
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -213,7 +251,7 @@ describe('release evidence bundle', () => {
     const root = temporaryRoot()
     try {
       const bundle = bundleFor(fullEvidence(root), { verdict: 'BLOCKED' })
-      const problems = checkBundleAgainst({ bundle, plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle, plan: planFor(), root, contract: CONTRACT })
       assert.ok(problems.some(problem => /verdict is BLOCKED/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -224,7 +262,7 @@ describe('release evidence bundle', () => {
     const root = temporaryRoot()
     try {
       const evidence = fullEvidence(root).filter(entry => entry.id !== 'fault-matrix')
-      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
       assert.ok(problems.some(problem => /no fault-matrix evidence/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -235,7 +273,7 @@ describe('release evidence bundle', () => {
     const root = temporaryRoot()
     try {
       const evidence = fullEvidence(root, { 'cross-version': { verdict: 'INCOMPLETE' } })
-      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
       assert.ok(
         problems.some(problem => /cross-version evidence says INCOMPLETE/.test(problem)),
         problems.join('; '),
@@ -256,7 +294,7 @@ describe('release evidence bundle', () => {
        * nobody has read.
        */
       writeFileSync(join(root, evidence[0].path), '{"passed":true,"extra":1}\n')
-      const problems = checkBundleAgainst({ bundle, plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle, plan: planFor(), root, contract: CONTRACT })
       assert.ok(problems.some(problem => /changed after the bundle was produced/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -268,7 +306,7 @@ describe('release evidence bundle', () => {
     try {
       const evidence = fullEvidence(root)
       rmSync(join(root, evidence[0].path))
-      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
       assert.ok(problems.some(problem => /does not exist/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -282,6 +320,7 @@ describe('release evidence bundle', () => {
         bundle: bundleFor(fullEvidence(root)),
         plan: planFor({ coreRelease: { commit: 'a'.repeat(40), version: '0.2.0-rc.5' } }),
         root,
+        contract: CONTRACT,
       })
       assert.ok(problems.some(problem => /for Core .* the plan for/.test(problem)), problems.join('; '))
     } finally {
@@ -512,7 +551,13 @@ describe('the report a bundle entry points at', () => {
     )
     try {
       const problems = checkReport({ id: 'visual-review', path: report.path, root, entry: { verdict: 'PASS' } })
-      assert.ok(problems.some(problem => /no APPROVED decision for ai-workbench, playground/.test(problem)), problems.join('; '))
+      /*
+       * The validator names each missing product separately (it reports every
+       * problem at once) and the predicate adds its own pass, so the assertion
+       * is per product rather than on a joined phrase.
+       */
+      assert.ok(problems.some(problem => /no decision for ai-workbench/.test(problem)), problems.join('; '))
+      assert.ok(problems.some(problem => /no decision for playground/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -544,7 +589,7 @@ describe('the report a bundle entry points at', () => {
       }))
       fault.sha256 = rewritten.sha256
 
-      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
       assert.ok(problems.some(problem => /did not behave as declared/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -563,7 +608,7 @@ describe('identity agreement between a bundle and its plan', () => {
       const bundle = bundleFor(fullEvidence(root), {
         candidateId: `sha256:${'8'.repeat(64)}`,
       })
-      const problems = checkBundleAgainst({ bundle, plan: planFor(), root })
+      const problems = checkBundleAgainst({ bundle, plan: planFor(), root, contract: CONTRACT })
       assert.ok(problems.some(problem => /recomputes to/.test(problem)), problems.join('; '))
     } finally {
       rmSync(root, { recursive: true, force: true })
@@ -577,6 +622,7 @@ describe('identity agreement between a bundle and its plan', () => {
         bundle: bundleFor(fullEvidence(root)),
         plan: planFor({ candidateId: CANDIDATE_ID, ecosystemCommit: 'a'.repeat(40) }),
         root,
+        contract: CONTRACT,
       })
       assert.ok(problems.some(problem => /the plan was approved on/.test(problem)), problems.join('; '))
     } finally {
@@ -591,6 +637,7 @@ describe('identity agreement between a bundle and its plan', () => {
         bundle: bundleFor(fullEvidence(root)),
         plan: planFor({ candidateId: `sha256:${'7'.repeat(64)}`, ecosystemCommit: ECO }),
         root,
+        contract: CONTRACT,
       })
       assert.ok(problems.some(problem => /the plan was approved for/.test(problem)), problems.join('; '))
     } finally {
@@ -605,8 +652,100 @@ describe('identity agreement between a bundle and its plan', () => {
         bundle: bundleFor(fullEvidence(root)),
         plan: planFor({ candidateId: CANDIDATE_ID, ecosystemCommit: ECO }),
         root,
+        contract: CONTRACT,
       })
       assert.deepEqual(problems, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('the required sets, not just the present ones', () => {
+  it('refuses data-compatibility evidence that omits a unit the contract deploys', () => {
+    /*
+     * "Every entry present passed" is satisfied by one entry. The deployment
+     * reconciles three units, and a report about two of them says nothing about
+     * the third — which is the unit whose rollback may lose data.
+     */
+    const root = temporaryRoot()
+    try {
+      const evidence = fullEvidence(root)
+      const entry = evidence.find(candidate => candidate.id === 'data-compatibility')
+      const rewritten = writeReport(
+        root,
+        'data-compatibility.json',
+        reportBody('data-compatibility', {
+          dataCompatibility: [
+            { unit: 'admin', forward: 'PASS', candidateWrite: 'PASS', backward: 'PASS' },
+            { unit: 'playground', forward: 'PASS', candidateWrite: 'PASS', backward: 'PASS' },
+          ],
+        }),
+      )
+      entry.sha256 = rewritten.sha256
+
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
+      assert.ok(
+        problems.some(problem => /no entry for it/.test(problem) && /ai/.test(problem)),
+        problems.join('; '),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a delivery report that covers one product', () => {
+    /*
+     * The single-product report with every field PASS. The bundle would
+     * authorise a deployment whose other three rollback targets nobody checked.
+     */
+    const root = temporaryRoot()
+    try {
+      const evidence = fullEvidence(root)
+      const entry = evidence.find(candidate => candidate.id === 'image-delivery')
+      const rewritten = writeReport(
+        root,
+        'image-delivery.json',
+        reportBody('image-delivery', {
+          products: [{ product: 'playground', manifestDigest: `sha256:${'3'.repeat(64)}`, pulledByDigest: true }],
+        }),
+      )
+      entry.sha256 = rewritten.sha256
+
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
+      assert.ok(
+        problems.some(problem => /release publishes admin, and the delivery report has no entry/.test(problem)),
+        problems.join('; '),
+      )
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses a data-compatibility evidence that names a unit the contract does not deploy', () => {
+    const root = temporaryRoot()
+    try {
+      const evidence = fullEvidence(root)
+      const entry = evidence.find(candidate => candidate.id === 'data-compatibility')
+      const rewritten = writeReport(
+        root,
+        'data-compatibility.json',
+        reportBody('data-compatibility', {
+          dataCompatibility: ['admin', 'ai', 'playground', 'gateway'].map(unit => ({
+            unit,
+            forward: 'PASS',
+            candidateWrite: 'PASS',
+            backward: 'PASS',
+          })),
+        }),
+      )
+      entry.sha256 = rewritten.sha256
+
+      const problems = checkBundleAgainst({ bundle: bundleFor(evidence), plan: planFor(), root, contract: CONTRACT })
+      assert.ok(
+        problems.some(problem => /unit the contract does not deploy/.test(problem)),
+        problems.join('; '),
+      )
     } finally {
       rmSync(root, { recursive: true, force: true })
     }

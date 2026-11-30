@@ -1,0 +1,399 @@
+/**
+ * The publication itself: preflight, then one product at a time, resumably.
+ *
+ * ## What changed and why
+ *
+ * The shell version had three defects, all of which only show up on the first
+ * real publication — which is exactly the one nobody can rehearse against GHCR
+ * without authorization:
+ *
+ *   1. **No `ABSENT`.** `docker manifest inspect` failing was reported as
+ *      `UNKNOWN`, so a tag that simply does not exist yet was refused. Every new
+ *      candidate tag is absent by definition, so the script could never publish
+ *      anything for the first time.
+ *   2. **The digest was a hash of formatted JSON.** The registry's digest is the
+ *      one it computed over the stored bytes; `shasum` over a re-indented copy
+ *      agrees only by luck.
+ *   3. **The dry run returned before asking the registry.** So the one thing a
+ *      dry run exists to discover — "will the first push collide with something"
+ *      — was the one thing it could not report.
+ *
+ * The shell script remains the documented entry point and does nothing but run
+ * this file; the logic lives here because it is JSON, HTTP and state, and
+ * assembling that with `printf` was the source of the third defect above.
+ *
+ * ## Resumability
+ *
+ * A publication is four independent pushes. If the fourth fails, the first
+ * three are published and their digests are real; re-running must read what the
+ * registry says and continue, not republish. The report is written after every
+ * product, atomically, so a kill in the middle leaves a true statement about
+ * what happened rather than nothing.
+ */
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+import { RELEASE_PRODUCTS, preflightRelease } from './publish-preflight.mjs'
+import { registryTagState } from './registry-tag-state.mjs'
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
+
+const REPORT = join(root, 'temp/release/image-delivery.json')
+
+function git(...args) {
+  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+}
+
+function docker(args, options = {}) {
+  return execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options }).trim()
+}
+
+function tryDocker(args) {
+  try {
+    return { ok: true, value: docker(args) }
+  } catch (error) {
+    return { ok: false, why: String(error?.stderr ?? error?.message ?? error).trim().slice(0, 300) }
+  }
+}
+
+/**
+ * Writes the report by rename.
+ *
+ * A half-written JSON file is not a report, and the next run would read it as
+ * one. `rename` within a directory is atomic on every filesystem this runs on.
+ */
+function writeReport(report) {
+  const body = `${JSON.stringify(report, null, 2)}\n`
+  const temporary = `${REPORT}.${process.pid}.partial`
+  writeFileSync(temporary, body)
+  renameSync(temporary, REPORT)
+}
+
+function sha256File(path) {
+  return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+/**
+ * The repository a product is published to.
+ *
+ * One place, derived from the product id, so a report cannot name a repository
+ * the push did not use.
+ */
+const repositoryFor = product => `ghcr.io/baicie/zeus-${product}`
+
+/**
+ * What to do with one product, decided from the registry's own answer.
+ *
+ *   ABSENT     → push it
+ *   PRESENT, same config digest as the local image → reuse, no push
+ *   PRESENT, different → refuse (a published tag is not ours to rewrite)
+ *   UNKNOWN    → refuse (the state is not known, and guessing is destructive)
+ */
+async function planProduct({ product, commit, tagSuffix }) {
+  const tag = `${repositoryFor(product)}:${tagSuffix}`
+  const localTag = `zeus-${product}:publish`
+
+  const state = await registryTagState(tag)
+
+  if (state.status === 'UNKNOWN') {
+    return { product, tag, localTag, state, action: 'REFUSE', why: state.reason }
+  }
+
+  if (state.status === 'ABSENT') {
+    return { product, tag, localTag, state, action: 'PUSH' }
+  }
+
+  /*
+   * Present. Whether that is a reuse or a conflict is decided by the config
+   * digest: the config is the image's immutable content, and a re-push of the
+   * same build produces the same one. Comparing tags would prove nothing —
+   * the tag is what we are asking about.
+   */
+  const remoteConfig = await remoteConfigDigest(tag).catch(error => ({ ok: false, why: String(error?.message ?? error) }))
+  const localConfig = tryDocker(['image', 'inspect', localTag, '--format', '{{.Id}}'])
+
+  if (!remoteConfig.ok) {
+    return {
+      product,
+      tag,
+      localTag,
+      state,
+      action: 'REFUSE',
+      why: `the tag exists but its config digest could not be read (${remoteConfig.why}); refusing to guess whether it is the same build`,
+    }
+  }
+  if (!localConfig.ok) {
+    return { product, tag, localTag, state, action: 'REFUSE', why: `the local tag ${localTag} does not exist` }
+  }
+  if (remoteConfig.digest !== localConfig.value) {
+    return {
+      product,
+      tag,
+      localTag,
+      state,
+      action: 'REFUSE',
+      why:
+        `the registry already has ${tag} with config ${remoteConfig.digest.slice(7, 19)}, ` +
+        `the local build is ${localConfig.value.slice(7, 19)}; a published tag is not overwritten`,
+      remoteConfigDigest: remoteConfig.digest,
+      localConfigDigest: localConfig.value,
+    }
+  }
+
+  return {
+    product,
+    tag,
+    localTag,
+    state,
+    action: 'REUSE',
+    why: `the registry already holds this exact build (config ${remoteConfig.digest.slice(7, 19)})`,
+    remoteConfigDigest: remoteConfig.digest,
+    localConfigDigest: localConfig.value,
+  }
+}
+
+/**
+ * The config digest behind a registry manifest, read through the daemon.
+ *
+ * `docker manifest inspect --verbose` prints the platform manifests, and for a
+ * single-platform image the config is in the manifest the registry served. The
+ * daemon is used rather than the HTTP client so the registry's own digest — not
+ * a reconstructed one — is what comes back.
+ */
+async function remoteConfigDigest(tag) {
+  const result = tryDocker(['manifest', 'inspect', '--verbose', tag])
+  if (!result.ok) throw new Error(result.why)
+
+  const parsed = JSON.parse(result.value)
+  const entries = Array.isArray(parsed) ? parsed : [parsed]
+  for (const entry of entries) {
+    const config = entry?.Descriptor?.digest ?? entry?.config?.digest
+    if (typeof config === 'string' && /^sha256:[0-9a-f]{64}$/.test(config)) {
+      return { ok: true, digest: config }
+    }
+  }
+  return { ok: false, why: 'the manifest carries no config digest' }
+}
+
+/**
+ * Pushes one image and reads back the registry's manifest digest.
+ *
+ * `docker push` succeeds for an unchanged manifest with `Layer already exists`;
+ * what matters afterwards is the `RepoDigest`, which is the registry's answer.
+ * The digest is then pulled back by digest, because a push that only half-landed
+ * still prints success.
+ */
+function pushProduct({ product, tag }) {
+  const localTag = `zeus-${product}:publish`
+  const repository = repositoryFor(product)
+
+  const tagged = tryDocker(['tag', localTag, tag])
+  if (!tagged.ok) return { ok: false, why: `docker tag failed: ${tagged.why}` }
+
+  const push = tryDocker(['push', tag])
+  if (!push.ok) return { ok: false, why: `docker push failed: ${push.why}` }
+
+  const inspect = tryDocker(['image', 'inspect', tag, '--format', '{{index .RepoDigests 0}}'])
+  if (!inspect.ok || !inspect.value.includes('@sha256:')) {
+    return { ok: false, why: 'the daemon recorded no RepoDigest after the push' }
+  }
+
+  const digest = inspect.value.slice(inspect.value.indexOf('@') + 1)
+  const pulled = tryDocker(['pull', `${repository}@${digest}`])
+  if (!pulled.ok) {
+    return { ok: false, why: `pushed, but ${repository}@${digest} cannot be pulled back: ${pulled.why}`, digest }
+  }
+
+  const config = tryDocker(['image', 'inspect', `${repository}@${digest}`, '--format', '{{.Id}}'])
+  return { ok: true, digest, configDigest: config.ok ? config.value : undefined }
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+  const value = flag => {
+    const index = args.indexOf(flag)
+    return index === -1 ? undefined : args[index + 1]
+  }
+  const confirm = value('--confirm')
+  const dryRun = args.includes('--dry-run')
+
+  if (!confirm) {
+    console.error('REFUSED: publishing needs --confirm <candidate-sha>: a push is a publication, not a build step')
+    return 2
+  }
+
+  const commit = git('rev-parse', 'HEAD')
+  if (confirm !== commit && confirm !== commit.slice(0, 12)) {
+    console.error(`REFUSED: --confirm ${confirm} does not name this tree (${commit})`)
+    return 2
+  }
+
+  const lockfileSha256 = sha256File(join(root, 'pnpm-lock.yaml'))
+  const dirty = git('status', '--porcelain', '--', 'apps', 'packages', 'infra', 'pnpm-lock.yaml')
+    .split('\n')
+    .filter(Boolean)
+
+  console.log(`source commit: ${commit}`)
+  console.log(`lockfile:      ${lockfileSha256.slice(0, 16)}…`)
+  console.log(`dry run:       ${dryRun}`)
+  console.log('')
+
+  /* ---- 1. every product, before any of them is pushed ------------------- */
+  const preflight = preflightRelease({
+    root,
+    commit,
+    lockfileSha256,
+    products: RELEASE_PRODUCTS,
+    dirtyPaths: dirty,
+  })
+
+  if (!preflight.ok) {
+    console.error('REFUSED: the release is not publishable')
+    for (const problem of preflight.problems) console.error(`  tree: ${problem}`)
+    for (const entry of preflight.products) {
+      for (const problem of entry.problems) console.error(`  ${entry.product}: ${problem}`)
+    }
+    return 2
+  }
+
+  console.log('preflight: four products match this commit, lockfile and acceptance evidence')
+
+  /* ---- 2. what the registry says, for all four, before pushing any ------ */
+  const tagSuffix = commit.slice(0, 12)
+  const plans = []
+  for (const product of RELEASE_PRODUCTS) {
+    plans.push(await planProduct({ product, commit, tagSuffix }))
+  }
+
+  /*
+   * Every refusal is reported before the first push. Publishing three products
+   * and then discovering the fourth collides leaves a registry holding half a
+   * release, which is worse than a release that was never started.
+   */
+  const refused = plans.filter(plan => plan.action === 'REFUSE')
+  for (const plan of plans) {
+    const label = plan.action === 'PUSH' ? 'would push' : plan.action === 'REUSE' ? 'reuse     ' : 'REFUSE    '
+    console.log(`  ${label} ${plan.tag}`)
+    if (plan.why) console.log(`             ${plan.why}`)
+  }
+
+  if (refused.length > 0) {
+    console.error('')
+    console.error(`REFUSED: ${refused.length} product(s) cannot be published; nothing was pushed`)
+    return 2
+  }
+
+  if (dryRun) {
+    const report = {
+      schema: 'zeus.ecosystem.image-delivery/v1',
+      sourceCommit: commit,
+      lockfileSha256,
+      confirmedAt: new Date().toISOString(),
+      dryRun: true,
+      conclusion: 'DRY_RUN',
+      products: plans.map(plan => ({
+        product: plan.product,
+        reference: repositoryFor(plan.product),
+        tag: plan.tag,
+        sourceCommit: commit,
+        lockfileSha256,
+        status: plan.action === 'PUSH' ? 'NOT_STARTED' : 'REUSED',
+        manifestDigest: plan.state.manifestDigest ?? null,
+        configDigest: preflight.products.find(entry => entry.product === plan.product)?.imageId,
+        platform: preflight.products.find(entry => entry.product === plan.product)?.platform,
+        supportedPlatforms: preflight.products.find(entry => entry.product === plan.product)?.supportedPlatforms,
+        pulledByDigest: false,
+        registryState: plan.state.status,
+        action: plan.action,
+      })),
+    }
+    writeReport(report)
+    console.log('')
+    console.log(`DRY RUN — nothing pushed. report: temp/release/image-delivery.json`)
+    return 0
+  }
+
+  /* ---- 3. publish, one product at a time, reporting after each ---------- */
+  const report = {
+    schema: 'zeus.ecosystem.image-delivery/v1',
+    sourceCommit: commit,
+    lockfileSha256,
+    confirmedAt: new Date().toISOString(),
+    dryRun: false,
+    products: [],
+  }
+
+  for (const plan of plans) {
+    const entry = {
+      product: plan.product,
+      reference: repositoryFor(plan.product),
+      tag: plan.tag,
+      sourceCommit: commit,
+      lockfileSha256,
+      platform: preflight.products.find(candidate => candidate.product === plan.product)?.platform,
+      supportedPlatforms: preflight.products.find(candidate => candidate.product === plan.product)?.supportedPlatforms,
+      registryStateBefore: plan.state.status,
+    }
+
+    if (plan.action === 'REUSE') {
+      report.products.push({
+        ...entry,
+        status: 'REUSED',
+        manifestDigest: plan.state.manifestDigest,
+        configDigest: plan.remoteConfigDigest,
+        pulledByDigest: false,
+      })
+      writeReport({ ...report, conclusion: 'INCOMPLETE' })
+      console.log(`REUSED  ${plan.tag}  ${plan.state.manifestDigest}`)
+      continue
+    }
+
+    const pushed = pushProduct(plan)
+    if (!pushed.ok) {
+      report.products.push({ ...entry, status: 'FAILED', manifestDigest: null, detail: pushed.why })
+      writeReport({ ...report, conclusion: 'INCOMPLETE' })
+      console.error(`FAILED  ${plan.tag} — ${pushed.why}`)
+      /*
+       * Stop at the first failure. Continuing would publish a product the
+       * operator has not seen a failure for, and the report already records
+       * what succeeded.
+       */
+      break
+    }
+
+    report.products.push({
+      ...entry,
+      status: 'PUSHED',
+      manifestDigest: pushed.digest,
+      configDigest: pushed.configDigest,
+      pulledByDigest: true,
+      registryStateBefore: plan.state.status,
+    })
+    writeReport({ ...report, conclusion: 'INCOMPLETE' })
+    console.log(`PUSHED  ${repositoryFor(plan.product)}@${pushed.digest}`)
+  }
+
+  const complete =
+    report.products.length === RELEASE_PRODUCTS.length &&
+    report.products.every(entry => entry.status === 'PUSHED' || entry.status === 'REUSED')
+
+  const final = { ...report, conclusion: complete ? 'PUSHED' : 'INCOMPLETE' }
+  writeReport(final)
+
+  console.log('')
+  console.log(`report: temp/release/image-delivery.json  (${final.conclusion})`)
+  if (!complete) {
+    console.log('Re-run the same command to continue: published products are reused, not republished.')
+    return 1
+  }
+  console.log('')
+  console.log('Deployments use the manifestDigest above, never the tag.')
+  return 0
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main()
+}

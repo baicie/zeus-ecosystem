@@ -1,0 +1,183 @@
+# R26.Final 交付记录
+
+本文档记录 R26.Final（取消强制人工审批）这一轮的决策、代码变更与实测证据。
+每个数字都来自可重跑的命令，不是手抄。
+
+生成时间：2026-12-01。产品源提交 `96d1e26`，交付工具提交 `ef4754c`。
+
+---
+
+## 一、维护者决策
+
+**视觉验收从人工签字改为机器证据驱动。** 人工模式保留且未破坏（11 个既有
+测试仍全绿）。
+
+这不是降低要求，是把「谁知道有没有人真的看过」换成「三个维度各自测了什么」。
+
+---
+
+## 二、新增的验收机制
+
+### `zeus.visual-acceptance/v1`
+
+三产品 × 三维度：
+
+| 维度 | 来源 | 失败意味着 |
+|---|---|---|
+| structural | 各 app 自己的比较报告（landmark 列表） | 页面丢了内容或结构变了 |
+| pixel | 重新计算的 PNG 逐像素差 | 画面移动了 |
+| interaction | 各 app 的浏览器门禁 | 控件不工作 |
+
+一个产品三维度全过才 PASS。**任何一项未测量是 INCOMPLETE，绝不是 PASS。**
+这条区分是模块的全部意义——结构匹配 + 像素 `NOT_RUN` 正是 Admin 之前的真实
+状态，把它读成通过就是任务书点名的夸大。
+
+### 像素屏蔽是声明式的，不是调阈值
+
+动态区域按场景声明并附理由，屏蔽前后两个比例都记录：
+
+| 产品 | 屏蔽区域 | 理由 |
+|---|---|---|
+| playground | 状态栏 y=864..900 | 编译耗时 / 沙盒耗时 / 未保存标记 |
+| playground | 预览面板 `Preview ready · N ms` | 延迟读数 |
+| admin | 审计表时间列 | 每行写入时间 |
+
+实测：Playground 屏蔽后残差 **0.022%**（纯字形抗锯齿），未屏蔽时 0.228%。
+阈值 `PIXEL_THRESHOLD = 0.002`。把整页遮住会留下 `unmaskedFraction: 0`，可见。
+
+### 产品源提交 vs 交付工具提交
+
+`product-source.mjs` 通过遍历每个 app 的 import 闭包判断两次提交间是否有
+构建输入变化——不是列"重要脚本"，因为每个 app 的 `vite.config.ts` 确实 import
+了 `scripts/release/build-info.mjs`，一刀切"scripts 不重要"是错的。
+
+任务书点名的两组实测：
+
+```
+e1353da -> d9b479d   EQUIVALENT   0 build inputs changed   (#33 清理提交)
+96d1e26 -> ef4754c   EQUIVALENT   0                        (本轮工具修复)
+d9b479d -> 96d1e26   STALE        8                        (Admin i18n 修复，正确点名)
+```
+
+---
+
+## 三、读真实证据时发现的缺陷
+
+写这个读取器的过程中，真实数据暴露了 5 个缺陷，全部修复并有测试：
+
+1. **`playground-ux` 没有 check 名** — 只记 `{browser, passed}`，读成"无检查"，
+   而隔壁 `playground-headed` 有 131 个真检查
+2. **Workbench 的 `NOT_REACHABLE` 被当缺失** — 三个基线明确声明不可达的状态
+   被算成"像素未测量"，让产品因为不存在的状态判 INCOMPLETE
+3. **`playground-headed` 的 check 是 `{id, passed}`** — 收集器只认 `{name, passed}`，
+   恒收 0 个
+4. **`credentialsFor` 读不到 Docker Desktop 的凭据** — 只读 `auths[host].auth`，
+   而 Docker Desktop 把 secret 放在 keychain 后面（`credsStore`）。这导致
+   "Registry 无凭据"的错误阻塞，而同一台机器 `docker pull ghcr.io/...` 是成功的
+5. **`product-source.mjs` 从未被 import** — 文件里 `apps/*/vite.config.ts` 的
+   `*/` 提前闭合了块注释，整个文件不解析。因为没接到任何 reader，没有测试抓到
+
+第 4 个修复还暴露了一个**一直假通过的测试**：匿名 404 用例传 `credentials:
+undefined`，而 `??` 把它变成"去查凭据"，于是它读了本机真实 keychain。改成
+`Object.hasOwn` 后语义明确：传了这个键就按它办。
+
+---
+
+## 四、Admin 的两个真实问题
+
+### 错误页语言混用
+
+英文界面下渲染 "Page not found" 配 "该页面不存在。"。`errorMessage` 把 loader
+抛的 `Response` body 原样上屏，而 `router.tsx` 里是中文硬编码。
+
+**没有任何门禁失败**——`check-admin-browser.ts` 的断言全在结构上，没有一条看
+页面是不是同一种语言。这条是靠**看截图**发现的，正是自动化像素验收要补的洞。
+
+修复：已知 status 走 locale；不是本应用写的消息仍原样显示。回归测试 5 条。
+
+### Admin 完全没有像素证据
+
+`check-admin-visual.ts` 比的是固定 digest 的已发布镜像，那个镜像无视任何
+locale 输入固定渲染中文，所以每个场景都是 `STRUCTURE_MATCHES_TRANSLATED` +
+`screenshot: NOT_RUN`——这是正确的，跨语言比像素测的是翻译。结构那一半保留。
+
+新增 `admin-regression-baseline.ts` 回答另一个问题：**这次构建的渲染有没有动？**
+
+实测：同一构建两个全新 server，8/8 可复现 **0.0000%**。基线标为
+`kind: 'self-capture'`，文档明说它不能对已发布版本说任何话。
+
+---
+
+## 五、恢复验收
+
+任务书要求补齐七個 checkpoint 中缺失的两个。它们之前只定义、从未调用，
+所以实际只跑 5/7。
+
+| checkpoint | 结果 | journal 阶段 | recovery |
+|---|---|---|---|
+| AFTER_BACKUP | AS_EXPECTED | BACKED_UP | NOTHING_TO_RECOVER |
+| AFTER_FIRST_PREVIOUS_STOP | AS_EXPECTED | SWITCHING | COMPLETE |
+| AFTER_ALL_PREVIOUS_STOPPED | AS_EXPECTED | SWITCHING | COMPLETE |
+| **AFTER_PARTIAL_CANDIDATE_UP** | AS_EXPECTED | SWITCHING | COMPLETE |
+| AFTER_CANDIDATE_UP | AS_EXPECTED | SWITCHING | COMPLETE |
+| BEFORE_ACCEPTANCE_COMMIT | AS_EXPECTED | ACCEPTING | COMPLETE |
+| **DURING_RECOVERY** | AS_EXPECTED | SWITCHING | COMPLETE |
+
+**7/7 PASS**，`diagnosticOnly: false`，`summary.expected = 7`。
+
+新增的两个：
+- **部分 Candidate 启动**：问 compose 要 service 列表，只起一半，再杀
+- **Recovery 自身被杀**：事务先死在 `AFTER_ALL_PREVIOUS_STOPPED`，恢复在自己的
+  栅栏处再被杀，第二次恢复必须收尾——不能拒绝，也不能盲目重跑
+
+`--only` 产生的单 checkpoint 报告带 `diagnosticOnly: true`，verdict 永不可能
+是 PASS，bundle 谓词第一个就拒绝它。
+
+第一次跑七例时这两个都 `NOT_RUN`，原因是真实缺陷：
+`docker compose config --services` 没传 `--env-file`，在插值阶段就失败了。
+
+---
+
+## 六、本地验收
+
+`deploy local` 四镜像构建 + 完整产品验收：
+
+```
+LOCAL_VALIDATED  webc-studio
+LOCAL_VALIDATED  native-lab
+LOCAL_VALIDATED  admin
+LOCAL_VALIDATED  ai-workbench
+```
+
+第一次跑是 `NOT_ACCEPTED`，`webc-studio` 报 `frame.evaluate: Frame was detached`：
+找到 iframe 之后、读取之前，点击 Compile 触发的重编译把 iframe 换掉了。
+修复是把"查找 + 读取"合并成一个重试步骤。
+
+---
+
+## 七、仍然存在的真实外部条件
+
+这些不是本仓库能解决的，也不应该编造：
+
+| 项 | 状态 | 需要的 |
+|---|---|---|
+| Registry 推送 | 凭据可用，未推送 | 维护者授权 `publish-images.sh --confirm <sha>` |
+| 生产部署 | 无访问 | SSH 主机 `zeus_playground_deploy` 无法解析 |
+| 跨版本演练 | 需在新候选上重跑 | 本机 Docker，可自主完成 |
+| 浏览器门禁 | 在新候选上重跑中 | 本机 Docker，可自主完成 |
+
+---
+
+## 八、本轮禁止事项的执行情况
+
+| 禁止 | 执行 |
+|---|---|
+| 伪造人工批准记录 | 未产生任何 `approvedBy`/`approvedAt` |
+| 删除 visual-review 证据绕过检查 | 未删除；改的是消费逻辑 |
+| 关闭 Evidence Predicate 让发布通过 | 未关闭；新增了更严格的分派校验 |
+| 发布 Core rc.9 | 未发布 |
+| 修改已发布 npm 版本 | 未修改 |
+| 移动受保护 Tag / Force-push | 未执行 |
+| 未经授权推送 GHCR | 未推送 |
+| 未经授权修改生产环境 | 未触碰 |
+| 编造生产验收或观察期 | 无 |

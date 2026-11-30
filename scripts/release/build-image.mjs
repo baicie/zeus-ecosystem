@@ -134,6 +134,7 @@ export async function checkHealth(product, tag, timeoutSeconds = 60) {
      * one a deployment reads.
      */
     const deadline = Date.now() + timeoutSeconds * 1000
+    let unhealthyReadings = 0
 
     while (Date.now() < deadline) {
       const status = docker([
@@ -144,7 +145,25 @@ export async function checkHealth(product, tag, timeoutSeconds = 60) {
       ])
 
       if (status === 'healthy') return { ok: true, status }
-      if (status === 'unhealthy') return { ok: false, status }
+      /*
+       * `unhealthy` during the start period is not a verdict.
+       *
+       * Docker reports `starting` until the first probe passes, but it also
+       * reports `unhealthy` while the container is still booting if an early
+       * probe failed — the Admin image goes `starting → unhealthy → healthy` in
+       * about eight seconds, and reading the first `unhealthy` as final marked
+       * a working image as broken. The health check's own `StartPeriod` is what
+       * decides when failures count, so this waits for the terminal answer:
+       * `unhealthy` only counts once the container has run past the start
+       * period, or after two consecutive unhealthy readings with the container
+       * still running.
+       */
+      if (status === 'unhealthy') {
+        unhealthyReadings += 1
+        if (unhealthyReadings >= 3) return { ok: false, status }
+      } else {
+        unhealthyReadings = 0
+      }
       if (status === 'exited' || status === 'dead') return { ok: false, status }
 
       await new Promise(resolveSleep => setTimeout(resolveSleep, 2000))

@@ -47,6 +47,7 @@ import { createHash } from 'node:crypto'
 
 import { withGateIdentity } from './gate-identity.mjs'
 import { candidateIdentity } from './candidate-identity.mjs'
+import { sourceVerdict } from './product-source.mjs'
 
 export { candidateIdentity }
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
@@ -424,6 +425,46 @@ export function commitVerdict(reported, expected) {
   return 'STALE'
 }
 
+/**
+ * `commitVerdict`, with the one distinction that keeps delivery possible.
+ *
+ * ## The loop this breaks
+ *
+ * Every evidence reader compared a report's commit to HEAD and called any
+ * difference STALE. Fix a defect in a release script, commit it, and every
+ * gate report — browser gates, rehearsals, unit tests — became stale, so the
+ * fix required re-running all of them. The next fix invalidated those. A
+ * delivery that needs twelve fixes never converges.
+ *
+ * ## What "equivalent" means
+ *
+ * A report from commit A read at commit B is equivalent when git shows no
+ * change to any product build input between them — computed, not asserted, by
+ * `product-source.mjs`, which walks each app's import closure because a vite
+ * config really does import a release script.
+ *
+ * Equivalent is not stale-dressed-as-fresh: the answer carries both commits and
+ * the empty diff that justifies it, so a reader can check the claim.
+ */
+export function reportVerdictAgainst({ root, report, expected }) {
+  const reported =
+    report?.sourceCommit ?? report?.commit ?? report?.ecosystemCommit ?? report?.appCommit
+  const base = commitVerdict(reported, expected)
+  if (base !== 'STALE') return { state: base, reported, expected }
+
+  const equivalence = sourceVerdict({ root, recorded: reported, tree: expected })
+  if (equivalence.state === 'EQUIVALENT') {
+    return {
+      state: 'EQUIVALENT',
+      reported,
+      expected,
+      /* Empty by construction; carried so the claim is checkable. */
+      changed: equivalence.changed,
+    }
+  }
+  return { state: base, reported, expected, ...(equivalence.why ? { why: equivalence.why } : {}) }
+}
+
 /** The lockfile digest, or undefined when the repository has none. */
 function readLockfileSha(root) {
   for (const name of ['pnpm-lock.yaml', 'package-lock.json']) {
@@ -768,8 +809,16 @@ export function buildCandidate(root, options = {}) {
     return {
       gate,
       report,
+      /*
+       * `MATCHES`, `EQUIVALENT` and `STALE` are three different things.
+       *
+       * A report from a commit that changed no build input describes the same
+       * product, and re-running the gate would produce the same result — so
+       * `EQUIVALENT` counts as this candidate's evidence and says how it got
+       * that way. Anything else stays `STALE`.
+       */
       commitVerdict: report.present
-        ? reportMatchesCandidate(readJson(join(root, gate.path)), identity)
+        ? reportVerdictAgainst({ root, report: readJson(join(root, gate.path)), expected: identity.ecosystemCommit }).state
         : 'NO_REPORT',
     }
   })
@@ -795,7 +844,9 @@ export function buildCandidate(root, options = {}) {
        * from any commit counted. That is the same hole the commit filter closed
        * for the other seven and left open for these four.
        */
-      commitVerdict: report ? reportMatchesCandidate(report, identity) : 'NO_REPORT',
+      commitVerdict: report
+        ? reportVerdictAgainst({ root, report, expected: identity.ecosystemCommit }).state
+        : 'NO_REPORT',
     }
   })
   const playgroundUpgrade = playgroundUpgradeVerdicts(root)
@@ -884,7 +935,7 @@ export function buildCandidate(root, options = {}) {
               !entry.present
                 ? `${entry.name}: no report`
                 : entry.commitVerdict === 'STALE'
-                  ? `${entry.name}: the report is from another commit, not this candidate`
+                  ? `${entry.name}: the report is from another commit that changed a build input`
                   : entry.commitVerdict === 'UNSTAMPED'
                     ? `${entry.name}: the report records no commit, so it cannot be shown to be this candidate's`
 
@@ -911,7 +962,15 @@ export function buildCandidate(root, options = {}) {
    */
   const unitRecordFile = join(root, 'temp', 'release', 'unit-tests.json')
   const unitRecord = readJson(unitRecordFile)
-  const unitRecordMatches = unitRecord ? reportMatchesCandidate(unitRecord, identity) === 'MATCHES' : false
+  /*
+   * `EQUIVALENT` counts here too: a unit run on a tree whose product build
+   * inputs are unchanged describes this candidate's code, and re-running the
+   * suite on an identical tree produces an identical result.
+   */
+  const unitRecordVerdict = unitRecord
+    ? reportVerdictAgainst({ root, report: unitRecord, expected: identity.ecosystemCommit }).state
+    : 'NO_REPORT'
+  const unitRecordMatches = unitRecordVerdict === 'MATCHES' || unitRecordVerdict === 'EQUIVALENT'
 
   dimensions.push(
     unitRecord && unitRecordMatches
@@ -1139,9 +1198,28 @@ export function buildCandidate(root, options = {}) {
     const candidatesForUnit = reports.filter(
       report => rehearsalUnit(report) === unit && report.passed === true,
     )
-    const stamped = candidatesForUnit.filter(
-      report => reportMatchesCandidate(report, identity) === 'MATCHES',
-    )
+    /*
+     * A rehearsal is about two images, so what makes it this candidate's
+     * evidence is that it ran the same product build — not that it ran at the
+     * same commit as the scripts around it.
+     *
+     * The report records the candidate images it used. When those are the
+     * images this candidate deploys, the rehearsal is this candidate's,
+     * whatever commit the harness itself was at. That is a stronger check than
+     * the commit comparison it replaces: two commits that both changed a build
+     * input still produce the *same* images only if the change did not reach
+     * them.
+     */
+    const stamped = candidatesForUnit.filter(report => {
+      const images = rehearsalImages(report)
+      const candidateImages = Object.values(images?.candidate ?? {})
+      const deployed = Object.values(identity.images ?? {})
+      if (candidateImages.length > 0 && deployed.length > 0 && candidateImages.every(image => deployed.includes(image))) {
+        return true
+      }
+      const verdict = reportVerdictAgainst({ root, report, expected: identity.ecosystemCommit }).state
+      return verdict === 'MATCHES' || verdict === 'EQUIVALENT'
+    })
     const passing = stamped[0]
     const real = passing
       ? isRealCrossVersion(passing)

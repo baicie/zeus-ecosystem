@@ -933,29 +933,42 @@ export function buildCandidate(root, options = {}) {
   )
 
   /* ---- visual -------------------------------------------------------- */
-  const visual = gateReport(root, 'apps/admin/temp/admin-visual/report.json')
-  const visualReport = readJson(join(root, 'apps/admin/temp/admin-visual/report.json'))
-  const screenshotCompared = (visualReport?.comparisons ?? []).filter(
-    entry => entry.screenshot?.verdict !== 'NOT_RUN',
-  ).length
-
-  if (!visual.present) {
-    dimensions.push(dimension('visual', 'INCOMPLETE', 'no visual report; run pnpm check:admin-visual'))
+  /*
+   * The pixel half of the visual dimension, from whichever gate measured it.
+   *
+   * This used to read `apps/admin/temp/admin-visual/report.json` alone, and
+   * that report compares this tree against a published image that renders
+   * Chinese whatever the harness sets — so its pixel half is `NOT_RUN` for
+   * eight of eight scenarios, by design, and this dimension could never read
+   * anything but INCOMPLETE. It also read `visualBaselines.approvalStatus`,
+   * which no automated path ever sets.
+   *
+   * The acceptance is the authority now. It reports, per product, how many
+   * scenarios it measured and how much the picture moved; the migration gate's
+   * structural half is still what answers "did the layout survive the move",
+   * and it is read by `design-review`'s evidence rather than here.
+   */
+  const acceptanceForVisual = readAcceptance(root)
+  if (!acceptanceForVisual) {
+    dimensions.push(
+      dimension('visual', 'INCOMPLETE', 'no automated visual acceptance; run node scripts/release/visual-acceptance.mjs'),
+    )
   } else {
-    /*
-     * A visual acceptance is not complete when the screenshots were not
-     * compared. The structural half passing while the pixel half never ran is
-     * exactly the shape that reads as green, so the aggregate says what ran:
-     * `n` of `m` scenarios compared, and whether the design was reviewed.
-     */
-    const reviewed = visualBaselines?.approvalStatus === 'APPROVED'
+    const measured = acceptanceForVisual.products.reduce((total, product) => total + (product.pixelMeasured ?? 0), 0)
+    const scenarios = acceptanceForVisual.products.reduce((total, product) => total + (product.scenarios ?? 0), 0)
+    const failing = acceptanceForVisual.products.filter(product => product.pixelVerdict === 'FAIL')
+    const unmeasured = acceptanceForVisual.products.filter(product => product.pixelVerdict !== 'PASS')
 
     dimensions.push(
       dimension(
         'visual',
-        visual.passed && reviewed ? 'PASS' : 'INCOMPLETE',
-        `${screenshotCompared}/${(visualReport?.comparisons ?? []).length} scenario(s) compared pixels; ` +
-          `design review ${reviewed ? 'approved' : 'not performed'}`,
+        failing.length > 0 ? 'BLOCKED' : unmeasured.length > 0 ? 'INCOMPLETE' : 'PASS',
+        `${measured}/${scenarios} scenario(s) compared pixels across ${acceptanceForVisual.products.length} product(s)` +
+          (failing.length > 0
+            ? `; ${failing.map(product => product.productId).join(', ')} moved`
+            : unmeasured.length > 0
+              ? `; ${unmeasured.map(product => `${product.productId} ${product.pixelVerdict}`).join(', ')}`
+              : ''),
       ),
     )
   }

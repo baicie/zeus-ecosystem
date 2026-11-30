@@ -19,7 +19,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, it } from 'node:test'
@@ -230,6 +230,59 @@ describe('unfinished transactions', () => {
 })
 
 describe('concurrent processes', () => {
+  it('an empty lock file is a write in progress, not a stale lock', () => {
+    /*
+     * The window between `open(O_EXCL)` and the write that follows it.
+     *
+     * A second process that reads the file here must be refused, not told it is
+     * stale. Reporting "stale" let both processes take the lock and produced
+     * `ACQUIRED, ACQUIRED` in CI — the exact failure this whole file is about.
+     */
+    const stateDir = stateDirectory()
+    try {
+      const file = path.join(stateDir, 'deployment.lock')
+      // Fresh and empty, as the instant after `open(O_EXCL)` leaves it.
+      writeFileSync(file, '')
+      assert.throws(() => acquireDeploymentLock(stateDir), /another process is writing the lock/)
+      assert.ok(existsSync(file), 'the lock being written was removed by the loser')
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('an empty lock file that is old is abandoned', () => {
+    /*
+     * The other half of the rule: a lock that has never been written and is not
+     * new means the writer died between the create and the write. Treating that
+     * as "in progress" would block every future deployment with no diagnosis.
+     */
+    const stateDir = stateDirectory()
+    try {
+      const file = path.join(stateDir, 'deployment.lock')
+      writeFileSync(file, '')
+      const old = new Date(Date.now() - 60 * 60 * 1000)
+      utimesSync(file, old, old)
+      const lock = acquireDeploymentLock(stateDir)
+      assert.ok(lock.token)
+      lock.release()
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
+  })
+
+  it('a lock file with unparseable content is taken over', () => {
+    const stateDir = stateDirectory()
+    try {
+      const file = path.join(stateDir, 'deployment.lock')
+      writeFileSync(file, '{"pid": 12')
+      const lock = acquireDeploymentLock(stateDir)
+      assert.ok(lock.token)
+      lock.release()
+    } finally {
+      rmSync(stateDir, { recursive: true, force: true })
+    }
+  })
+
   it('two lock holders at once: exactly one wins', async () => {
     const stateDir = stateDirectory()
     try {

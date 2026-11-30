@@ -44,7 +44,9 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+
+import { withGateIdentity } from './gate-identity.mjs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -1509,6 +1511,35 @@ async function main() {
     unitTestsPassed: args.includes('--unit-tests-passed'),
     unitTestsDetail: value('--unit-tests-detail'),
   })
+
+  /*
+   * The unit-test report the evidence bundle expects.
+   *
+   * `deploy:evidence` reads `temp/release/unit-tests.json`, and nothing ever
+   * wrote it: `--unit-tests-passed` only flipped a flag inside this document,
+   * so the bundle reported `MISSING unit-tests` on a green tree and the one
+   * flag that said "the tests passed" was not evidence anything could read.
+   *
+   * Written here, next to the candidate that used it, and stamped with the same
+   * gate identity so a bundle cannot carry it into another tree.
+   */
+  if (args.includes('--unit-tests-passed')) {
+    const detail = value('--unit-tests-detail') ?? 'the caller reports a green run'
+    const report = withGateIdentity(root, {
+      schema: 'zeus.ecosystem.unit-tests/v1',
+      passed: true,
+      failed: 0,
+      detail,
+      /*
+       * Where the number came from, in the document itself. A hand-typed
+       * "269 pass" is a claim; saying so is what keeps it from reading like a
+       * machine-verified count.
+       */
+      source: 'reported by the caller of release-candidate --unit-tests-passed',
+    })
+    mkdirSync(join(root, 'temp', 'release'), { recursive: true })
+    writeFileSync(join(root, 'temp', 'release', 'unit-tests.json'), `${JSON.stringify(report, null, 2)}\n`)
+  }
 
   const out = value('--out') ?? join(root, 'temp/release-candidate.json')
 

@@ -1035,7 +1035,18 @@ async function stageInventory(values) {
     }
     const report = readJson(file)
     const verdict = reportVerdict(report, source)
-    const reportCommit = typeof report?.sourceCommit === 'string' ? report.sourceCommit : undefined
+    /*
+     * The candidate document spells it `commit`; the gate reports spell it
+     * `sourceCommit`. Reading only the second marked every candidate-backed
+     * dimension UNSTAMPED — a reader that could not see the field it was
+     * looking for, reported as "the report has no identity".
+     */
+    const reportCommit =
+      typeof report?.sourceCommit === 'string'
+        ? report.sourceCommit
+        : typeof report?.commit === 'string'
+          ? report.commit
+          : undefined
     const problems = checkReport({
       id: source.id,
       path: relative(root, file),

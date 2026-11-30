@@ -1524,6 +1524,29 @@ async function main() {
    * gate identity so a bundle cannot carry it into another tree.
    */
   if (args.includes('--unit-tests-passed')) {
+    /*
+     * Never over a machine record.
+     *
+     * `run-unit-tests.mjs` writes the same path from a real run, with the exit
+     * code and the counts the runner printed. Overwriting that with a caller
+     * declaration would silently downgrade the strongest unit-test evidence in
+     * the tree to the weakest — and the downgrade would be invisible, because
+     * both files are called the same thing.
+     */
+    const existing = join(root, 'temp', 'release', 'unit-tests.json')
+    const prior = (() => {
+      try {
+        return JSON.parse(readFileSync(existing, 'utf8'))
+      } catch {
+        return undefined
+      }
+    })()
+    if (prior && typeof prior.exitCode === 'number') {
+      console.log(
+        `unit-tests: keeping the machine record at temp/release/unit-tests.json ` +
+          `(${prior.passedCount}/${prior.total}, exit ${prior.exitCode}); --unit-tests-passed does not overwrite it`,
+      )
+    } else {
     const detail = value('--unit-tests-detail') ?? 'the caller reports a green run'
     const report = withGateIdentity(root, {
       schema: 'zeus.ecosystem.unit-tests/v1',
@@ -1539,6 +1562,7 @@ async function main() {
     })
     mkdirSync(join(root, 'temp', 'release'), { recursive: true })
     writeFileSync(join(root, 'temp', 'release', 'unit-tests.json'), `${JSON.stringify(report, null, 2)}\n`)
+    }
   }
 
   const out = value('--out') ?? join(root, 'temp/release-candidate.json')

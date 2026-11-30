@@ -30,6 +30,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { candidateIdentity } from '../release/release-candidate.mjs'
+import { APPROVAL_PRODUCTS, validateApproval } from '../release/design-approval.mjs'
 
 export const BUNDLE_SCHEMA = 'zeus.release-evidence/v1'
 
@@ -230,8 +231,43 @@ const REPORT_PREDICATES = {
     if (report?.passed !== true && report?.verdict !== 'PASS') {
       return [`the unit-test report does not record a pass (passed=${JSON.stringify(report?.passed)}, verdict=${JSON.stringify(report?.verdict)})`]
     }
-    const failed = Number(report?.failed ?? 0)
-    return failed === 0 ? [] : [`the unit-test report records ${failed} failing test(s)`]
+
+    const failed = Number(report?.failedCount ?? report?.failed ?? 0)
+    if (failed !== 0) return [`the unit-test report records ${failed} failing test(s)`]
+
+    /*
+     * A run, not a statement.
+     *
+     * `release-candidate --unit-tests-passed` writes a report whose counts come
+     * from whoever typed the flag, and that is useful for a local aggregate —
+     * "the caller says the suite is green" — but it is a claim, not a record.
+     * A production deployment rests on a runner's exit code, so the fields only
+     * a runner can produce are required here: an exit code, the command, and
+     * the totals the runner printed.
+     *
+     * The distinction is enforced rather than described: a report without
+     * `exitCode` is refused with a sentence naming the command that produces
+     * one.
+     */
+    if (report?.source?.includes('reported by the caller')) {
+      return [
+        'the unit-test report is a caller declaration, not a machine record; ' +
+          'run `node scripts/release/run-unit-tests.mjs` so the counts come from the runner and carry its exit code',
+      ]
+    }
+    if (typeof report?.exitCode !== 'number') {
+      return ['the unit-test report carries no exit code, so it does not record a run']
+    }
+    if (report.exitCode !== 0) {
+      return [`the unit-test run exited ${report.exitCode}`]
+    }
+    if (typeof report?.total !== 'number' || typeof report?.passedCount !== 'number') {
+      return ['the unit-test report carries no totals; a runner that printed no summary did not run']
+    }
+    if (report.passedCount !== report.total) {
+      return [`the unit-test report says ${report.passedCount} of ${report.total} passed`]
+    }
+    return []
   },
 
   'browser-gates': ({ report, required }) => {
@@ -246,10 +282,11 @@ const REPORT_PREDICATES = {
     return dimension.verdict === 'PASS' ? [] : [`the release candidate's ${required} dimension says ${dimension.verdict}`]
   },
 
-  'data-compatibility': ({ report, required }) => {
+  'data-compatibility': ({ report, required, context }) => {
     const dimension = (report?.dimensions ?? []).find(entry => entry.name === required)
     if (!dimension) return [`the release candidate has no ${required} dimension`]
     const problems = dimension.verdict === 'PASS' ? [] : [`the release candidate's ${required} dimension says ${dimension.verdict}`]
+
     /*
      * Every unit, not the dimension alone. A pass with a unit missing from the
      * structured detail is the aggregation defect this dimension was rebuilt
@@ -261,13 +298,35 @@ const REPORT_PREDICATES = {
       problems.push('the release candidate has no per-unit data-compatibility detail')
       return problems
     }
+
+    /*
+     * The required set comes from the contract, not from the report.
+     *
+     * "Every unit present in the report passed" is satisfied by a report that
+     * names one unit and passes it. The question a release asks is the other
+     * one: does the evidence cover the units the deployment will reconcile? A
+     * full-stack transaction touches three, so three must be present and
+     * passing, and a fourth is a report about something this contract does not
+     * deploy.
+     */
+    const requiredUnits = context?.deploymentUnits ?? []
+    const seen = new Set()
     for (const unit of units) {
+      if (seen.has(unit.unit)) problems.push(`the ${unit.unit} unit appears more than once`)
+      seen.add(unit.unit)
+      if (requiredUnits.length > 0 && !requiredUnits.includes(unit.unit)) {
+        problems.push(`the report names a unit the contract does not deploy: ${JSON.stringify(unit.unit)}`)
+      }
       if (unit.forward !== 'PASS' || unit.candidateWrite !== 'PASS' || unit.backward !== 'PASS') {
         problems.push(
           `the ${unit.unit} unit is forward=${unit.forward} candidateWrite=${unit.candidateWrite} backward=${unit.backward}`,
         )
       }
     }
+    for (const unit of requiredUnits) {
+      if (!seen.has(unit)) problems.push(`the contract deploys ${unit}, and the data-compatibility evidence has no entry for it`)
+    }
+
     return problems
   },
 
@@ -287,26 +346,94 @@ const REPORT_PREDICATES = {
     return []
   },
 
-  'visual-review': ({ report }) => {
-    /*
-     * An approval, not a verdict document. The brief is explicit that a person
-     * approves and no tool produces `APPROVED` on its own, so this predicate
-     * asks only that the record exists and covers all three products with a
-     * decision — the candidate binding is checked by `approvalApplies` where
-     * the candidate id is known.
-     */
+  'visual-review': ({ report, context }) => {
     if (!report || typeof report !== 'object') return ['the visual approval is not an object']
-    const products = report.products ?? []
-    const missing = ['admin', 'ai-workbench', 'playground'].filter(
-      product => !products.some(entry => entry.productId === product && entry.decision === 'APPROVED'),
-    )
-    return missing.length > 0 ? [`the visual approval has no APPROVED decision for ${missing.join(', ')}`] : []
+
+    /*
+     * The approval's own validator, not a re-implementation of it.
+     *
+     * A hand-written check here would accept a document whose `products` happen
+     * to look right while its schema, candidate binding or timestamp is wrong,
+     * and the two validators would then disagree about what a valid approval is.
+     */
+    const { errors } = validateApproval(report)
+    const problems = [...errors]
+
+    const products = Array.isArray(report.products) ? report.products : []
+    const seen = new Set()
+    for (const entry of products) {
+      if (!entry || typeof entry !== 'object') continue
+      if (seen.has(entry.productId)) problems.push(`${entry.productId} appears more than once`)
+      seen.add(entry.productId)
+      if (entry.decision === 'REJECTED') {
+        problems.push(`${entry.productId} was rejected: ${entry.decisionReference ?? 'no reason recorded'}`)
+      } else if (entry.decision !== 'APPROVED') {
+        problems.push(`${entry.productId} is ${JSON.stringify(entry.decision)}, not APPROVED`)
+      }
+    }
+    for (const product of APPROVAL_PRODUCTS) {
+      if (!seen.has(product)) problems.push(`no decision for ${product}`)
+    }
+
+    /*
+     * The candidate binding, when this reader knows what the candidate is.
+     *
+     * Two ways an approval stops applying and they are different facts: a
+     * different candidate (the tree or the images moved) and a different visual
+     * report (the screenshots changed even though the tree did not). Both are
+     * checked here rather than left to the caller, because an approval that
+     * names last week's candidate is the "required evidence with old identity"
+     * failure the bundle exists to refuse.
+     */
+    if (context?.candidateId && report.candidateId !== context.candidateId) {
+      problems.push(
+        `the approval is for candidate ${String(report.candidateId).slice(0, 19)}…, ` +
+          `this bundle is for ${context.candidateId.slice(0, 19)}…`,
+      )
+    }
+    if (context?.visualReportSha256 && report.visualReportSha256 !== context.visualReportSha256) {
+      problems.push(
+        'the approval was made against different visual report bytes than the report on disk',
+      )
+    }
+
+    /*
+     * An approval with no report to look at is a signature on nothing. The
+     * scenarios the approval claims to cover are in `index.html`; if that file
+     * is absent the approval describes evidence that no longer exists.
+     */
+    if (context?.root && !fs.existsSync(path.join(context.root, 'temp', 'visual-review', 'index.html'))) {
+      problems.push('there is no temp/visual-review/index.html for this approval to be about')
+    }
+
+    return problems
   },
 
-  'image-delivery': ({ report }) => {
+  'image-delivery': ({ report, context }) => {
     const products = report?.products ?? []
     if (!Array.isArray(products) || products.length === 0) return ['the delivery report names no products']
     const problems = []
+
+    /*
+     * Four products, not "the ones it happens to name".
+     *
+     * A report with one product and every field PASS is a report about one
+     * image. The deployment it authorises reconciles four, and the three it is
+     * silent about are the ones whose rollback target nobody checked.
+     */
+    const required = context?.releaseProducts ?? []
+    const seen = new Set()
+    for (const product of products) {
+      if (seen.has(product?.product)) problems.push(`${product?.product} appears more than once in the delivery report`)
+      seen.add(product?.product)
+      if (required.length > 0 && !required.includes(product?.product)) {
+        problems.push(`the delivery report names a product the release does not publish: ${JSON.stringify(product?.product)}`)
+      }
+    }
+    for (const product of required) {
+      if (!seen.has(product)) problems.push(`the release publishes ${product}, and the delivery report has no entry for it`)
+    }
+
     for (const product of products) {
       /*
        * The registry's answer, not the daemon's. A delivery record carrying a
@@ -332,7 +459,7 @@ const REPORT_PREDICATES = {
  * Export for the tests: a predicate that can only be exercised by deploying is
  * a predicate nobody has exercised.
  */
-export function checkReport({ id, path: reportPath, root, entry }) {
+export function checkReport({ id, path: reportPath, root, entry, context }) {
   const resolved = resolveEvidencePath(root, reportPath)
   if (resolved.problem) return [resolved.problem]
 
@@ -346,7 +473,7 @@ export function checkReport({ id, path: reportPath, root, entry }) {
   const predicate = REPORT_PREDICATES[id]
   if (!predicate) return [`there is no predicate for evidence id ${JSON.stringify(id)}`]
 
-  const problems = predicate({ report, required: id, entry, root })
+  const problems = predicate({ report, required: id, entry, root, context })
 
   /*
    * The bundle's declared verdict must agree with what the report says. This
@@ -369,8 +496,25 @@ export function checkReport({ id, path: reportPath, root, entry }) {
  * changed since the bundle was written is refused, because the bundle no longer
  * describes what that report says.
  */
-export function checkBundleAgainst({ bundle, plan, root }) {
+export function checkBundleAgainst({ bundle, plan, root, contract }) {
   const problems = []
+
+  /*
+   * The unit and product sets, from the contract when the caller supplies one.
+   *
+   * `plan.services` is the other source: a plan that names four services says
+   * which four. Reading them here rather than inside each predicate keeps one
+   * answer to "what must be covered" instead of two that can drift.
+   */
+  const deploymentUnits = Array.isArray(contract?.deploymentUnits) && contract.deploymentUnits.length > 0
+    ? contract.deploymentUnits
+    : []
+  const releaseProducts =
+    Array.isArray(contract?.releaseProducts) && contract.releaseProducts.length > 0
+      ? contract.releaseProducts
+      : Array.isArray(plan?.services) && plan.services.length > 0
+        ? plan.services.map(service => service.productId)
+        : []
 
   const { errors } = validateBundle(bundle)
   problems.push(...errors)
@@ -503,7 +647,33 @@ export function checkBundleAgainst({ bundle, plan, root }) {
        * bundle was produced, and says nothing about whether the report passed,
        * or whether it is about this candidate.
        */
-      problems.push(...checkReport({ id: required.id, path: entry.path, root, entry }))
+      problems.push(
+        ...checkReport({
+          id: required.id,
+          path: entry.path,
+          root,
+          entry,
+          context: {
+            root,
+            candidateId: bundle?.candidateId,
+            /*
+             * The sets this release must cover, from the contract — read once
+             * in `checkBundleAgainst` and handed to every predicate, so a
+             * predicate does not decide for itself what "complete" means.
+             */
+            deploymentUnits,
+            releaseProducts,
+            /*
+             * The report the approval has to be about, read here so the
+             * predicate compares bytes rather than trusting the approval's own
+             * claim about which report it saw.
+             */
+            visualReportSha256: fs.existsSync(path.join(root, 'temp', 'visual-review', 'index.html'))
+              ? sha256OfFile(path.join(root, 'temp', 'visual-review', 'index.html'))
+              : undefined,
+          },
+        }),
+      )
     }
   }
 

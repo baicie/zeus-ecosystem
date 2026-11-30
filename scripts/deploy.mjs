@@ -1266,11 +1266,22 @@ async function stageEvidence(values) {
       continue
     }
     const report = readJson(file)
+    /*
+     * The visual approval is read by its own rules.
+     *
+     * `reportVerdict` looks for `verdict`/`passed`/`conclusion`; an approval has
+     * none of them, because its shape is `products[].decision` — what a person
+     * writes. Passing it through the generic reader is what made a valid
+     * three-product approval come out `UNKNOWN`.
+     */
     evidence.push({
       id: source.id,
       kind: source.kind,
       path: relative(root, file),
-      verdict: reportVerdict(report, source),
+      verdict:
+        source.id === 'visual-review'
+          ? approvalVerdict({ approval: report, candidateId: identity.candidateId, root })
+          : reportVerdict(report, source),
     })
   }
 
@@ -1342,6 +1353,45 @@ async function stageEvidence(values) {
   }
   if (bundle.verdict !== 'PASS') process.exitCode = 1
   return bundle
+}
+
+/**
+ * The design approval's verdict, which is not a `verdict` field.
+ *
+ * An approval records `products[].decision`, because that is the shape a person
+ * writes: one decision per product, with the differences they accepted. The
+ * generic reader below knows `passed`, `decision`, `verdict` and `conclusion`,
+ * so a perfectly valid three-product APPROVED file came back `UNKNOWN` and the
+ * evidence step refused it — a reader that could not see the evidence it was
+ * handed, and one that would have been "fixed" by asking the maintainer to add
+ * a redundant `"verdict": "PASS"` to their approval.
+ *
+ * The four states are the ones a release needs to tell apart:
+ *
+ *   PASS      every product approved, record valid, bound to *this* candidate
+ *   STALE     valid approval, but for another candidate or other report bytes
+ *   REJECTED  a product was explicitly refused
+ *   FAIL      structurally invalid, or no approval at all is BLOCKED below
+ */
+function approvalVerdict({ approval, candidateId, root }) {
+  if (!approval) return 'BLOCKED'
+
+  const { errors } = validateApproval(approval)
+  if (errors.length > 0) return 'FAIL'
+
+  const rejected = (approval.products ?? []).filter(entry => entry.decision === 'REJECTED')
+  if (rejected.length > 0) return 'REJECTED'
+
+  const reportFile = join(root, 'temp', 'visual-review', 'index.html')
+  if (!existsSync(reportFile)) return 'FAIL'
+
+  const applies = approvalApplies({
+    approval,
+    candidateId,
+    visualReportSha256: sha256OfFile(reportFile),
+  })
+
+  return applies.applies ? 'PASS' : 'STALE'
 }
 
 /** The verdict a report records, under whichever name it uses. */

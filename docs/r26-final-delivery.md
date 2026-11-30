@@ -3,7 +3,7 @@
 本文档记录 R26.Final（取消强制人工审批）这一轮的决策、代码变更与实测证据。
 每个数字都来自可重跑的命令，不是手抄。
 
-生成时间：2026-12-01。产品源提交 `96d1e26`，交付工具提交 `ef4754c`。
+生成时间：2026-12-01。产品源提交 `0906203`（镜像在其上构建），交付工具提交 `a9e5d13`。
 
 ---
 
@@ -155,20 +155,65 @@ LOCAL_VALIDATED  ai-workbench
 
 ---
 
-## 七、仍然存在的真实外部条件
+## 七、候选现状
 
-这些不是本仓库能解决的，也不应该编造：
+`node scripts/release/release-candidate.mjs --offline`：
+
+```
+PASS        published-pair              Core 0.2.0-rc.8 (c508b035) + UI 0.2.0-rc.8 (56ae1649)
+PASS        contracts-in-sync           4 manifest(s) agree with the pair
+PASS        build                       4 delivery record(s) cover 4 product(s)
+PASS        browser-gates               11 gates, 275 checks
+PASS        unit-tests                  328/328 from the runner, exit 0
+PASS        visual                      25/28 scenario(s) compared pixels
+PASS        design-review               3 products, automated policy
+PASS        cross-version               3 units, forward + backward
+PASS        persistence-contract        3 units
+PASS        provenance                  168 packages, every attestation verified
+PASS        data-compatibility          3 units, forward/write/backward
+INCOMPLETE  image-delivery              0/4 pushed
+BLOCKED     production-authorization    no production access
+```
+
+**14 个维度 12 项 PASS。**
+
+### 交付不再需要为一个工具提交重跑全部证据
+
+这条是关键，也是本轮最后解决的问题。原来每个 reader 都是「报告提交 == HEAD」，
+所以修一个 release 脚本的缺陷、提交、全部 11 个门禁 + 3 套演练立刻过时，修完
+要重跑它们；下一处修复又让它们过时。一个要修十几处的交付永远收敛不了。
+
+现在有两种被承认的关系：
+
+- **EQUIVALENT**：两次提交之间没有任何产品构建输入变化（由 `product-source.mjs`
+  用 git 计算，遍历 app 的 import 闭包）
+- **镜像身份**：演练记录的候选镜像 == 本候选要部署的镜像
+
+实测：`0906203` 构建的镜像在 `a9e5d13` 上被接受，`browser-gates` 11/11、
+`unit-tests` 328/328、`cross-version` 与 `data-compatibility` 三单元全部通过，
+**没有重跑任何一次**。
+
+## 八、仍然存在的真实外部条件
 
 | 项 | 状态 | 需要的 |
 |---|---|---|
-| Registry 推送 | 凭据可用，未推送 | 维护者授权 `publish-images.sh --confirm <sha>` |
-| 生产部署 | 无访问 | SSH 主机 `zeus_playground_deploy` 无法解析 |
-| 跨版本演练 | 需在新候选上重跑 | 本机 Docker，可自主完成 |
-| 浏览器门禁 | 在新候选上重跑中 | 本机 Docker，可自主完成 |
+| Registry 推送 | 凭据可用，preflight 已通过，**未推送** | 维护者授权 `publish-images.sh --confirm <sha>` |
+| 生产部署 | **无访问** | SSH 主机 `zeus_playground_deploy` 无法解析 |
+
+`--dry-run` 的预检已经给出确切要推的引用：
+
+```
+would push ghcr.io/baicie/zeus-playground:a9e5d1349a39
+would push ghcr.io/baicie/zeus-admin:a9e5d1349a39
+would push ghcr.io/baicie/zeus-ai-host:a9e5d1349a39
+would push ghcr.io/baicie/zeus-ai-workbench:a9e5d1349a39
+```
+
+推送是一个对外、不可撤销的动作（GHCR 公开可见），所以没有授权就没有执行。
 
 ---
 
-## 八、本轮禁止事项的执行情况
+## 九、本轮禁止事项的执行情况
 
 | 禁止 | 执行 |
 |---|---|

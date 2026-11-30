@@ -328,7 +328,7 @@ async function startAndKill({ caseSpec, tenant, stateDir, outDir }) {
  * replaced by `after`, and the recovery is started the same way a deployment
  * is: spawned with the environment that enables the barrier.
  */
-async function startAndKillRecovery({ caseSpec, stateDir, outDir }) {
+async function startAndKillRecovery({ caseSpec, tenant, stateDir, outDir }) {
   const checkpointDir = join(outDir, 'recovery-checkpoints')
   mkdirSync(checkpointDir, { recursive: true })
 
@@ -375,7 +375,7 @@ async function startAndKillRecovery({ caseSpec, stateDir, outDir }) {
     return { reached: false, killed: false, output: output.slice(-2500) }
   }
 
-  const atCheckpoint = snapshot(caseSpec.__tenant)
+  const atCheckpoint = snapshot(tenant)
   child.kill('SIGKILL')
   const killed = await new Promise(done => {
     const timer = setTimeout(() => done(false), 10_000)
@@ -503,8 +503,7 @@ async function main() {
      */
     let interruptedRecovery
     if (caseSpec.killsRecovery) {
-      caseSpec.__tenant = tenant
-      interruptedRecovery = await startAndKillRecovery({ caseSpec, stateDir, outDir })
+      interruptedRecovery = await startAndKillRecovery({ caseSpec, tenant, stateDir, outDir })
       if (!interruptedRecovery.reached || !interruptedRecovery.killed) {
         cases.push({
           checkpoint: caseSpec.checkpoint,

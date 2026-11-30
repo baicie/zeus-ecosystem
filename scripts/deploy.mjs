@@ -920,6 +920,22 @@ async function stageLocal(values) {
     tenant: values.tenant ?? 'stage1-local-acceptance',
   })
 
+  /*
+   * The image archives are machinery, and they are 200 MB per run.
+   *
+   * The transaction loads from them rather than from tags, which is right — a
+   * tag can move between capture and `compose up`. Once the simulation has
+   * finished, though, the archives describe images that are still on the
+   * daemon, and keeping them grew `temp/deploy` by 200 MB per `deploy local`.
+   * `--keep` says a run is being inspected, so it keeps them too.
+   */
+  if (values.keep !== true) {
+    for (const product of PRODUCT_ORDER) {
+      const archive = join(out, 'simulate', `image-${product}.tar`)
+      if (existsSync(archive)) rmSync(archive, { force: true })
+    }
+  }
+
   const report = {
     schema: 'zeus.ecosystem.local-deployment/v1',
     builtAt: new Date().toISOString(),

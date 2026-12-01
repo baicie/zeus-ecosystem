@@ -120,6 +120,12 @@ import {
 import { candidateIdentity } from './release/release-candidate.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
 import { checkPlanUnit, readTopology } from './deployment/production-topology.mjs'
+import {
+  captureSnapshot,
+  snapshotIsReplayable,
+  writeSnapshot,
+} from './deployment/previous-snapshot.mjs'
+import { inspectProductionContainers } from './deployment/production-containers.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -2057,11 +2063,51 @@ async function stageProduction(values) {
         'a deployment executes a reviewed plan, not an edited command line',
     )
   }
-  if (disagreements.length > 0) {
-    return fail(
-      `the images do not match the approved plan: ${disagreements.join('; ')}; ` +
-        'a deployment executes a reviewed plan, not an edited command line',
-    )
+
+  /*
+   * ## A legacy adoption snapshots the topology before it replaces it
+   *
+   * The three production projects were created by workflows this repository no
+   * longer has. A deployment that fails needs to put back what was there — and
+   * what was there is a compose file with its own environment sources and
+   * networks, not the images it named.
+   *
+   * The snapshot is taken here, before the transaction starts, so a process
+   * killed during the transaction still leaves it on disk. It is validated
+   * before the deployment proceeds: a snapshot that cannot be replayed is the
+   * same as no rollback target, and discovering that during a failure is
+   * discovering it too late.
+   */
+  let previousSnapshot
+  if (productionUnit !== 'full-stack' && topology.units[productionUnit]?.legacyAdoption === true) {
+    const unit = topology.units[productionUnit]
+    const stateDirectory = resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state'))
+    const snapshotDirectory = join(stateDirectory, 'previous', productionUnit)
+
+    console.log(`capturing the previous ${productionUnit} topology…`)
+    const captured = captureSnapshot({
+      unit: productionUnit,
+      topologyUnit: unit,
+      layoutSha256: values['layout-sha256'],
+      containers: inspectProductionContainers({ unit, products: plannedProducts }),
+    })
+
+    if (!captured.ok) {
+      return fail(`cannot adopt ${productionUnit}: ${captured.problems.join('; ')}`)
+    }
+
+    const written = writeSnapshot({ snapshot: captured.snapshot, directory: snapshotDirectory })
+    const replayable = snapshotIsReplayable({ snapshot: captured.snapshot })
+
+    if (!replayable.replayable) {
+      return fail(
+        `the snapshot of ${productionUnit} cannot be replayed, so this deployment has no rollback: ` +
+          replayable.problems.join('; '),
+      )
+    }
+
+    previousSnapshot = { ...captured.snapshot, composeSnapshotPath: written.composePath }
+    console.log(`  snapshot: ${written.recordPath}`)
   }
 
   const report = await runDeploymentTransaction({
@@ -2070,13 +2116,28 @@ async function stageProduction(values) {
     uiCommit: pair.uiCommit,
     tenant: values.tenant ?? 'production-acceptance',
     images: toTransactionImages(images),
-    composeFile: resolve(values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml')),
+    /*
+     * The template the plan's unit chose, not a hardcoded default.
+     *
+     * `host-validation/compose.yml` declares four services; production runs
+     * three projects. Deploying through the four-service file reconciles
+     * containers in the other projects, which is the failure the unit boundary
+     * exists to prevent.
+     */
+    composeFile,
     layoutFile: resolve(values.layout),
     expectedCurrentImages: approvedPlan.expectedCurrentImages,
+    ...(previousSnapshot ? { previousSnapshot } : {}),
     layoutSha256: values['layout-sha256'],
     envFile: resolve(values['env-file']),
     stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
-    projectName: values.project ?? 'zeus-host-validation',
+    /*
+     * The compose project the unit owns. Docker keys containers and networks
+     * on it, so guessing one produces a second stack beside the running one.
+     */
+    projectName:
+      values.project ??
+      (productionUnit === 'full-stack' ? 'zeus-host-validation' : topology.units[productionUnit].composeProject),
     artifactDir: out,
     acceptEmail: values.email,
     acceptPassword: values.password,

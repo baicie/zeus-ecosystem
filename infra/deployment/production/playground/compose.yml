@@ -33,6 +33,16 @@ services:
       - '127.0.0.1:${ZEUS_PLAYGROUND_HOST_PORT:-18080}:80'
       - '127.0.0.1:${ZEUS_PLAYGROUND_SANDBOX_PORT:-18081}:81'
     read_only: true
+    environment:
+      # The two origins the image's configuration depends on. Both are origins,
+      # not bare hosts: a CSP source expression without a scheme matches nothing.
+      #
+      # They are passed explicitly rather than left to the image's defaults. The
+      # defaults are a snapshot of what production looked like when the image
+      # was built, and a deployment that silently inherited a stale default is
+      # indistinguishable from one that chose it.
+      ZEUS_SANDBOX_ORIGIN: ${ZEUS_PLAYGROUND_SANDBOX_ORIGIN:-https://panel.moonbyte.top:8443}
+      ZEUS_PLAYGROUND_HOST_ORIGIN: ${ZEUS_PLAYGROUND_HOST_ORIGIN:-https://playground.moonbyte.top:8443}
     # ## No config volume here, and that is deliberate
     #
     # Two image generations need opposite things at `/etc/nginx/conf.d`.

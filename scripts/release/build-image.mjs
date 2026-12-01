@@ -492,9 +492,28 @@ export async function buildProduct(options) {
     return ['--build-arg', `${name}=${value}`]
   })
 
+  /*
+   * The target platform, or the build host's own.
+   *
+   * ## Why this is an input rather than a property of the tree
+   *
+   * A deployment runs one architecture on one host (`assertOnePlatform`
+   * enforces it), and which one that is belongs to the host, not to the
+   * source. Building on an Apple-silicon machine produces arm64 images by
+   * default, and those do not start on the amd64 servers this project deploys
+   * to — the failure is `exec format error` at container start, long after the
+   * push reported success.
+   *
+   * `ZEUS_BUILD_PLATFORM=linux/amd64` builds for a host that is not this one,
+   * through the builder's emulation. It is slower, and it is the only way to
+   * produce the artefact a remote host needs from here.
+   */
+  const platform = process.env.ZEUS_BUILD_PLATFORM?.trim()
+
   docker(
     [
       'build',
+      ...(platform ? ['--platform', platform] : []),
       '-f',
       product.dockerfile,
       '-t',

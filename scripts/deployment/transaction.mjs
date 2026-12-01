@@ -563,7 +563,7 @@ function runtimeImage(image) {
     // tag@manifest-digest reference is not available for an unpushed image.
     return image.imageDigest;
 }
-export function readProductionSecrets(file) {
+export function readProductionSecrets(file, options = {}) {
     if (!file)
         throw new Error('production secrets file is required');
     if (!path.isAbsolute(file)) {
@@ -600,11 +600,23 @@ export function readProductionSecrets(file) {
         }
         values[key] = value;
     }
-    for (const key of [
-        'ZEUS_ADMIN_EMAIL',
-        'ZEUS_ADMIN_PASSWORD',
-        'ZEUS_ADMIN_VIEWER_PASSWORD',
-    ]) {
+    /*
+     * ## Which variables are required depends on the unit
+     *
+     * These three were required unconditionally, so a Playground deployment —
+     * a static host and a sandbox, with no login and no database — could not
+     * start without Admin credentials it would never read. A check that refuses
+     * the least risky unit for a reason that does not apply to it pushes
+     * operators toward the units that do take credentials.
+     *
+     * `requiredSecrets` names what the caller's unit needs; the file is still
+     * parsed the same way, and a duplicated or unreadable file is still an
+     * error regardless of which keys are required.
+     */
+    const required = Array.isArray(options?.requiredSecrets)
+        ? options.requiredSecrets
+        : ['ZEUS_ADMIN_EMAIL', 'ZEUS_ADMIN_PASSWORD', 'ZEUS_ADMIN_VIEWER_PASSWORD'];
+    for (const key of required) {
         if (!values[key]) {
             throw new Error(`production secrets file is missing ${key}`);
         }

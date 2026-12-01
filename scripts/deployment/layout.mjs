@@ -302,7 +302,23 @@ export function readLayout(file) {
  */
 export function createOnlineManifest(input) {
     const errors = [];
-    const products = PRODUCT_NAMES.map(product => {
+    /*
+     * ## The manifest describes the products this deployment runs
+     *
+     * It walked a fixed list of four. A unit deploys one or two of them, so the
+     * three it does not run were reported as "candidate is missing the admin
+     * image" — a refusal about an image this deployment never resolved and does
+     * not need.
+     *
+     * `products` narrows the list when the caller knows its unit; absent means
+     * the full stack, which is what a local simulation and a full-stack
+     * deployment both are. A product the caller *did* narrow to and whose image
+     * is missing is still an error, which is the direction the check exists for.
+     */
+    const wanted = Array.isArray(input.products) && input.products.length > 0
+        ? PRODUCT_NAMES.filter(product => input.products.includes(product))
+        : PRODUCT_NAMES;
+    const products = wanted.map(product => {
         const image = input.images[PRODUCT_IMAGES[product]];
         if (!image) {
             errors.push(`candidate is missing the ${product} image`);

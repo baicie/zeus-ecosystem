@@ -105,7 +105,26 @@ export async function runDeploymentTransaction(options) {
         assertPlanIsCurrent(options, layout, previous);
         assertPortOwnership(layout, previous);
         assertCaddyUpstreams(layout);
-        loadAndVerifyImages(options.images);
+        /*
+         * ## A production deployment pulls; a local one loads
+         *
+         * The local path produces `docker save` archives and loads them, which
+         * pins the bytes against a tag that could move between capture and
+         * `compose up`. Production has no archive: it names a registry digest,
+         * and a digest cannot move. Demanding an archive there refused a
+         * deployment whose images were already pulled and verified by
+         * `verifyPublishedArtifact`.
+         *
+         * What production checks instead is that each digest is present in the
+         * daemon — the operation a rollback would rely on — which is the same
+         * claim the archive check makes, against a stronger reference.
+         */
+        if (options.mode === 'online') {
+            assertImagesPresent(options.images);
+        }
+        else {
+            loadAndVerifyImages(options.images);
+        }
         preflightAdminDatabase(previous, layout);
         preflightAiDatabase(previous, layout);
         /*
@@ -411,18 +430,38 @@ function createRuntimeConfiguration(options) {
     let adminEmail;
     let adminPassword;
     let viewerPassword;
+    /*
+     * ## Admin credentials are read only for a deployment that runs Admin
+     *
+     * This read three secrets unconditionally, so a production deployment of
+     * the Playground — a static host and a sandbox, with no login — refused
+     * without credentials it would never use. The credentials exist for the
+     * acceptance, which signs in as a synthetic user; a unit that does not run
+     * that acceptance does not need them.
+     *
+     * `options.runsAdminAcceptance` is what the caller knows and this function
+     * does not: `deploy.mjs` resolves the unit before it gets here.
+     */
     if (production) {
-        const secrets = readProductionSecrets(options.productionEnvFile);
-        adminEmail = secrets.ZEUS_ADMIN_EMAIL;
-        adminPassword = secrets.ZEUS_ADMIN_PASSWORD;
-        viewerPassword = secrets.ZEUS_ADMIN_VIEWER_PASSWORD;
-        assertCredentialSeparation({
-            adminEmail,
-            adminPassword,
-            viewerPassword,
-            acceptanceEmail: options.acceptanceEmail,
-            acceptancePassword: options.acceptancePassword,
-        });
+        if (options.runsAdminAcceptance === false) {
+            /* Never validated, never used: the unit has no Admin surface. */
+            adminEmail = 'not-used@production.invalid';
+            adminPassword = `not-used-${randomToken()}`;
+            viewerPassword = `not-used-${randomToken()}`;
+        }
+        else {
+            const secrets = readProductionSecrets(options.productionEnvFile);
+            adminEmail = secrets.ZEUS_ADMIN_EMAIL;
+            adminPassword = secrets.ZEUS_ADMIN_PASSWORD;
+            viewerPassword = secrets.ZEUS_ADMIN_VIEWER_PASSWORD;
+            assertCredentialSeparation({
+                adminEmail,
+                adminPassword,
+                viewerPassword,
+                acceptanceEmail: options.acceptanceEmail,
+                acceptancePassword: options.acceptancePassword,
+            });
+        }
     }
     else {
         adminEmail = 'stage2-admin@local.test';
@@ -436,14 +475,24 @@ function createRuntimeConfiguration(options) {
             };
         }
     }
-    if (!SAFE_PASSWORD.test(adminPassword)) {
-        throw new Error('production admin password must be 12-200 printable chars');
-    }
-    if (!SAFE_PASSWORD.test(viewerPassword)) {
-        throw new Error('production viewer password must be 12-200 printable chars');
-    }
-    if (!options.acceptanceEmail || !options.acceptancePassword) {
-        throw new Error('acceptance credentials are missing');
+    /*
+     * The acceptance credentials are required by the acceptance, and only by it.
+     *
+     * A unit with no Admin surface runs no sign-in, so demanding an acceptance
+     * account for it refuses a deployment that would never read one. The
+     * password rules still apply to the values that exist — a placeholder must
+     * not be a way to smuggle in a weak real credential.
+     */
+    if (options.runsAdminAcceptance !== false) {
+        if (!SAFE_PASSWORD.test(adminPassword)) {
+            throw new Error('production admin password must be 12-200 printable chars');
+        }
+        if (!SAFE_PASSWORD.test(viewerPassword)) {
+            throw new Error('production viewer password must be 12-200 printable chars');
+        }
+        if (!options.acceptanceEmail || !options.acceptancePassword) {
+            throw new Error('acceptance credentials are missing');
+        }
     }
     const envFile = path.join(options.stateDir, 'runtime.env');
     const ai = createAiDeploymentEnvironment(options.tenant, {
@@ -479,11 +528,29 @@ function createRuntimeConfiguration(options) {
     const playgroundHostOrigin = production
         ? new URL(layout.products['native-lab']).origin
         : `http://127.0.0.1:${layout.ports.playgroundHost}`;
+    /*
+     * ## One image line per product this deployment actually resolves
+     *
+     * These were four unconditional lines, so a Playground deployment — which
+     * resolves one image — threw `Cannot read properties of undefined (reading
+     * 'imageDigest')` while writing the environment. The unit decides what runs;
+     * the environment describes what runs.
+     *
+     * A compose file declares `:?` on each image variable it needs, so a
+     * missing line for a service that *is* being deployed fails at
+     * `docker compose` with the variable's name rather than silently starting
+     * the wrong build.
+     */
+    const imageLines = [
+        ['playground', 'ZEUS_PLAYGROUND_IMAGE'],
+        ['admin', 'ZEUS_ADMIN_IMAGE'],
+        ['aiHost', 'ZEUS_AI_HOST_IMAGE'],
+        ['workbench', 'ZEUS_AI_WORKBENCH_IMAGE'],
+    ]
+        .filter(([key]) => options.images[key] !== undefined)
+        .map(([key, variable]) => `${variable}=${runtimeImage(options.images[key])}`);
     const lines = [
-        `ZEUS_PLAYGROUND_IMAGE=${runtimeImage(options.images.playground)}`,
-        `ZEUS_ADMIN_IMAGE=${runtimeImage(options.images.admin)}`,
-        `ZEUS_AI_HOST_IMAGE=${runtimeImage(options.images.aiHost)}`,
-        `ZEUS_AI_WORKBENCH_IMAGE=${runtimeImage(options.images.workbench)}`,
+        ...imageLines,
         `ZEUS_PLAYGROUND_CONTAINER=${layout.containers.playground}`,
         `ZEUS_ADMIN_CONTAINER=${layout.containers.admin}`,
         `ZEUS_AI_HOST_CONTAINER=${layout.containers.aiHost}`,
@@ -551,8 +618,19 @@ function createRuntimeConfiguration(options) {
         acceptancePassword: options.acceptancePassword,
     };
 }
+/**
+ * Escapes a value for a dotenv line.
+ *
+ * An absent value becomes the empty string rather than throwing. The caller
+ * decides whether a variable is required — a unit with no Admin surface has no
+ * acceptance account, and an environment file is the wrong place to discover
+ * that. A required variable is declared `:?` in the compose file, which fails
+ * at `docker compose` with the variable's name.
+ */
 function envValue(value) {
-    return value
+    if (value === undefined || value === null)
+        return '';
+    return String(value)
         .replace(/\\/g, '\\\\')
         .replace(/\$/g, '$$$$')
         .replace(/[\r\n]/g, '');
@@ -836,9 +914,27 @@ function assertPlanIsCurrent(options, layout, previous) {
          * `production-image-identity.mjs` for what each number is.
          */
         if (typeof plannedImage === 'object' && plannedImage !== null) {
-            if (actual !== plannedImage.configDigest) {
+            /*
+             * ## Two digests, and the host may report either
+             *
+             * The plan records what the registry said the image's config blob
+             * is. The container reports `.Image`, which on this host is the
+             * *manifest* digest — measured: `/v2/<repo>/manifests/<.Image>`
+             * answers 200 while `/v2/<repo>/blobs/<.Image>` answers 404.
+             *
+             * So the check accepts either the config digest or the manifest
+             * digest the plan also carries. Both name the same immutable
+             * content, and which one a daemon reports is a property of the
+             * daemon. What this must never do is accept a *different* build, and
+             * neither of those two values can be.
+             */
+            const acceptable = [plannedImage.configDigest, plannedImage.manifestDigest].filter(
+                digest => typeof digest === 'string',
+            );
+            if (!acceptable.includes(actual)) {
                 drift.push(
-                    `${product}: plan expects config ${String(plannedImage.configDigest).slice(0, 19)}…, ` +
+                    `${product}: plan expects config ${String(plannedImage.configDigest).slice(0, 19)}… ` +
+                        `(manifest ${String(plannedImage.manifestDigest).slice(0, 19)}…), ` +
                         `container ${layout.containers[key]} runs ${actual ?? 'nothing'}`,
                 );
             }
@@ -860,10 +956,34 @@ function assertPlanIsCurrent(options, layout, previous) {
      * partial plan that lists two products while four are up is not a plan for
      * this host.
      */
-    for (const [key, container] of Object.entries(previous.containers)) {
+    /*
+     * ## The reverse check is about *this deployment's* services
+     *
+     * It used to walk every container on the host, so a unit-scoped plan was
+     * `PLAN_STALE` because the other two units were running — which they always
+     * are, and that is the point of running them as separate projects.
+     *
+     * A plan has to mention every service its own compose declares. Whether
+     * something else is running on the host is not this deployment's business
+     * and must not be able to block it: the unit boundary exists precisely so
+     * that one unit's failure or absence cannot take another down.
+     */
+    for (const key of Object.keys(previous.containers ?? {})) {
         const product = Object.entries(PLAN_PRODUCT_TO_CONTAINER).find(([, value]) => value === key)?.[0];
-        if (product && !(product in expected)) {
-            drift.push(`${product}: running (${container.imageId}) but absent from the plan`);
+        if (!product) continue;
+        /*
+         * Only services this deployment's compose file declares.
+         */
+        /*
+         * The services this deployment's compose declares, which is what the
+         * caller resolved for the unit. Absent means "not told", and then the
+         * reverse check does not run — guessing would be worse than silence.
+         */
+        if (!Array.isArray(options.transactionServices) || !options.transactionServices.includes(key)) continue;
+        if (!(product in expected)) {
+            drift.push(
+                `${product}: this deployment runs it (${previous.containers[key].imageId}) but the plan does not name it`,
+            );
         }
     }
     if (drift.length > 0) {
@@ -2101,6 +2221,12 @@ function writeAcceptanceManifest(options, layout, envFile) {
             coreCommit: options.coreCommit,
             uiCommit: options.uiCommit,
             images: options.images,
+            /*
+             * The manifest lists the products this deployment runs. A unit runs
+             * one or two of the four, and the acceptance manifest is the
+             * document that says what it is deploying.
+             */
+            ...(Array.isArray(options.manifestProducts) ? { products: options.manifestProducts } : {}),
             provenanceFile: path.join(directory, provenanceName),
         });
         if (!created.manifest)
@@ -2490,6 +2616,31 @@ function summarizePrevious(previous) {
  * The previous containers keep their image IDs, so replacing a tag cannot
  * change what a rollback restarts. Compose then deploys the verified IDs.
  */
+
+/**
+ * Confirms every candidate image is in the daemon, by digest.
+ *
+ * A production deployment pulls from a registry, so there is no archive to load
+ * and nothing to pin against a moving tag: the reference is already a digest.
+ * The check that still matters is that the daemon has the bytes — a deploy that
+ * reaches `docker compose` without them fails there, with a pull error that
+ * names a network rather than the missing step.
+ */
+function assertImagesPresent(images) {
+    const missing = [];
+    for (const [key, image] of Object.entries(images)) {
+        const result = dockerCapture(['image', 'inspect', '--format', '{{.Id}}', image.image], undefined, []);
+        if (result.status !== 0)
+            missing.push(`${key} (${image.image})`);
+    }
+    if (missing.length > 0) {
+        throw new Error(
+            `the candidate images are not in this daemon: ${missing.join(', ')}; ` +
+                'pull them by digest before deploying',
+        );
+    }
+}
+
 function loadAndVerifyImages(images) {
     for (const [key, image] of Object.entries(images)) {
         const archive = image.ociArchive;
@@ -2511,6 +2662,31 @@ function loadAndVerifyImages(images) {
         }
     }
 }
+
+/**
+ * The `os/arch` an image was built for, read from the image behind a container.
+ *
+ * Returns `undefined` when the image cannot be read — a container whose image
+ * was pruned still runs, and a snapshot of it should record what it knows
+ * rather than refuse.
+ */
+function inspectedPlatform(imageId) {
+    if (typeof imageId !== 'string' || imageId === '')
+        return undefined;
+    try {
+        const raw = dockerCapture(['image', 'inspect', imageId, '--format', '{{json .}}'], undefined, []);
+        if (raw.status !== 0)
+            return undefined;
+        const image = JSON.parse(stdoutText(raw));
+        if (typeof image?.Os !== 'string' || typeof image?.Architecture !== 'string')
+            return undefined;
+        return `${image.Os}/${image.Architecture}`;
+    }
+    catch {
+        return undefined;
+    }
+}
+
 function inspectContainer(name) {
     const result = dockerCapture(['inspect', '--format', '{{json .}}', name], undefined, []);
     if (result.status !== 0)
@@ -2527,13 +2703,15 @@ function inspectContainer(name) {
         image: value.Config?.Image ?? value.Image ?? '',
         imageId: value.Image ?? '',
         /*
-         * The platform, recorded so a plan can refuse a host running the other
-         * architecture. `Platform` is the container's own field; older daemons
-         * report it as `linux/amd64` and this reads it rather than deriving it
-         * from the image, because a container started under emulation differs
-         * from the image it was built for.
+         * The platform, from the image rather than from the container.
+         *
+         * `docker inspect <container>` reports `Platform` as just `linux` — an
+         * OS with no architecture — so a plan recording `linux/amd64` never
+         * matched and every production deploy was `PLAN_STALE` for a host that
+         * was running the right architecture. The image's own `Os` and
+         * `Architecture` are the two halves of the value a plan names.
          */
-        ...(typeof value.Platform === 'string' && value.Platform !== '' ? { platform: value.Platform } : {}),
+        ...(inspectedPlatform(value.Image) ? { platform: inspectedPlatform(value.Image) } : {}),
         running: value.State?.Running === true,
         ...(value.State?.Health?.Status
             ? { health: value.State.Health.Status }

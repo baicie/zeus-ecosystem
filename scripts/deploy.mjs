@@ -119,6 +119,7 @@ import {
 } from './release/deployment-plan.mjs'
 import { candidateIdentity } from './release/release-candidate.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
+import { checkPlanUnit, readTopology } from './deployment/production-topology.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -1755,9 +1756,14 @@ async function stageApprove(values) {
     })
   }
 
-  const composeFile = resolve(
-    values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml'),
-  )
+  /*
+   * `--compose` is no longer the way to pick a template.
+   *
+   * It let a caller point production at any file, including one that had never
+   * been reviewed with the plan. The unit decides the template now; a caller
+   * that wants the local integration shape asks for `full-stack`.
+   */
+  const composeFile = resolve(values.compose ?? unitTemplate)
   /*
    * The candidate id comes from the evidence bundle, and nowhere else.
    *
@@ -1934,23 +1940,46 @@ async function stageProduction(values) {
    * since changed, is stale evidence no matter how well-formed it is.
    */
   /*
-   * Only the full stack can be deployed to production today.
+   * ## The unit decides the compose project, and nothing else is touched
    *
-   * `deploy:approve --unit` can name one unit, and the plan it writes is
-   * coherent. The transaction cannot execute it: `compose.yml` declares four
-   * services and `compose up` reconciles all of them, so an admin-only plan
-   * still stops and restarts the AI unit and the Playground. `--remove-orphans`
-   * is gone from the rollback path, but "not replaced" is not "not stopped".
+   * Production runs three independent compose projects. The engine deploys one
+   * of them per invocation, from the compose template that unit declares, so a
+   * Playground deployment cannot stop Admin's container even by accident —
+   * `compose up` reconciles the services in *its* file and no others.
    *
-   * Refusing here is the honest option. A unit-scoped deployment that silently
-   * touches the other three is worse than one that says it cannot.
+   * `full-stack` remains valid and means the host-validation template, which is
+   * one compose file with four services. It is the local integration shape and
+   * it is not what production runs; it stays accepted so an existing plan keeps
+   * working, and the detail line says which template was used.
+   *
+   * `checkPlanUnit` refuses a plan whose products are not the unit's products.
+   * A plan naming the `admin` unit and three products would stop services
+   * outside its own project, which is the failure the boundary exists for.
    */
-  if (approvedPlan.deploymentUnit !== 'full-stack') {
-    return fail(
-      `this plan deploys only ${approvedPlan.deploymentUnit}, and the transaction ` +
-        'reconciles all four services: a unit-scoped production deployment is not ' +
-        'implemented. Approve a full-stack plan, or deploy that unit by hand.',
-    )
+  const topology = readTopology(root)
+  const productionUnit = approvedPlan.deploymentUnit
+
+  let unitTemplate
+  if (productionUnit === 'full-stack') {
+    unitTemplate = join(root, 'infra/deployment/host-validation/compose.yml')
+  } else {
+    const unit = topology.units?.[productionUnit]
+    if (!unit) {
+      return fail(
+        `${JSON.stringify(productionUnit)} is not a deployment unit; ` +
+          `known: full-stack, ${Object.keys(topology.units).join(', ')}`,
+      )
+    }
+    unitTemplate = join(root, 'infra/deployment/production', productionUnit, 'compose.yml')
+
+    const unitCheck = checkPlanUnit({
+      topology,
+      unitId: productionUnit,
+      products: plannedProducts,
+    })
+    if (unitCheck.problems.length > 0) {
+      return fail(`the plan does not match the ${productionUnit} unit: ${unitCheck.problems.join('; ')}`)
+    }
   }
 
   const planProblems = checkPlanAgainst({

@@ -1,0 +1,53 @@
+# Production Playground — the compose this repository deploys from.
+#
+# ## What this file is
+#
+# The topology that was measured on the host, written down. Three things in it
+# are production contracts rather than defaults, and each would be a silent
+# regression if it were dropped:
+#
+#   * `read_only: true` with the three tmpfs entries — the image rewrites its
+#     nginx config into /etc/nginx/conf.d on start and needs a writable temp dir
+#     to do it, and nothing else in the container is writable.
+#   * the host `nginx.conf` bind mount — the copy baked into the image is the
+#     generic one; the production file pins `frame-ancestors` to the public
+#     Playground origin. Dropping the mount weakens the sandbox CSP and nothing
+#     else in the stack notices.
+#   * both ports on loopback — the sandbox is a second origin and Caddy fronts
+#     it on panel.moonbyte.top/zeus-sandbox/; publishing it on 0.0.0.0 would
+#     expose an origin that is only safe because it is reachable through one
+#     path.
+#
+# ## The image reference
+#
+# `ZEUS_PLAYGROUND_IMAGE` is a digest-pinned reference, supplied by the plan.
+# The default below is a placeholder that fails loudly rather than resolving to
+# `latest`: a deployment that silently runs whatever the tag points at is a
+# deployment whose rollback target nobody knows.
+services:
+  playground:
+    image: ${ZEUS_PLAYGROUND_IMAGE:?ZEUS_PLAYGROUND_IMAGE must be set to a digest-pinned reference}
+    container_name: ${ZEUS_PLAYGROUND_CONTAINER:-zeus-playground}
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${ZEUS_PLAYGROUND_HOST_PORT:-18080}:80'
+      - '127.0.0.1:${ZEUS_PLAYGROUND_SANDBOX_PORT:-18081}:81'
+    read_only: true
+    volumes:
+      - ${ZEUS_PLAYGROUND_NGINX_CONF:-/home/ubuntu/zeus-playground/nginx.conf}:/etc/nginx/conf.d/default.conf:ro
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.50
+    logging:
+      driver: json-file
+      options: { max-size: '10m', max-file: '3' }
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1/']
+      interval: 10s
+      timeout: 3s
+      retries: 3

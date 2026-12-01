@@ -1,0 +1,62 @@
+# Production Admin — the compose this repository deploys from.
+#
+# ## What is a contract here
+#
+#   * `read_only: true` with `/tmp` on tmpfs — the only writable path.
+#   * the data directory bind mount — SQLite lives at
+#     `/home/ubuntu/zeus-admin/data/admin.sqlite`, the container runs as uid
+#     10001, and the host directory is owned by that uid. A deployment that
+#     recreates the directory as root makes the database unopenable with EACCES,
+#     which reads like a corrupt database and is not one.
+#   * `ZEUS_ADMIN_TRUST_PROXY` and `ZEUS_ADMIN_SECURE_COOKIES` — Caddy terminates
+#     TLS and is the only source of the client address; without the first the
+#     cookie is issued for http, and without the second it is not `Secure`.
+#   * `ZEUS_ADMIN_ORIGINS` — the CSRF origin check. Narrowing this is how an
+#     origin nobody intended starts being accepted.
+#
+# ## The credential variables
+#
+# `:?` rather than a default. A missing value has to stop the stack, because a
+# default password is a password in a repository. The values come from the
+# host's `.env` via `--env-file`, which the deployment passes explicitly.
+services:
+  admin:
+    image: ${ZEUS_ADMIN_IMAGE:?ZEUS_ADMIN_IMAGE must be set to a digest-pinned reference}
+    container_name: ${ZEUS_ADMIN_CONTAINER:-zeus-admin}
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${ZEUS_ADMIN_PORT:-8080}:8080'
+    environment:
+      ZEUS_ADMIN_EMAIL: ${ZEUS_ADMIN_EMAIL:?Set ZEUS_ADMIN_EMAIL}
+      ZEUS_ADMIN_PASSWORD: ${ZEUS_ADMIN_PASSWORD:?Set ZEUS_ADMIN_PASSWORD}
+      ZEUS_ADMIN_SEED_DEMO: 'false'
+      ZEUS_ADMIN_SECURE_COOKIES: 'true'
+      ZEUS_ADMIN_TRUST_PROXY: 'true'
+      ZEUS_ADMIN_ORIGINS: ${ZEUS_ADMIN_ORIGINS:-https://admin.moonbyte.top:8443}
+      ZEUS_ADMIN_DB: /data/admin.sqlite
+      ZEUS_ADMIN_HOST: 0.0.0.0
+      ZEUS_ADMIN_UPLOAD_BYTES: '65536'
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${ZEUS_ADMIN_DATA_DIR:-/home/ubuntu/zeus-admin/data}:/data
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+    cpus: 0.50
+    logging:
+      driver: json-file
+      options: { max-size: '10m', max-file: '3' }
+    healthcheck:
+      test:
+        [
+          'CMD',
+          'node',
+          '-e',
+          "fetch('http://127.0.0.1:8080/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

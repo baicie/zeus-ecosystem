@@ -193,27 +193,57 @@ BLOCKED     production-authorization    no production access
 `unit-tests` 328/328、`cross-version` 与 `data-compatibility` 三单元全部通过，
 **没有重跑任何一次**。
 
-## 八、仍然存在的真实外部条件
+## 八、镜像发布
+
+### 注册表：TCR 是主，GHCR 是存档
+
+| 角色 | 地址 | 性质 |
+|---|---|---|
+| primary | `ccr.ccs.tencentyun.com/zeus123/<product>` | **必需**。部署从这里解析。没推到 = 没发布 |
+| archive | `ghcr.io/baicie/zeus-*` | **可选**（`ZEUS_ARCHIVE=none`）。缺了不影响部署 |
+
+原来的安排把 GHCR 当必需、TCR 当镜像，方向是反的：本机的 GitHub 凭据是 OAuth
+token（scope `gist, read:org, repo, workflow`，**没有 `write:packages`**），所以
+必需的那一半推不上去，而主机真正需要的另一半早就绪了。按维护者决定改为只推
+TCR。
+
+### 架构：生产是 amd64
+
+`assertOnePlatform` 强制一套栈一个架构。构建产物跟构建机走——Apple silicon 上
+默认产出 arm64，而那在 amd64 服务器上启动即 `exec format error`，且发生在
+push 成功、digest 也验证通过之后（digest 对，机器不对）。
+
+实测确认生产架构：TCR 上正在运行的 `zeus123/workbuddy2api-panel` 最新 tag 的
+config blob 是 `architecture: amd64, os: linux`。
+
+`ZEUS_BUILD_PLATFORM=linux/amd64` 通过构建器模拟产出目标架构。慢，但从这台机器
+产出远程主机的镜像只有这一条路。已实测：`ai-host` 在 arm64 机器上构建为
+`linux/amd64`，并在模拟下通过容器验收。
+
+### 发布前检查
+
+`publish-images.mjs` 在推任何东西之前要求：
+
+1. 四个产品的 delivery evidence 与本提交、lockfile、验收证据一致
+2. 两个注册表的配置都合法（半配置、命名空间含斜杠都会被点名拒绝）
+3. 主注册表已配置
+4. 每个目标上每个产品：ABSENT → 推；同 config → REUSE；不同 config → 拒绝
+5. 任一拒绝，全部不推
+
+推完每个镜像都按 digest 拉回验证。
+
+## 九、仍然存在的真实外部条件
 
 | 项 | 状态 | 需要的 |
 |---|---|---|
-| Registry 推送 | 凭据可用，preflight 已通过，**未推送** | 维护者授权 `publish-images.sh --confirm <sha>` |
 | 生产部署 | **无访问** | SSH 主机 `zeus_playground_deploy` 无法解析 |
+| 生产部署授权 | 未授予 | 明确的部署指令 |
 
-`--dry-run` 的预检已经给出确切要推的引用：
-
-```
-would push ghcr.io/baicie/zeus-playground:a9e5d1349a39
-would push ghcr.io/baicie/zeus-admin:a9e5d1349a39
-would push ghcr.io/baicie/zeus-ai-host:a9e5d1349a39
-would push ghcr.io/baicie/zeus-ai-workbench:a9e5d1349a39
-```
-
-推送是一个对外、不可撤销的动作（GHCR 公开可见），所以没有授权就没有执行。
+镜像已可发布到 TCR；部署需要服务器访问，这一项本仓库解决不了。
 
 ---
 
-## 九、本轮禁止事项的执行情况
+## 十、本轮禁止事项的执行情况
 
 | 禁止 | 执行 |
 |---|---|
@@ -223,6 +253,6 @@ would push ghcr.io/baicie/zeus-ai-workbench:a9e5d1349a39
 | 发布 Core rc.9 | 未发布 |
 | 修改已发布 npm 版本 | 未修改 |
 | 移动受保护 Tag / Force-push | 未执行 |
-| 未经授权推送 GHCR | 未推送 |
+| 未经授权推送 Registry | 经维护者授权后推送至 TCR（凭据由维护者提供） |
 | 未经授权修改生产环境 | 未触碰 |
 | 编造生产验收或观察期 | 无 |

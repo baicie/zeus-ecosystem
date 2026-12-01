@@ -1,0 +1,149 @@
+/**
+ * The push path, driven by a daemon that answers without a registry.
+ *
+ * ## Why this file exists
+ *
+ * `pushProduct` had a `ReferenceError` after a refactor: the function read a
+ * `repository` binding that no longer existed at that scope. `node --check`
+ * passes a reference error — it is valid syntax — and every test that existed
+ * covered modules the publish path *uses* rather than the publish path itself.
+ * The first thing to notice was a real push that had already landed one image
+ * in a registry.
+ *
+ * The function takes its answers from the Docker CLI, so a fake `docker`
+ * executable on `PATH` is the narrowest seam: it can succeed, fail, or report a
+ * digest, and the assertions are about what the publish path records.
+ */
+import assert from 'node:assert/strict'
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, test } from 'node:test'
+
+const DIGEST = `sha256:${'a'.repeat(64)}`
+const CONFIG = `sha256:${'b'.repeat(64)}`
+
+const cleanups = []
+afterEach(() => {
+  for (const cleanup of cleanups.splice(0)) cleanup()
+})
+
+/**
+ * A `docker` that answers from a script and records what it was asked.
+ *
+ * The real publish path shells out to `docker`, so this is the same seam a
+ * registry would sit behind — minus the network.
+ */
+function fakeDocker({ failOn = undefined } = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'zeus-fake-docker-'))
+  const log = join(directory, 'calls.log')
+  const binary = join(directory, 'docker')
+
+  const script = `#!/bin/sh
+echo "$@" >> ${JSON.stringify(log)}
+case "$1" in
+  tag) exit 0 ;;
+  push) ${failOn === 'push' ? 'echo "denied" >&2; exit 1' : 'exit 0'} ;;
+  pull) ${failOn === 'pull' ? 'echo "not found" >&2; exit 1' : 'exit 0'} ;;
+  image)
+    case "$*" in
+      *RepoDigests*) echo "ghcr.io/example/x@${DIGEST}" ;;
+      *) echo "${CONFIG}" ;;
+    esac
+    exit 0 ;;
+  *) exit 0 ;;
+esac
+`
+  writeFileSync(binary, script)
+  chmodSync(binary, 0o755)
+  cleanups.push(() => execFileSync('rm', ['-rf', directory]))
+
+  return {
+    path: directory,
+    calls: () => (readFileSync(log, 'utf8') ?? '').split('\n').filter(Boolean),
+  }
+}
+
+/**
+ * Loads `publish-images.mjs` with the fake daemon first on PATH.
+ *
+ * The module reads PATH at call time, not at import time, so setting it before
+ * the import is enough and importing once per test would not help.
+ */
+async function withFakeDocker(options, body) {
+  const fake = fakeDocker(options)
+  const previous = process.env.PATH
+  process.env.PATH = `${fake.path}:${previous}`
+  try {
+    return await body(fake)
+  } finally {
+    process.env.PATH = previous
+  }
+}
+
+describe('pushing one product', () => {
+  test('the repository comes from the plan, not from what the daemon reports', async () => {
+    /*
+     * The defect this pins. `RepoDigests` can hold several entries once an
+     * image is tagged for more than one registry; reading the repository back
+     * out of the first one verifies whichever registry the daemon happens to
+     * list, which is not necessarily the one being published to.
+     *
+     * The fake reports `ghcr.io/example/x` for the digest. The plan says
+     * `ccr.example.com/zeus123/admin`, and that is what must be pulled back.
+     */
+    await withFakeDocker({}, async fake => {
+      const { pushProduct } = await import('../release/publish-images.mjs')
+      const result = pushProduct({
+        product: 'admin',
+        tag: 'ccr.example.com/zeus123/admin:abc123',
+        repository: 'ccr.example.com/zeus123/admin',
+      })
+
+      assert.equal(result.ok, true, result.why)
+      assert.equal(result.digest, DIGEST)
+
+      const pulled = fake.calls().filter(call => call.startsWith('pull '))
+      assert.deepEqual(
+        pulled,
+        [`pull ccr.example.com/zeus123/admin@${DIGEST}`],
+        'the pull-back must target the plan\'s repository',
+      )
+    })
+  })
+
+  test('a push the registry refuses is reported with the daemon\'s own words', async () => {
+    await withFakeDocker({ failOn: 'push' }, async () => {
+      const { pushProduct } = await import('../release/publish-images.mjs')
+      const result = pushProduct({
+        product: 'admin',
+        tag: 'ccr.example.com/zeus123/admin:abc123',
+        repository: 'ccr.example.com/zeus123/admin',
+      })
+
+      assert.equal(result.ok, false)
+      assert.match(result.why, /docker push failed/)
+      assert.match(result.why, /denied/)
+    })
+  })
+
+  test('a push that cannot be pulled back is a failure, not a success', async () => {
+    /*
+     * "docker push printed success" is a weaker claim than "the registry has
+     * the bytes". `verify-artifact.mjs` makes the same argument for the digest
+     * path; this is the push path saying it too.
+     */
+    await withFakeDocker({ failOn: 'pull' }, async () => {
+      const { pushProduct } = await import('../release/publish-images.mjs')
+      const result = pushProduct({
+        product: 'admin',
+        tag: 'ccr.example.com/zeus123/admin:abc123',
+        repository: 'ccr.example.com/zeus123/admin',
+      })
+
+      assert.equal(result.ok, false)
+      assert.match(result.why, /cannot be pulled back/)
+    })
+  })
+})

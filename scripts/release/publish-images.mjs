@@ -213,7 +213,7 @@ async function remoteConfigDigest(tag) {
  * The digest is then pulled back by digest, because a push that only half-landed
  * still prints success.
  */
-function pushProduct({ product, tag }) {
+export function pushProduct({ product, tag, repository }) {
   const localTag = `zeus-${product}:publish`
 
   const tagged = tryDocker(['tag', localTag, tag])
@@ -227,6 +227,14 @@ function pushProduct({ product, tag }) {
     return { ok: false, why: 'the daemon recorded no RepoDigest after the push' }
   }
 
+  /*
+   * The repository comes from the plan, not from the pushed tag.
+   *
+   * `RepoDigests` can carry several entries once an image is tagged for more
+   * than one registry, so reading the repository back out of the first one
+   * would verify whichever registry the daemon happened to list — which is not
+   * necessarily the one this product is being published to.
+   */
   const digest = inspect.value.slice(inspect.value.indexOf('@') + 1)
   const pulled = tryDocker(['pull', `${repository}@${digest}`])
   if (!pulled.ok) {

@@ -1389,6 +1389,19 @@ function backupDatabases(previous, layout, stateDir) {
         if (file)
             summary.admin = file;
     }
+    /*
+     * The AI Host, when this deployment has one.
+     *
+     * It is absent from the production AI unit: the workbench is BYOK and keeps
+     * nothing server-side, so `previous.containers.aiHost` is undefined and
+     * this block is skipped — which is the whole of what "no AI data to back
+     * up" means. `full-stack` still runs the Host, and there this branch does
+     * the work it always did.
+     *
+     * The condition is the container's existence, not the unit's name: a unit
+     * that starts running a Host again needs no change here, and one that stops
+     * cannot back up a container it does not have.
+     */
     const aiHost = previous.containers.aiHost;
     if (aiHost?.running) {
         const source = requireAiDatabaseFile(aiHost.env, 'backing up the AI database');

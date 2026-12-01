@@ -88,6 +88,22 @@ if (!root) throw new Error('Missing #app root')
 declare const __ZEUS_AI_HOST__: string
 declare const __ZEUS_AI_DEMO__: boolean
 declare const __ZEUS_AI_DEMO_BASE__: string
+declare const __ZEUS_AI_HOST_MODE__: boolean
+
+/**
+ * Whether this build offers the "Agent" mode at all.
+ *
+ * That mode reads a recorded Host session over `/ai-host/`, and the deployed
+ * unit no longer runs a Host: with BYOK the reader's provider is the upstream.
+ * A build that still offered it would let somebody pick a mode whose every
+ * request 404s — the page looks complete and one of its two modes is broken.
+ *
+ * It is a build-time constant so the dead branch is eliminated, and it is
+ * `false` unless a build opts in. `ZEUS_AI_HOST_MODE=on` is what the Host
+ * protocol tests and the local compose set: they drive a real Host and need
+ * the mode to exist.
+ */
+const hostModeAvailable = __ZEUS_AI_HOST_MODE__
 
 const configuredHost = __ZEUS_AI_HOST__ || undefined
 const hostBaseUrl = configuredHost ?? `${location.origin}/ai-host`
@@ -108,7 +124,15 @@ const session = createAiSession({
 /* The two modes share the shell and nothing else; `mode` is declared here
    because the sidebar, the composer dock and the topbar picker all read it. */
 type Mode = 'host' | 'byok'
-let mode: Mode = 'host'
+/*
+ * A build without the Host starts in BYOK, not in a mode it hid.
+ *
+ * `setMode('host')` below is what claims the Host composer and starts the
+ * replay; a build that never calls it must not be left in a `mode` whose
+ * controls are not in the menu. The constant is folded at build time, so the
+ * two builds do not share a runtime branch here either.
+ */
+let mode: Mode = hostModeAvailable ? 'host' : 'byok'
 let byokView: ByokChatView | undefined
 
 let conversationId = 'workbench'
@@ -1589,8 +1613,7 @@ copy.node(setupModelHint, 'workbench.pickerSetupModelHint')
 setupModelButton.append(setupModelName, setupModelHint)
 byokModeButton.append(byokModeName, byokModeHint)
 pickerMenu.append(
-  agentGroupLabel,
-  hostModeButton,
+  ...(hostModeAvailable ? [agentGroupLabel, hostModeButton] : []),
   modelGroupLabel,
   byokModeButton,
   setupModelButton,
@@ -2012,7 +2035,7 @@ document.title = t('workbench.documentTitle')
 applyTheme(readTheme())
 renderPickerLabel()
 updateReplayBanner()
-setMode('host')
+setMode(hostModeAvailable ? 'host' : 'byok')
 renderConversationList()
 // The welcome block yields the moment the active conversation has a message.
 // The store is the Host's authority, so this also covers reconnect/replay.

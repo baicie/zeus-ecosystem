@@ -22,8 +22,7 @@
       },
       "persistence": {
         "kind": "browser-storage",
-        "note": "Sidebar state, theme and locale only. Conversation data lives in AI Host; losing this storage loses preferences, not user content.",
-        "serverStateIn": "ai-host"
+        "note": "Sidebar state, theme, locale, and the BYOK provider profiles and their keys in the encrypted vault. The workbench is the only AI product: there is no server-side conversation store, so this browser storage is the whole record."
       }
     },
     {
@@ -40,7 +39,7 @@
       "buildInfoPath": null,
       "staticArtifact": false,
       "dependsOn": [],
-      "deploymentUnit": "ai",
+      "deploymentUnit": null,
       "sizePolicy": {
         "note": "the node base image dominates; the app layer is one bundled file",
         "maxUnpackedBytes": 419430400
@@ -48,7 +47,8 @@
       "persistence": {
         "kind": "server-database",
         "note": "SQLite: conversations, timeline, messages and provider configuration. The workbench holds no durable copy, so this is the only record."
-      }
+      },
+      "note": "Not deployed. The production AI unit runs the workbench alone; conversations are the reader's own, sent from the browser to the provider they configured. Kept as the reference implementation of the /ai-host/ protocol and as the fixture its contract tests drive."
     },
     {
       "productId": "admin",
@@ -109,13 +109,11 @@
   ],
   "deploymentUnits": {
     "ai": {
-      "note": "The workbench and its host upgrade together: the proxy contract and the token are shared, so a version skew between them is a broken deployment, not a degraded one.",
+      "note": "The workbench is the whole unit. It talks to the model provider the reader configured in the browser; nothing server-side holds conversations or provider keys.",
       "products": [
-        "ai-workbench",
-        "ai-host"
+        "ai-workbench"
       ],
       "order": [
-        "ai-host",
         "ai-workbench"
       ]
     },

@@ -70,7 +70,16 @@ export const PRODUCT_COMPOSE_SERVICE = {
 const UNIT_TRANSACTION_KEYS = {
   playground: ['playground'],
   admin: ['admin'],
-  ai: ['aiHost', 'workbench'],
+  /*
+   * One key, because the unit is one service.
+   *
+   * It used to be `aiHost` and `workbench`: the workbench proxied `/ai-host/`
+   * to a companion Host, so the two had to be replaced together. With BYOK the
+   * reader's provider is the upstream and the unit is the workbench alone —
+   * `aiHost` is no longer in the AI unit's scope, which is what stops a
+   * deployment from touching a Host that is not deployed.
+   */
+  ai: ['workbench'],
   'full-stack': ['playground', 'admin', 'aiHost', 'workbench'],
 }
 
@@ -83,11 +92,24 @@ const UNIT_PORT_KEYS = {
 }
 
 /** The layout `dataDirs` keys a unit may read, write, back up or restore. */
-const UNIT_DATA_KEYS = {
-  playground: [],
-  admin: ['admin'],
-  ai: ['ai'],
-  'full-stack': ['admin', 'ai'],
+/**
+ * The data directory key each product owns on the host, when it owns one.
+ *
+ * ## Why this is keyed by product and not by unit
+ *
+ * It was a unit → keys map, which is a second copy of a fact the topology
+ * already states: `dataDirectories` is a field on every unit. When the AI unit
+ * stopped being stateful, the topology said so and this map still handed it
+ * `/home/ubuntu/zeus-ai/data` — so a deployment would have created, mounted and
+ * backed up a directory for a unit that keeps nothing.
+ *
+ * The map below says only which *layout* key a product's directory lives in —
+ * a fact about the layout file's shape, which the topology cannot know. Whether
+ * the unit has one at all comes from the topology.
+ */
+const PRODUCT_DATA_KEY = {
+  admin: 'admin',
+  'ai-host': 'ai',
 }
 
 /**
@@ -169,7 +191,14 @@ export function buildDeploymentScope({ unit, topology, layout, products }) {
           services: ['playground', 'admin', 'ai-host', 'ai-workbench'],
           startOrder: ['playground', 'admin', 'ai-host', 'ai-workbench'],
           stopOrder: ['ai-workbench', 'ai-host', 'admin', 'playground'],
-          dataDirectories: [],
+          /*
+           * `full-stack` is the host-validation shape: it runs the AI Host, so
+           * the AI data directory is part of what it owns. Naming the two
+           * here is what lets the layout check below compare like with like —
+           * an empty list said "this shape owns no data directory" while the
+           * layout it is given has two.
+           */
+          dataDirectories: ['/home/ubuntu/zeus-admin/data', '/home/ubuntu/zeus-ai/data'],
           expectedPorts: [],
           legacyAdoption: false,
           stateful: true,
@@ -251,12 +280,32 @@ export function buildDeploymentScope({ unit, topology, layout, products }) {
     serviceToKey[service] = key
   }
 
-  const dataKeys = UNIT_DATA_KEYS[unit] ?? []
+  /*
+   * Data directories this unit actually owns, from the topology.
+   *
+   * A stateless unit contributes none — the AI unit is the workbench alone and
+   * keeps nothing server-side — so a deployment of it creates no directory,
+   * mounts none, and backs none up. That is decided here, once, rather than by
+   * every consumer remembering which units are stateful.
+   */
   const dataDirectories = {}
-  for (const key of dataKeys) {
+  for (const product of unitProducts) {
+    const key = PRODUCT_DATA_KEY[product]
+    if (key === undefined) continue
     const dir = layout?.dataDirs?.[key]
     if (typeof dir !== 'string' || dir.length === 0) {
       problems.push(`the layout has no data directory for ${key}`)
+      continue
+    }
+    if (!(topologyUnit.dataDirectories ?? []).some(declared => declared === dir)) {
+      /*
+       * The topology says which host directories the unit owns, and the layout
+       * says where they are. A layout that points somewhere the topology does
+       * not name is a deployment that would write outside its own contract.
+       */
+      problems.push(
+        `${key}: the layout names ${dir}, and the ${unit} unit declares ${JSON.stringify(topologyUnit.dataDirectories ?? [])}`,
+      )
       continue
     }
     dataDirectories[key] = dir

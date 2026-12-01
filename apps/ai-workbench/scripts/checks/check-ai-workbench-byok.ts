@@ -443,6 +443,8 @@ async function main(): Promise<void> {
 
   process.env.ZEUS_AI_HOST_ORIGIN = host.origin
   process.env.ZEUS_AI_UPSTREAM_TOKEN = HOST_TOKEN
+  /* Both modes are exercised here; the Host mode must be compiled in. */
+  process.env.ZEUS_AI_HOST_MODE = 'on'
 
   const vite = await createServer({
     configFile: path.join(root, 'vite.config.ts'),

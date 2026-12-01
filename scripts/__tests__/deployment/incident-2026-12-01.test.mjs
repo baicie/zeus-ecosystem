@@ -261,20 +261,42 @@ describe('the same rollback for the units that do own those containers', () => {
     assert.deepEqual(docker.events, ['stop:zeus-admin', 'start:zeus-admin'])
   })
 
-  test('an AI deployment restores its own database and not Admin‘s', () => {
-    const scope = scopeFor('ai', ['ai-host', 'ai-workbench'])
+  test('an AI deployment restores nothing, because it owns nothing', () => {
+    /*
+     * The AI unit was two services and one SQLite database. It is the
+     * workbench alone now: BYOK keeps the reader's conversations in their
+     * browser, so there is no server-side data for a rollback to restore —
+     * and a restore attempt is refused rather than writing somewhere.
+     */
+    const scope = scopeFor('ai', ['ai-workbench'])
+    assert.deepEqual(scope.dataDirectories, {})
     const docker = host()
     const guard = guardFor(scope, docker, [])
-    act(guard, { operation: 'restore-data', dataPath: '/home/ubuntu/zeus-ai/data/ai-host.sqlite' })
+    assert.throws(
+      () => act(guard, { operation: 'restore-data', dataPath: '/home/ubuntu/zeus-ai/data/ai-host.sqlite' }),
+      /refusing to restore-data/,
+    )
     assert.throws(
       () => act(guard, { operation: 'restore-data', dataPath: '/home/ubuntu/zeus-admin/data/admin.sqlite' }),
       /refusing to restore-data/,
     )
-    assert.deepEqual(docker.events, ['restore:/home/ubuntu/zeus-ai/data/ai-host.sqlite'])
+    assert.deepEqual(docker.events, [])
+  })
+
+  test('an Admin deployment restores its own database and not the AI one', () => {
+    const scope = scopeFor('admin', ['admin'])
+    const docker = host()
+    const guard = guardFor(scope, docker, [])
+    act(guard, { operation: 'restore-data', dataPath: '/home/ubuntu/zeus-admin/data/admin.sqlite' })
+    assert.throws(
+      () => act(guard, { operation: 'restore-data', dataPath: '/home/ubuntu/zeus-ai/data/ai-host.sqlite' }),
+      /refusing to restore-data/,
+    )
+    assert.deepEqual(docker.events, ['restore:/home/ubuntu/zeus-admin/data/admin.sqlite'])
   })
 
   test('an AI deployment still cannot reach the Playground', () => {
-    const scope = scopeFor('ai', ['ai-host', 'ai-workbench'])
+    const scope = scopeFor('ai', ['ai-workbench'])
     const docker = host()
     const guard = guardFor(scope, docker, [])
     assert.throws(

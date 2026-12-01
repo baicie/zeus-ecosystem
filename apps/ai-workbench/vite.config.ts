@@ -89,6 +89,20 @@ export default defineConfig({
     __ZEUS_AI_HOST__: JSON.stringify(process.env.ZEUS_AI_HOST_ORIGIN ?? ''),
     __ZEUS_AI_DEMO__: JSON.stringify(demo),
     __ZEUS_AI_DEMO_BASE__: JSON.stringify(demo ? demoBase : '/'),
+    /*
+     * Whether the "Agent" mode exists in this build at all.
+     *
+     * The Host mode talks to `/ai-host/`, a companion service the deployed
+     * unit no longer runs: with BYOK the reader's own provider is the upstream.
+     * A build that still offered the mode would let a reader pick it and get a
+     * 404 from an endpoint that is deliberately gone.
+     *
+     * Default `false`, because the default build is the one that ships. The
+     * development build opts in with ZEUS_AI_HOST_MODE=on, which is also what
+     * the Host protocol tests set — they drive a real Host on localhost and
+     * need the mode to exist.
+     */
+    __ZEUS_AI_HOST_MODE__: JSON.stringify(process.env.ZEUS_AI_HOST_MODE === 'on'),
   },
   /*
    * No `resolve.alias`.

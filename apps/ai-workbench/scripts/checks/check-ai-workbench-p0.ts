@@ -616,6 +616,8 @@ async function main(): Promise<void> {
 
   process.env.ZEUS_AI_HOST_ORIGIN = `http://127.0.0.1:${HOST_PORT}`
   process.env.ZEUS_AI_UPSTREAM_TOKEN = HOST_TOKEN
+  /* This gate drives a real Host, so the Host mode has to exist in the build. */
+  process.env.ZEUS_AI_HOST_MODE = 'on'
 
   const host = await startAiHost({
     port: HOST_PORT,

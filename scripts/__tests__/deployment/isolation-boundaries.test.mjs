@@ -49,7 +49,7 @@ const LAYOUT = {
     workbench: 'zeus-ai-workbench',
   },
   ports: { playgroundHost: 18080, playgroundSandbox: 18081, admin: 8080, workbench: 8083 },
-  dataDirs: { admin: '/srv/admin-data', ai: '/srv/ai-data' },
+  dataDirs: { admin: '/home/ubuntu/zeus-admin/data', ai: '/home/ubuntu/zeus-ai/data' },
 }
 
 const playground = buildDeploymentScope({
@@ -63,7 +63,7 @@ const ai = buildDeploymentScope({
   unit: 'ai',
   topology,
   layout: LAYOUT,
-  products: ['ai-host', 'ai-workbench'],
+  products: ['ai-workbench'],
 })
 
 /** Records what would have been executed. */
@@ -222,14 +222,14 @@ describe('I.6 — a backup manifest naming another unit', () => {
   })
 
   test('a path that only shares a prefix is not contained', () => {
-    const { calls } = attempt(ai, { operation: 'restore-data', dataPath: '/srv/ai-data-other/ai.sqlite' })
+    const { calls } = attempt(ai, { operation: 'restore-data', dataPath: '/home/ubuntu/zeus-ai/data-other/ai.sqlite' })
     assert.deepEqual(calls, [])
   })
 
   test('the scoped Playground layout carries no data directory at all', () => {
     const scoped = scopedLayout(LAYOUT, playground)
     assert.deepEqual(scoped.dataDirs, {})
-    assert.equal(scopeOwnsDataDirectory(playground, '/srv/admin-data'), false)
+    assert.equal(scopeOwnsDataDirectory(playground, '/home/ubuntu/zeus-admin/data'), false)
   })
 })
 

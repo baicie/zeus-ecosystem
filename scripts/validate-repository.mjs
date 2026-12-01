@@ -88,6 +88,25 @@ function validateProducts(root, errors) {
     if (seen.has(id)) errors.push(`products.json: duplicate productId ${id}`)
     seen.add(id)
 
+    /*
+     * ## `deploymentUnit: null` is a statement, not a gap
+     *
+     * A product the repository builds and tests but does not deploy — the
+     * reference AI Host is one — declares `null`. Requiring a string forced a
+     * choice between claiming a unit that does not run it and removing the
+     * product from the contract, and both are wrong: the product exists, is
+     * built, and has contract tests, and it is not deployed.
+     *
+     * The field is still required; what changed is that `null` is an accepted
+     * value for it. A missing field is still an error, because a product whose
+     * deployment status nobody stated is a product somebody forgot.
+     */
+    if (product.deploymentUnit === null) {
+      if (product.deployedBy !== undefined) {
+        errors.push(`${id}: declares no deploymentUnit but names deployedBy`)
+      }
+      continue
+    }
     if (typeof product.deploymentUnit !== 'string' || !product.deploymentUnit) {
       errors.push(`${id}: no deploymentUnit`)
       continue

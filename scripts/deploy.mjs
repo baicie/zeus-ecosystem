@@ -1041,12 +1041,20 @@ async function stageSimulate(values) {
       {
         productId: 'ai-workbench',
         url: layout.products['ai-workbench'],
+        /*
+         * The health URL still names the Host, because this manifest is the
+         * `full-stack` shape's: that compose file declares the service, and
+         * the local integration run drives it. A production AI deployment
+         * builds its manifest from `createOnlineManifest` with the unit's own
+         * products, where no Host exists.
+         */
         healthUrl: `${layout.products['ai-workbench']}ai-host/health`,
         coreCommit: pair.coreCommit,
         uiCommit: pair.uiCommit,
         imageDigest: images['ai-workbench'].imageDigest,
         deploymentUnit: 'ai',
-        persistence: 'sqlite',
+        /* The workbench keeps its state in the reader's browser, not a database. */
+        persistence: 'browser-storage',
       },
     ],
   })
@@ -1991,10 +1999,18 @@ async function stageApprove(values) {
   }
 
   const unit = values.unit ?? 'full-stack'
+  /*
+   * The AI unit is the workbench alone.
+   *
+   * `full-stack` still runs the Host — it is the local integration shape and
+   * `host-validation/compose.yml` declares the service — so the pair appears
+   * there and nowhere else. A production AI deployment that still named both
+   * would plan for a service its compose does not declare.
+   */
   const units = {
     'full-stack': ['playground', 'admin', 'ai-host', 'ai-workbench'],
     admin: ['admin'],
-    ai: ['ai-host', 'ai-workbench'],
+    ai: ['ai-workbench'],
     playground: ['playground'],
   }
   if (!units[unit]) {
@@ -2336,7 +2352,18 @@ async function stageProduction(values) {
    */
   const secretsFile = resolve(values['env-file'])
   const needsAdminCredentials = productionUnit === 'full-stack' || productionUnit === 'admin'
-  const needsAiCredentials = productionUnit === 'full-stack' || productionUnit === 'ai'
+  /*
+   * ## The AI unit needs no AI credentials
+   *
+   * It required `ZEUS_AI_TOKENS` and `ZEUS_AI_TENANTS` because the Host
+   * validated them. The Host is not deployed: the reader's BYOK key is the
+   * only credential in play, and it never reaches this process.
+   *
+   * `full-stack` still runs the Host — it is the local integration shape, and
+   * `host-validation/compose.yml` declares the service — so it still needs
+   * them.
+   */
+  const needsAiCredentials = productionUnit === 'full-stack'
 
   const requiredSecrets = []
   if (needsAdminCredentials) {

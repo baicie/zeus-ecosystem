@@ -44,7 +44,7 @@ function layout() {
       workbench: 'zeus-ai-workbench',
     },
     ports: { playgroundHost: 18080, playgroundSandbox: 18081, admin: 8080, workbench: 8083 },
-    dataDirs: { admin: '/srv/zeus-admin/data', ai: '/srv/zeus-ai/data' },
+    dataDirs: { admin: '/home/ubuntu/zeus-admin/data', ai: '/home/ubuntu/zeus-ai/data' },
   }
 }
 
@@ -59,7 +59,7 @@ const aiScope = buildDeploymentScope({
   unit: 'ai',
   topology,
   layout: layout(),
-  products: ['ai-host', 'ai-workbench'],
+  products: ['ai-workbench'],
 })
 
 /** Records every Docker call that was allowed to run. */
@@ -162,18 +162,38 @@ describe('authorizeMutation', () => {
      */
     const verdict = authorizeMutation(playgroundScope, {
       operation: 'restore-data',
-      dataPath: '/srv/zeus-admin/data/admin.sqlite',
+      dataPath: '/home/ubuntu/zeus-admin/data/admin.sqlite',
     })
     assert.equal(verdict.decision, DECISIONS.REFUSED)
-    assert.ok(verdict.problems.some(problem => problem.includes('/srv/zeus-admin/data')))
+    assert.ok(verdict.problems.some(problem => problem.includes('/home/ubuntu/zeus-admin/data')))
   })
 
   test('a data restore inside the scope is authorized', () => {
-    const verdict = authorizeMutation(aiScope, {
+    /*
+     * The AI unit is stateless now — the workbench is BYOK and keeps nothing
+     * server-side — so the unit that still owns a database is the one that
+     * shows a restore being permitted.
+     */
+    const adminScope = buildDeploymentScope({
+      unit: 'admin',
+      topology,
+      layout: layout(),
+      products: ['admin'],
+    })
+    const verdict = authorizeMutation(adminScope, {
       operation: 'restore-data',
-      dataPath: '/srv/zeus-ai/data/ai-host.sqlite',
+      dataPath: '/home/ubuntu/zeus-admin/data/admin.sqlite',
     })
     assert.equal(verdict.decision, DECISIONS.AUTHORIZED)
+  })
+
+  test('the AI unit has no data path to restore at all', () => {
+    const verdict = authorizeMutation(aiScope, {
+      operation: 'restore-data',
+      dataPath: '/home/ubuntu/zeus-ai/data/ai-host.sqlite',
+    })
+    assert.equal(verdict.decision, DECISIONS.REFUSED)
+    assert.ok(verdict.problems.some(problem => problem.includes('none')))
   })
 
   test('a data path that only shares a prefix is refused', () => {

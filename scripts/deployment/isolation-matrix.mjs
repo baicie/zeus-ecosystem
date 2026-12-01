@@ -63,7 +63,11 @@ const ROOT = process.cwd()
 const UNITS = [
   { id: 'playground', products: ['playground'] },
   { id: 'admin', products: ['admin'] },
-  { id: 'ai', products: ['ai-host', 'ai-workbench'] },
+  /*
+   * The AI unit is the workbench alone: BYOK means the reader's provider is the
+   * upstream, and no Host is deployed beside it.
+   */
+  { id: 'ai', products: ['ai-workbench'] },
 ]
 
 /**
@@ -74,7 +78,6 @@ const UNITS = [
 const TRANSACTION_KEY = {
   playground: 'playground',
   admin: 'admin',
-  'ai-host': 'aiHost',
   'ai-workbench': 'workbench',
 }
 
@@ -105,6 +108,48 @@ function imageId(tag) {
 function imagePlatform(tag) {
   return tryDocker(['image', 'inspect', tag, '--format', '{{.Os}}/{{.Architecture}}'])
 }
+
+/**
+ * Whether a container belongs to a matrix stack.
+ *
+ * ## Why this asks Docker instead of reading the name
+ *
+ * A name heuristic cannot answer it. Production's containers are
+ * `zeus-playground`, `zeus-admin`, `zeus-ai-host` and `zeus-ai-workbench`; a
+ * matrix stack is `zeus-<run>-playground` and so on. Distinguishing them by
+ * segment count works until it does not — `zeus-ai-workbench` is a production
+ * name whose last two segments are `ai-workbench`, and a first attempt at this
+ * classified it as a matrix container. Deleting on that answer would have
+ * removed the running AI workbench.
+ *
+ * The compose project label is what a matrix stack actually is: every one is
+ * created with `--project-name zeus-<run>-<unit>`, and the project name is the
+ * one thing an operator cannot change without recreating the container.
+ *
+ * ## The rule
+ *
+ * A matrix project is `zeus-<run>-<unit>` where `unit` is one of the three
+ * matrix units and `run` is not the literal production project. Production's
+ * projects are `zeus-playground`, `zeus-admin` and `zeus-ai-workbench`, whose
+ * names have no separate run segment.
+ */
+function isMatrixContainer(name) {
+  const raw = tryDocker(['inspect', name, '--format', '{{index .Config.Labels "com.docker.compose.project"}}'])
+  if (!raw) return false
+  const match = /^zeus-(.+)-(playground|admin|ai)$/.exec(raw)
+  if (!match) return false
+  /*
+   * `zeus-ai-workbench` does not match: the pattern requires the last segment
+   * to be `playground`, `admin` or `ai`, and that name ends in `workbench`.
+   * The explicit exclusion below covers the case where a run id happens to be
+   * `ai` — `zeus-ai-workbench` would then parse as run `ai`, unit `workbench`,
+   * which is not a matrix unit either.
+   */
+  return !PRODUCTION_PROJECTS.has(raw)
+}
+
+/** The compose projects production runs. Never a matrix stack. */
+const PRODUCTION_PROJECTS = new Set(['zeus-playground', 'zeus-admin', 'zeus-ai-workbench'])
 
 /** Every container whose name starts with this run's prefix. */
 function runContainers(run) {
@@ -227,7 +272,6 @@ function containersFor(run) {
   return {
     playground: `zeus-${run}-playground`,
     admin: `zeus-${run}-admin`,
-    aiHost: `zeus-${run}-ai-host`,
     workbench: `zeus-${run}-workbench`,
   }
 }
@@ -293,33 +337,18 @@ function composeEnvironment({ run, images, basePort, dataRoot, outDir, variant =
     ZEUS_PLAYGROUND_SANDBOX_ORIGIN: `http://127.0.0.1:${ports.playgroundSandbox}`,
     ZEUS_PLAYGROUND_HOST_ORIGIN: `http://127.0.0.1:${ports.playgroundHost}`,
 
-    ZEUS_AI_HOST_IMAGE: imageOf('ai-host'),
-    ZEUS_AI_HOST_CONTAINER: `zeus-${run}-ai-host`,
     ZEUS_AI_WORKBENCH_IMAGE: imageOf('ai-workbench'),
     ZEUS_AI_WORKBENCH_CONTAINER: `zeus-${run}-workbench`,
     ZEUS_AI_WORKBENCH_PORT: String(ports.workbench),
-    ZEUS_AI_DATA_DIR: path.join(dataRoot, 'ai'),
-    ZEUS_AI_ORIGINS: `http://127.0.0.1:${ports.workbench}`,
-    ZEUS_AI_HOST_ENV_FILE: path.join(outDir, 'ai-host.env'),
     ZEUS_AI_WORKBENCH_ENV_FILE: path.join(outDir, 'ai-workbench.env'),
   }
-  fs.writeFileSync(
-    env.ZEUS_AI_HOST_ENV_FILE,
-    [
-      'ZEUS_AI_HOST=0.0.0.0',
-      'ZEUS_AI_WORKSPACE=/data/workspace',
-      'ZEUS_AI_DB=/data/ai-host.sqlite',
-      'ZEUS_AI_WORKSPACE_ID=reference',
-      'ZEUS_AI_TOKENS=[]',
-      '',
-    ].join('\n'),
-    { mode: 0o600 },
-  )
-  fs.writeFileSync(
-    env.ZEUS_AI_WORKBENCH_ENV_FILE,
-    ['ZEUS_AI_UPSTREAM_TOKEN=matrix-token-1234', ''].join('\n'),
-    { mode: 0o600 },
-  )
+  /*
+   * The workbench reads one thing from its env file, and it is optional: the
+   * BYOK CSP source list. The unit is stateless — no database, no workspace,
+   * no upstream token — so this file exists to prove the deployment does not
+   * need anything in it.
+   */
+  fs.writeFileSync(env.ZEUS_AI_WORKBENCH_ENV_FILE, '', { mode: 0o600 })
 
   const file = path.join(outDir, 'compose.env')
   fs.writeFileSync(
@@ -661,7 +690,21 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
        * with the name of the process rather than a compose error.
        */
       const holderName = holder.split('\t')[0]
-      if (holderName.startsWith('zeus-') && /-iso\d+-|_iso\d+-/.test(holderName)) {
+      /*
+       * A leftover from *any* matrix run is this matrix's to remove.
+       *
+       * The run id changes every invocation, so a run that died before its
+       * own `downAll` holds the ports under a name the next invocation does
+       * not recognise — and every retry then fails on the previous attempt's
+       * container. The prefix and the `-<unit>` shape are what identify a
+       * matrix stack; the run id is not.
+       *
+       * The check is still narrow: a container must both start with `zeus-`
+       * and be one of this matrix's unit names. Production's containers are
+       * `zeus-playground`, `zeus-admin` and `zeus-ai-workbench` — no run id
+       * segment — and a production container can never match.
+       */
+      if (isMatrixContainer(holderName)) {
         tryDocker(['rm', '-f', holderName])
       } else {
         throw new Error(`port ${port} is held by ${holderName} before ${unit.id}; the matrix does not take ports from other stacks`)
@@ -820,18 +863,16 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
    * ## The target's containers are named, not prefix-matched
    *
    * `zeus-${run}-${unit.id}-` is right for `playground` and `admin` and wrong
-   * for `ai`, whose containers are `...-ai-host` and `...-workbench` — the
-   * workbench does not carry the unit id at all. Matching by prefix made the
-   * AI workbench look foreign in its own deployment, and its legitimate
-   * replacement was reported as an isolation breach.
+   * for a unit whose container name does not carry the unit id — the AI unit's
+   * workbench is `...-workbench`, not `...-ai-workbench` under the run prefix.
+   * Matching by prefix made the workbench look foreign in its own deployment,
+   * and its legitimate replacement was reported as an isolation breach.
    *
    * The names come from the same map the compose environment uses, so the
    * assertion and the stack cannot disagree about what this deployment owns.
    */
   const owned = containersFor(run)
-  const targetContainers = new Set(
-    unit.id === 'ai' ? [owned.aiHost, owned.workbench] : [owned[unit.id]],
-  )
+  const targetContainers = new Set([owned[unit.id]])
   const foreignNames = new Set(Object.keys(before).filter(name => !targetContainers.has(name)))
 
   for (const event of events) {

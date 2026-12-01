@@ -279,6 +279,57 @@ describe('publication set', () => {
   })
 })
 
+describe('the token endpoint is asked for, not guessed', () => {
+  test('a registry that challenges with its own realm is followed', async () => {
+    /*
+     * GHCR answers at `/token`; Tencent's registry at `/service/token` with
+     * `service=token-service`. The guessed path returned 404 there, which this
+     * module reported as "credentials were not accepted" — the same sentence it
+     * gives for a wrong password, so the two problems read alike.
+     */
+    const seen = []
+    const fake = await registry((request, response) => {
+      if (request.url === '/v2/') {
+        response.writeHead(401, {
+          'www-authenticate': 'Bearer realm="https://ccr.example.com/service/token",service="token-service"',
+        }).end('{}')
+        return
+      }
+      seen.push(request.url)
+      if (request.url.startsWith('/service/token')) {
+        response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ token: 't' }))
+        return
+      }
+      response.writeHead(404).end('{}')
+    })
+
+    /*
+     * `fake.fetchImpl` rewrites every request's origin to the loopback server
+     * and keeps the path and query, which is exactly the part under test: the
+     * realm's host is unreachable from here, and what this asserts is that the
+     * *path and query* came from the challenge rather than from the guess.
+     */
+    const state = await registryTagState('ccr.example.com/zeus123/admin:probe', {
+      fetch: fake.fetchImpl,
+      credentials: { source: 'test', username: 'u', password: 'p' },
+    })
+
+    assert.equal(state.status, 'ABSENT')
+    assert.ok(seen.some(url => url.includes('/service/token')), `token endpoint was not followed: ${seen.join(', ')}`)
+    /*
+     * The query is URL-encoded by construction (`:` and `/` become `%3A` and
+     * `%2F`), so it is decoded before comparing — asserting on the raw string
+     * would be asserting on `URLSearchParams`' escaping.
+     */
+    const queries = seen.map(entry => decodeURIComponent(entry))
+    assert.ok(queries.some(url => url.includes('service=token-service')), 'the challenge service was not forwarded')
+    assert.ok(
+      queries.some(url => url.includes('scope=repository:zeus123/admin:pull')),
+      `the repository scope was not requested: ${queries.join(', ')}`,
+    )
+  })
+})
+
 describe('credentials', () => {
   test('a docker config auth entry is usable and never echoed in the result', async () => {
     const home = mkdtempSync(join(tmpdir(), 'zeus-docker-'))

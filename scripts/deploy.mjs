@@ -652,6 +652,52 @@ const PRODUCT_TO_MANIFEST = {
   'ai-workbench': ['ai-workbench'],
 }
 
+
+/**
+ * Adds the build identity an image carries to the resolved image entry.
+ *
+ * ## Why the production path needs this and did not have it
+ *
+ * `stageSimulate` reads each image's `build-info.json` and derives
+ * `artifactDigest` from it, because the acceptance manifest requires that
+ * digest before any product is serving. `stageProduction` resolved images and
+ * stopped — so the manifest it wrote carried no `artifactDigest` and the
+ * acceptance refused every product with `must be sha256:<64 hex>`.
+ *
+ * The value is read from the image, not computed here: the build wrote it, and
+ * a number invented at deployment time would describe nothing.
+ */
+function attachImageBuildInfo({ images, products }) {
+  const declarations = readProducts(root).products
+
+  for (const [product, image] of Object.entries(images)) {
+    if (!products.includes(product)) continue
+
+    const declaration = declarations.find(entry => entry.productId === product)
+    if (!declaration) continue
+
+    const buildInfo = readImageBuildInfo(declaration, image.imageDigest)
+    if (!buildInfo.present) {
+      if (declaration.staticArtifact) {
+        throw new Error(
+          `${product}: the image carries no build-info.json; the acceptance manifest would name a bundle nobody can identify`,
+        )
+      }
+      continue
+    }
+
+    image.buildInfo = buildInfo.info
+    image.artifactDigest =
+      typeof buildInfo.info.artifactDigest === 'string'
+        ? buildInfo.info.artifactDigest
+        : artifactDigestFromImage(product, declaration, image.imageDigest)
+    image.artifactDigestSource =
+      typeof buildInfo.info.artifactDigest === 'string' ? 'build-info' : 'computed-from-image'
+  }
+
+  return images
+}
+
 // ---------------------------------------------------------------------------
 // preflight
 
@@ -2170,6 +2216,12 @@ async function stageProduction(values) {
     )
   }
   assertOnePlatform(images)
+
+  /*
+   * The build identity each image carries, which the acceptance manifest needs
+   * before anything is serving.
+   */
+  attachImageBuildInfo({ images, products: plannedProducts })
 
   /*
    * The plan has to describe this release and this topology, not just the

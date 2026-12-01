@@ -1,0 +1,46 @@
+{
+  "schema": "zeus.ecosystem.deployment-isolation/v1",
+  "candidateId": "sha256:rc8-ecosystem-fca2a28b5f07",
+  "toolingCommit": "fca2a28b5f079cfddbdf2eb7a46a2518d86251de",
+  "scopePolicySha256": "sha256:0100f74fffdb79f92182662443149b4dadf935283d53beec776ffdb3489e1bb5",
+  "measuredAt": "2026-12-01T14:16:49.044Z",
+  "productionTopologyCompatible": true,
+  "dimensions": {
+    "DEPLOYMENT_ISOLATION": "PASS",
+    "PRODUCTION_TOPOLOGY_COMPATIBILITY": "PASS"
+  },
+  "cases": [
+    {
+      "unit": "playground",
+      "scenario": "successful-deployment",
+      "targetAcceptance": "PASS",
+      "targetRecovery": "NOT_APPLICABLE",
+      "foreignContainerMutations": 0,
+      "foreignDataMutations": 0,
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    },
+    {
+      "unit": "admin",
+      "scenario": "successful-deployment",
+      "targetAcceptance": "PASS",
+      "targetRecovery": "NOT_APPLICABLE",
+      "foreignContainerMutations": 0,
+      "foreignDataMutations": 0,
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    },
+    {
+      "unit": "ai",
+      "scenario": "successful-deployment",
+      "targetAcceptance": "PASS",
+      "targetRecovery": "NOT_APPLICABLE",
+      "foreignContainerMutations": 0,
+      "foreignDataMutations": 0,
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    }
+  ],
+  "passed": true,
+  "problems": []
+}

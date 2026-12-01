@@ -37,6 +37,12 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { RELEASE_PRODUCTS, preflightRelease } from './publish-preflight.mjs'
+import {
+  mirrorConfig,
+  mirrorRepository,
+  mirrorStatus,
+  publicRepository,
+} from './registry-config.mjs'
 import { registryTagState } from './registry-tag-state.mjs'
 import { verifyPublishedArtifact } from './verify-artifact.mjs'
 
@@ -78,12 +84,27 @@ function sha256File(path) {
 }
 
 /**
- * The repository a product is published to.
+ * The registries a release is published to.
  *
- * One place, derived from the product id, so a report cannot name a repository
- * the push did not use.
+ * `targets` is what the plan iterates: the public registry always, the mirror
+ * when one is configured. A product is published per target, so "pushed" means
+ * every configured target holds it.
+ *
+ * See `registry-config.mjs` for why there are two and what each means.
  */
-const repositoryFor = product => `ghcr.io/baicie/zeus-${product}`
+function releaseTargets(environment = process.env) {
+  const status = mirrorStatus(environment)
+  const targets = [
+    { name: 'public', repository: product => publicRepository(product) },
+  ]
+  if (status.configured) {
+    targets.push({
+      name: 'mirror',
+      repository: product => mirrorRepository(product, mirrorConfig(environment)),
+    })
+  }
+  return { targets, mirror: status }
+}
 
 /**
  * What to do with one product, decided from the registry's own answer.
@@ -93,18 +114,18 @@ const repositoryFor = product => `ghcr.io/baicie/zeus-${product}`
  *   PRESENT, different → refuse (a published tag is not ours to rewrite)
  *   UNKNOWN    → refuse (the state is not known, and guessing is destructive)
  */
-async function planProduct({ product, commit, tagSuffix }) {
-  const tag = `${repositoryFor(product)}:${tagSuffix}`
+async function planProduct({ product, commit, tagSuffix, target }) {
+  const tag = `${target.repository(product)}:${tagSuffix}`
   const localTag = `zeus-${product}:publish`
 
   const state = await registryTagState(tag)
 
   if (state.status === 'UNKNOWN') {
-    return { product, tag, localTag, state, action: 'REFUSE', why: state.reason }
+    return { product, target: target.name, repository: target.repository(product), tag, localTag, state, action: 'REFUSE', why: state.reason }
   }
 
   if (state.status === 'ABSENT') {
-    return { product, tag, localTag, state, action: 'PUSH' }
+    return { product, target: target.name, repository: target.repository(product), tag, localTag, state, action: 'PUSH' }
   }
 
   /*
@@ -127,7 +148,7 @@ async function planProduct({ product, commit, tagSuffix }) {
     }
   }
   if (!localConfig.ok) {
-    return { product, tag, localTag, state, action: 'REFUSE', why: `the local tag ${localTag} does not exist` }
+    return { product, target: target.name, repository: target.repository(product), tag, localTag, state, action: 'REFUSE', why: `the local tag ${localTag} does not exist` }
   }
   if (remoteConfig.digest !== localConfig.value) {
     return {
@@ -146,6 +167,8 @@ async function planProduct({ product, commit, tagSuffix }) {
 
   return {
     product,
+    target: target.name,
+    repository: target.repository(product),
     tag,
     localTag,
     state,
@@ -189,7 +212,6 @@ async function remoteConfigDigest(tag) {
  */
 function pushProduct({ product, tag }) {
   const localTag = `zeus-${product}:publish`
-  const repository = repositoryFor(product)
 
   const tagged = tryDocker(['tag', localTag, tag])
   if (!tagged.ok) return { ok: false, why: `docker tag failed: ${tagged.why}` }
@@ -275,10 +297,27 @@ async function main() {
   console.log('preflight: four products match this commit, lockfile and acceptance evidence')
 
   /* ---- 2. what the registry says, for all four, before pushing any ------ */
+  /*
+   * Every product on every configured target, before the first push.
+   *
+   * The mirror is planned exactly like the public registry: a tag that already
+   * holds a different build refuses, and the same build reuses. That is what
+   * makes a second `publish` after a partial failure converge instead of
+   * overwriting — the mirror is not a "just push again" escape hatch.
+   */
+  const mirrorState = mirrorStatus()
+  if (mirrorState.invalid) {
+    console.error(`REFUSED: the mirror configuration is unusable: ${mirrorState.why}`)
+    return 2
+  }
+
+  const { targets, mirror } = releaseTargets()
   const tagSuffix = commit.slice(0, 12)
   const plans = []
-  for (const product of RELEASE_PRODUCTS) {
-    plans.push(await planProduct({ product, commit, tagSuffix }))
+  for (const target of targets) {
+    for (const product of RELEASE_PRODUCTS) {
+      plans.push(await planProduct({ product, commit, tagSuffix, target }))
+    }
   }
 
   /*
@@ -307,9 +346,11 @@ async function main() {
       confirmedAt: new Date().toISOString(),
       dryRun: true,
       conclusion: 'DRY_RUN',
+      mirrors: mirror,
       products: plans.map(plan => ({
         product: plan.product,
-        reference: repositoryFor(plan.product),
+        target: plan.target,
+        reference: plan.repository,
         tag: plan.tag,
         sourceCommit: commit,
         lockfileSha256,
@@ -336,13 +377,15 @@ async function main() {
     lockfileSha256,
     confirmedAt: new Date().toISOString(),
     dryRun: false,
+    mirrors: mirror,
     products: [],
   }
 
   for (const plan of plans) {
     const entry = {
       product: plan.product,
-      reference: repositoryFor(plan.product),
+      target: plan.target,
+      reference: plan.repository,
       tag: plan.tag,
       sourceCommit: commit,
       lockfileSha256,
@@ -381,7 +424,7 @@ async function main() {
 
     const accepted = preflight.products.find(candidate => candidate.product === plan.product)
     const verification = verifyPublishedArtifact({
-      repository: repositoryFor(plan.product),
+      repository: plan.repository,
       manifestDigest: pushed.digest,
       expectedImageId: accepted?.imageId,
       expectedPlatform: accepted?.platform,
@@ -415,8 +458,17 @@ async function main() {
     )
   }
 
+  /*
+   * Complete means every configured target holds every product.
+   *
+   * A mirror that is configured but did not receive the image is an incomplete
+   * release, not a warning: the deployment host that needs it cannot pull, and
+   * a report saying PUSHED while half the addresses 404 is the kind of
+   * partial success that gets discovered during an incident.
+   */
+  const expected = RELEASE_PRODUCTS.length * targets.length
   const complete =
-    report.products.length === RELEASE_PRODUCTS.length &&
+    report.products.length === expected &&
     report.products.every(entry => entry.status === 'PUSHED' || entry.status === 'REUSED')
 
   const final = { ...report, conclusion: complete ? 'PUSHED' : 'INCOMPLETE' }

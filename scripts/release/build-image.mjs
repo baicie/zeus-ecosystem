@@ -27,8 +27,15 @@ import { pathToFileURL } from 'node:url'
 
 import { createBuildInfo } from './build-info.mjs'
 
-const REGISTRY = 'ghcr.io'
-const OWNER = 'baicie'
+/*
+ * Where a pushed image goes, in one place.
+ *
+ * `registry-config.mjs` owns the answer because the publish path and the
+ * deployment path have to agree about it: an image recorded against a
+ * repository the publish never used is an evidence file about a different
+ * artefact.
+ */
+import { publicRepository } from './registry-config.mjs'
 
 /** Reads the product declarations. */
 export function readProducts(root) {
@@ -63,7 +70,7 @@ function docker(args, options = {}) {
  * pushed. Kept separate from the tag so the evidence can say which one exists.
  */
 export function imageReference(product, tag) {
-  return `${REGISTRY}/${OWNER}/${product}:${tag}`
+  return `${publicRepository(product)}:${tag}`
 }
 
 /**

@@ -213,7 +213,7 @@ async function remoteConfigDigest(tag) {
  * The digest is then pulled back by digest, because a push that only half-landed
  * still prints success.
  */
-export function pushProduct({ product, tag, repository }) {
+export function pushProduct({ product, tag, repository, platform }) {
   const localTag = `zeus-${product}:publish`
 
   const tagged = tryDocker(['tag', localTag, tag])
@@ -236,7 +236,17 @@ export function pushProduct({ product, tag, repository }) {
    * necessarily the one this product is being published to.
    */
   const digest = inspect.value.slice(inspect.value.indexOf('@') + 1)
-  const pulled = tryDocker(['pull', `${repository}@${digest}`])
+
+  /*
+   * The pull-back asks for the platform this release is about.
+   *
+   * A bare `docker pull` resolves for the host running it, so publishing amd64
+   * from an arm64 machine reported `no matching manifest for linux/arm64/v8`
+   * after a push that had succeeded — the image was there, and what was asked
+   * for was an architecture it does not have.
+   */
+  const platformArgs = typeof platform === 'string' && platform !== '' ? ['--platform', platform] : []
+  const pulled = tryDocker(['pull', ...platformArgs, `${repository}@${digest}`])
   if (!pulled.ok) {
     return { ok: false, why: `pushed, but ${repository}@${digest} cannot be pulled back: ${pulled.why}`, digest }
   }
@@ -444,7 +454,7 @@ async function main() {
     const pushed =
       plan.action === 'REUSE'
         ? { ok: true, digest: plan.state.manifestDigest, configDigest: plan.remoteConfigDigest }
-        : pushProduct(plan)
+        : pushProduct({ ...plan, platform: entry.platform })
 
     if (!pushed.ok) {
       report.products.push({ ...entry, status: 'FAILED', manifestDigest: null, detail: pushed.why })

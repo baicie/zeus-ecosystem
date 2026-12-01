@@ -72,9 +72,25 @@ export function verifyPublishedArtifact({ repository, manifestDigest, expectedIm
    * cannot. Pulling by tag and inspecting would prove the tag resolves to
    * something pullable, which is a weaker claim than the one being made.
    */
-  const pulled = attempt(['pull', reference])
+  /*
+   * The pull names the platform when the caller knows it.
+   *
+   * `docker pull` with no `--platform` resolves for the *host* the pull runs
+   * on. Publishing from an Apple-silicon machine to an amd64 deployment
+   * therefore failed verification with `no matching manifest for linux/arm64/v8
+   * in the manifest list entries` — a correct refusal for the wrong reason: the
+   * image was fine, and what could not be pulled was its arm64 sibling, because
+   * there is none.
+   *
+   * With the platform named, the pull asks the registry for the image this
+   * release is about, which is what the rest of the checks then inspect.
+   */
+  const platformArgs = typeof expectedPlatform === 'string' && expectedPlatform !== ''
+    ? ['--platform', expectedPlatform]
+    : []
+  const pulled = attempt(['pull', ...platformArgs, reference])
   if (!pulled.ok) {
-    return { ok: false, problems: [`${reference} cannot be pulled: ${pulled.why}`] }
+    return { ok: false, problems: [`${reference} cannot be pulled${platformArgs.length ? ` for ${expectedPlatform}` : ''}: ${pulled.why}`] }
   }
 
   const inspect = attempt(['image', 'inspect', reference, '--format', '{{json .}}'])

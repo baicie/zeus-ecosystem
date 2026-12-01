@@ -36,6 +36,22 @@ services:
       ZEUS_AI_DB: /data/ai-host.sqlite
       ZEUS_AI_WORKSPACE: /data/workspace
       ZEUS_AI_MODE: ${ZEUS_AI_MODE:-replay}
+      # ## The token set the Host validates, and where it comes from
+      #
+      # The deployment generates a per-run token and tenant record and writes
+      # both into the env file it hands compose. `env_file` above points at the
+      # host's long-lived `host.env`; these two are the deployment's own values,
+      # and naming them here is what puts them *ahead of* that file — compose's
+      # `environment` block takes precedence over `env_file`.
+      #
+      # Without them the stack starts on whatever tokens the host's file has.
+      # That is not a visible failure: the Host is healthy, the workbench
+      # proxies, and every command is rejected 401 because the workbench's
+      # `ZEUS_AI_UPSTREAM_TOKEN` is the deployment's and the Host's list is the
+      # host's. It was found in the isolation matrix, where the two files were
+      # genuinely different.
+      ZEUS_AI_TOKENS: ${ZEUS_AI_TOKENS:-}
+      ZEUS_AI_TENANTS: ${ZEUS_AI_TENANTS:-}
       ZEUS_AI_PUBLIC_REPLAY: ${ZEUS_AI_PUBLIC_REPLAY:-true}
       ZEUS_AI_TRUST_PROXY: ${ZEUS_AI_TRUST_PROXY:-true}
       ZEUS_AI_WORKSPACE_ID: ${ZEUS_AI_WORKSPACE_ID:-reference}
@@ -75,6 +91,10 @@ services:
       - ${ZEUS_AI_WORKBENCH_ENV_FILE:-/home/ubuntu/zeus-ai/workbench.env}
     environment:
       ZEUS_BYOK_CONNECT_SRC: ${ZEUS_BYOK_CONNECT_SRC:-}
+      # The same token the Host's list carries. It is what the workbench's
+      # `/ai-host/` proxy sends upstream, and a mismatch here is a 401 on every
+      # command with both containers healthy.
+      ZEUS_AI_UPSTREAM_TOKEN: ${ZEUS_AI_UPSTREAM_TOKEN:-}
     read_only: true
     tmpfs:
       - /var/cache/nginx

@@ -184,6 +184,24 @@ export function createJournal(options) {
     composeFile: options.composeFile,
     projectName: options.projectName,
     images: options.images,
+    /*
+     * ## The scope is part of the journal or the recovery has none
+     *
+     * A recovery started after a crash has only what the journal holds. The
+     * accident's journal recorded `deploymentUnit: full-stack` for a Playground
+     * deployment, so a recovery reading it would have restored four containers
+     * — the same mistake, one process later.
+     *
+     * `scope` is the frozen record, `scopeSha256` is what an intent is checked
+     * against, and `scopePath` is where the identical document is written so a
+     * human can read what the run believed it owned. A journal without a scope
+     * is refused by recovery rather than inferred from the unit string.
+     */
+    ...(options.scope === undefined ? {} : { scope: options.scope, scopeSha256: options.scope.scopeSha256 }),
+    ...(options.scopePath === undefined ? {} : { scopePath: options.scopePath }),
+    ...(options.previousSnapshotPath === undefined
+      ? {}
+      : { previousSnapshotPath: options.previousSnapshotPath }),
     previousStatePath: path.join(
       transactionDirectory(options.stateDir, options.deployId),
       'previous-state.json',

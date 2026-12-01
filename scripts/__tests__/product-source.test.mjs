@@ -15,11 +15,60 @@
  */
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, test } from 'node:test'
 
 import { BUILD_INPUT_PATHS, productBuildClosure, sourceVerdict } from '../release/product-source.mjs'
 
 const root = process.cwd()
+
+/**
+ * A throwaway repository with three commits: base, a tooling change, a source
+ * change.
+ *
+ * Built with `git` in a temporary directory, so the objects it compares exist
+ * wherever the test runs. The paths are the real ones the predicate reads —
+ * `scripts/release/` for tooling, `apps/admin/src/` for product bytes — so a
+ * change to the path list still fails these cases.
+ */
+function historyFixture() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'zeus-product-source-'))
+  const git = (...args) =>
+    execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args], {
+      cwd: directory,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+  fs.mkdirSync(path.join(directory, 'scripts', 'release'), { recursive: true })
+  fs.mkdirSync(path.join(directory, 'apps', 'admin', 'src'), { recursive: true })
+  fs.writeFileSync(path.join(directory, 'package.json'), '{}\n')
+  fs.writeFileSync(path.join(directory, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n')
+  fs.writeFileSync(path.join(directory, 'pnpm-workspace.yaml'), 'packages: []\n')
+  fs.writeFileSync(path.join(directory, 'scripts', 'release', 'build-info.mjs'), 'export const v = 1\n')
+  fs.writeFileSync(path.join(directory, 'apps', 'admin', 'src', 'main.tsx'), 'export const a = 1\n')
+
+  git('init', '--quiet')
+  git('add', '.')
+  git('commit', '--quiet', '--message', 'base')
+  const base = git('rev-parse', 'HEAD').trim()
+
+  /* Tooling only: a release script, which no product build reads. */
+  fs.writeFileSync(path.join(directory, 'scripts', 'release', 'deploy.mjs'), 'export const d = 1\n')
+  git('add', '.')
+  git('commit', '--quiet', '--message', 'tooling')
+  const tooling = git('rev-parse', 'HEAD').trim()
+
+  /* Product bytes: a file under an app's src, which every build reads. */
+  fs.writeFileSync(path.join(directory, 'apps', 'admin', 'src', 'main.tsx'), 'export const a = 2\n')
+  git('add', '.')
+  git('commit', '--quiet', '--message', 'source')
+  const source = git('rev-parse', 'HEAD').trim()
+
+  return { root: directory, base, tooling, source }
+}
 
 describe('the build-input paths', () => {
   test('include the things a product build reads', () => {
@@ -82,30 +131,39 @@ describe('comparing two commits', () => {
     assert.equal(sourceVerdict({ root, recorded: head, tree: head }).state, 'CURRENT')
   })
 
+  /*
+   * ## The commits these cases compare are made, not named
+   *
+   * They used to be three literal SHAs from this repository's history —
+   * `e1353da0`, `d9b479de`, `96d1e26` — which exist on a developer's clone and
+   * not in CI. `actions/checkout` fetches the branch tip, so `git diff` there
+   * answered `fatal: bad object`, the verdict was `UNKNOWN`, and the two cases
+   * failed on every push while passing locally. The failure message named the
+   * assertion, not the missing object, which is why it read as a logic bug.
+   *
+   * The predicate is about which paths changed between two commits, so the
+   * commits are built here: a base, a tooling-only change on top of it, and a
+   * source change on top of that. The property under test — a tooling commit
+   * does not invalidate an image, a source commit does — is the same, and it
+   * no longer depends on history a shallow clone does not have.
+   */
   test('a commit that changed only tooling is equivalent', () => {
-    /*
-     * `e1353da0` → `d9b479de` is #33, which changed two release scripts and
-     * nothing else. Every image built at the first still describes the second.
-     */
+    const fixture = historyFixture()
     const result = sourceVerdict({
-      root,
-      recorded: 'e1353da0d8827fac6fa83fe5470f2011ad33833c',
-      tree: 'd9b479de4bd0e7d168f8a18bd0f5c38f01cdfd6d',
+      root: fixture.root,
+      recorded: fixture.base,
+      tree: fixture.tooling,
     })
     assert.equal(result.state, 'EQUIVALENT', result.why)
     assert.deepEqual(result.changed, [])
   })
 
   test('a commit that changed an app source file is stale', () => {
-    /*
-     * `d9b479de` → `96d1e26` carries the Admin locale fix: real product bytes.
-     * An implementation that treated any tooling commit as equivalent would pass
-     * the previous case and fail this one.
-     */
+    const fixture = historyFixture()
     const result = sourceVerdict({
-      root,
-      recorded: 'd9b479de4bd0e7d168f8a18bd0f5c38f01cdfd6d',
-      tree: '96d1e26fdaa2622221b291a4ea1df38960289ea6',
+      root: fixture.root,
+      recorded: fixture.tooling,
+      tree: fixture.source,
     })
     assert.equal(result.state, 'STALE')
     assert.ok(result.changed.some(file => file.startsWith('apps/')), result.changed.join(', '))

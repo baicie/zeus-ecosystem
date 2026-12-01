@@ -1,0 +1,28 @@
+# Playground, for an image that predates the nginx template.
+#
+# ## What this adds
+#
+# One thing: the host `nginx.conf`, mounted over `/etc/nginx/conf.d/default.conf`.
+#
+# ## Why it is a separate file and not a variable
+#
+# The base compose has to serve two image generations that need opposite things
+# at that path, and compose cannot choose between them from an environment
+# variable — an empty source is a parse error, `-` becomes a named volume, and a
+# `:?` guard would stop a rollback of the old image dead.
+#
+# A compose override is the mechanism that exists for this. The deployment
+# passes `-f compose.yml -f compose.legacy-nginx.yml` when the image it is about
+# to run has no `/etc/nginx/templates/` directory, and only then.
+#
+# ## Why the mount does not weaken anything
+#
+# The file is the repository's own `apps/playground/deploy/nginx.conf` with the
+# same origins substituted — the same listeners, the same CSP, the same security
+# headers. It has been the production configuration since before the image
+# carried a template. This override restores exactly the startup contract that
+# image was built for.
+services:
+  playground:
+    volumes:
+      - ${ZEUS_PLAYGROUND_NGINX_CONF:-/home/ubuntu/zeus-playground/nginx.conf}:/etc/nginx/conf.d/default.conf:ro

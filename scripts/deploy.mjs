@@ -118,6 +118,7 @@ import {
   validatePlan,
 } from './release/deployment-plan.mjs'
 import { candidateIdentity } from './release/release-candidate.mjs'
+import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -420,6 +421,83 @@ function collectAssignments(list = []) {
     seen.add(key)
   }
   return list
+}
+
+
+/**
+ * What production is running now, in the form the transaction can check.
+ *
+ * ## Two sources, and the second is the one that works
+ *
+ * `--previous product=ref@sha256:…` was the only way to say this, and it can
+ * only express a *manifest* digest — which is not what a container reports. The
+ * transaction compares against the container's image ID, so a plan written that
+ * way either never matched or matched by accident on a daemon where the two
+ * numbers happen to be equal.
+ *
+ * `--previous-from <file>` reads the report `production-image-identities.mjs`
+ * writes, which measured all three numbers on the host and verified each one
+ * against the registry. That report is the only source that can fill in a
+ * config digest, and the config digest is what the comparison needs.
+ *
+ * Both are accepted, and mixing them is an error: a plan whose rollback targets
+ * come from two different readings is a plan that describes neither.
+ */
+function previousImagesFrom(values) {
+  const explicit = values.previous ?? []
+  const fromFile = values['previous-from']
+
+  if (fromFile) {
+    if (explicit.length > 0) {
+      throw new Error(
+        '--previous and --previous-from name the same thing; pass one. ' +
+          'A plan whose rollback targets came from two readings describes neither.',
+      )
+    }
+
+    const file = resolve(fromFile)
+    if (!existsSync(file)) throw new Error(`--previous-from ${file} does not exist`)
+
+    const report = readJson(file)
+    if (report?.schema !== 'zeus.ecosystem.production-image-identities/v1') {
+      throw new Error(
+        `--previous-from ${file} is ${JSON.stringify(report?.schema)}, not zeus.ecosystem.production-image-identities/v1`,
+      )
+    }
+
+    const out = {}
+    for (const identity of report.identities ?? []) {
+      /*
+       * An identity that failed verification is not a rollback target. Writing
+       * one into a plan would make the plan look complete while naming an image
+       * nothing can restore to.
+       */
+      if (!isUsableRollbackTarget(identity).usable) {
+        throw new Error(
+          `--previous-from: ${identity.productId} is not a usable rollback target (${isUsableRollbackTarget(identity).why})`,
+        )
+      }
+
+      out[identity.productId] = {
+        reference: identity.registryReference,
+        manifestDigest: identity.registryReference.split('@')[1],
+        configDigest: identity.measured.configDigest,
+        platform: identity.platform,
+        ...(identity.sourceRevision ? { revision: identity.sourceRevision } : {}),
+      }
+    }
+
+    if (Object.keys(out).length === 0) {
+      throw new Error(`--previous-from ${file} names no products`)
+    }
+    return out
+  }
+
+  return collectAssignments(explicit).reduce((acc, entry) => {
+    const [product, image] = entry.split('=')
+    acc[product] = image
+    return acc
+  }, {})
 }
 
 // ---------------------------------------------------------------------------
@@ -1720,11 +1798,7 @@ async function stageApprove(values) {
     uiRelease: { version: pair.uiVersion, commit: pair.uiCommit },
     deploymentUnit: unit,
     services: selected,
-    expectedCurrentImages: collectAssignments(values.previous ?? []).reduce((acc, entry) => {
-      const [product, image] = entry.split('=')
-      acc[product] = image
-      return acc
-    }, {}),
+    expectedCurrentImages: previousImagesFrom(values),
     layoutSha256: sha256OfFile(resolve(values.layout)),
     composeSha256: sha256OfFile(composeFile),
     releaseEvidenceSha256: sha256OfFile(resolve(values.evidence)),

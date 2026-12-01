@@ -733,6 +733,7 @@ function capturePreviousState(layout, options) {
                 name,
                 image: inspected.image,
                 imageId: inspected.imageId,
+                ...(inspected.platform ? { platform: inspected.platform } : {}),
                 running: inspected.running,
                 ...(inspected.health ? { health: inspected.health } : {}),
                 mounts: inspected.mounts,
@@ -803,8 +804,40 @@ function assertPlanIsCurrent(options, layout, previous) {
          * has four services on it. A first deployment says so and matches only
          * a host where nothing is running.
          */
-        const recorded = plannedImage === 'absent' ? undefined : plannedImage;
-        if (actual !== recorded) {
+        if (plannedImage === 'absent') {
+            if (actual !== undefined) {
+                drift.push(`${product}: plan expects nothing running, container ${layout.containers[key]} runs ${actual}`);
+            }
+            continue;
+        }
+        /*
+         * ## Why an identity object is compared field by field
+         *
+         * A plan string is `repository@sha256:<manifest digest>` and a
+         * container reports a *config* digest. Comparing them directly never
+         * matches — and it fails in both directions: on a daemon where the image
+         * ID is the manifest digest it would accidentally pass, and on one where
+         * it is the config digest it would refuse a correct host.
+         *
+         * The object form carries both numbers, so the container is checked
+         * against the one it actually reports. See
+         * `production-image-identity.mjs` for what each number is.
+         */
+        if (typeof plannedImage === 'object' && plannedImage !== null) {
+            if (actual !== plannedImage.configDigest) {
+                drift.push(
+                    `${product}: plan expects config ${String(plannedImage.configDigest).slice(0, 19)}…, ` +
+                        `container ${layout.containers[key]} runs ${actual ?? 'nothing'}`,
+                );
+            }
+            if (plannedImage.platform !== undefined && container?.platform !== undefined && container.platform !== plannedImage.platform) {
+                drift.push(
+                    `${product}: plan expects ${plannedImage.platform}, container reports ${container.platform}`,
+                );
+            }
+            continue;
+        }
+        if (actual !== plannedImage) {
             drift.push(
                 `${product}: plan expects ${plannedImage}, container ${layout.containers[key]} runs ${actual ?? 'nothing'}`,
             );
@@ -2395,6 +2428,14 @@ function inspectContainer(name) {
     return {
         image: value.Config?.Image ?? value.Image ?? '',
         imageId: value.Image ?? '',
+        /*
+         * The platform, recorded so a plan can refuse a host running the other
+         * architecture. `Platform` is the container's own field; older daemons
+         * report it as `linux/amd64` and this reads it rather than deriving it
+         * from the image, because a container started under emulation differs
+         * from the image it was built for.
+         */
+        ...(typeof value.Platform === 'string' && value.Platform !== '' ? { platform: value.Platform } : {}),
         running: value.State?.Running === true,
         ...(value.State?.Health?.Status
             ? { health: value.State.Health.Status }

@@ -114,8 +114,52 @@ export function validateApprovedPlan(plan) {
     errors.push('expectedCurrentImages must be an object')
   } else {
     for (const [product, image] of Object.entries(plan.expectedCurrentImages)) {
-      if (typeof image !== 'string' || !PINNED_IMAGE.test(image)) {
-        errors.push(`expectedCurrentImages.${product} must be repository@sha256:<64 hex>`)
+      /*
+       * Two accepted shapes, and the second exists because the first cannot be
+       * checked against a running container.
+       *
+       * A string is `repository@sha256:<manifest digest>` — the pullable,
+       * immutable reference a rollback uses. What a container reports is its
+       * *config* digest, and on some daemons that value is the manifest digest
+       * while on others it is not, so a string can only be compared to a
+       * container by asking the registry what it resolves to.
+       *
+       * The object form records both, plus the platform, so the comparison is
+       * a direct one and the plan says which number means what.
+       */
+      if (typeof image === 'string') {
+        if (!PINNED_IMAGE.test(image)) {
+          errors.push(`expectedCurrentImages.${product} must be repository@sha256:<64 hex>`)
+        }
+        continue
+      }
+
+      if (!image || typeof image !== 'object') {
+        errors.push(`expectedCurrentImages.${product} must be a reference string or an identity object`)
+        continue
+      }
+
+      for (const field of ['reference', 'manifestDigest', 'configDigest']) {
+        const value = image[field]
+        const pattern = field === 'reference' ? PINNED_IMAGE : /^sha256:[0-9a-f]{64}$/
+        if (typeof value !== 'string' || !pattern.test(value)) {
+          errors.push(
+            field === 'reference'
+              ? `expectedCurrentImages.${product}.reference must be repository@sha256:<64 hex>`
+              : `expectedCurrentImages.${product}.${field} must be sha256:<64 hex>`,
+          )
+        }
+      }
+      if (typeof image.platform !== 'string' || !/^[a-z0-9]+\/[a-z0-9]+$/.test(image.platform)) {
+        errors.push(`expectedCurrentImages.${product}.platform must be os/arch`)
+      }
+      if (image.reference !== undefined && image.manifestDigest !== undefined) {
+        /* The reference has to name the manifest it claims to pin. */
+        if (!String(image.reference).endsWith(`@${image.manifestDigest}`)) {
+          errors.push(
+            `expectedCurrentImages.${product}.reference does not end with @${String(image.manifestDigest).slice(0, 19)}…`,
+          )
+        }
       }
     }
   }

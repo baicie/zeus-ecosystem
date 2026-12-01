@@ -113,6 +113,27 @@ describe('pushing one product', () => {
     })
   })
 
+  test('the pull-back names the platform, so a foreign-architecture image can be verified', async () => {
+    /*
+     * A bare `docker pull` resolves for the host running it. Publishing amd64
+     * from an arm64 machine failed verification with `no matching manifest for
+     * linux/arm64/v8` *after* a successful push — the image was there, and what
+     * was asked for was an architecture it does not have.
+     */
+    await withFakeDocker({}, async fake => {
+      const { pushProduct } = await import('../release/publish-images.mjs')
+      pushProduct({
+        product: 'admin',
+        tag: 'ccr.example.com/zeus123/admin:abc123',
+        repository: 'ccr.example.com/zeus123/admin',
+        platform: 'linux/amd64',
+      })
+
+      const pulled = fake.calls().filter(call => call.startsWith('pull '))
+      assert.deepEqual(pulled, [`pull --platform linux/amd64 ccr.example.com/zeus123/admin@${DIGEST}`])
+    })
+  })
+
   test('a push the registry refuses is reported with the daemon\'s own words', async () => {
     await withFakeDocker({ failOn: 'push' }, async () => {
       const { pushProduct } = await import('../release/publish-images.mjs')

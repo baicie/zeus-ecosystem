@@ -470,6 +470,7 @@ async function main() {
 
     const accepted = preflight.products.find(candidate => candidate.product === plan.product)
     const verification = verifyPublishedArtifact({
+      root,
       repository: plan.repository,
       manifestDigest: pushed.digest,
       expectedImageId: accepted?.imageId,

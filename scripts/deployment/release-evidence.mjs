@@ -403,8 +403,39 @@ const REPORT_PREDICATES = {
   'fault-matrix': ({ report }) => {
     const cases = report?.cases ?? report?.results ?? []
     if (!Array.isArray(cases) || cases.length === 0) return ['the fault matrix records no cases']
-    const wrong = cases.filter(entry => entry.observed !== entry.expected)
-    if (wrong.length > 0) return [`${wrong.length} fault-matrix case(s) did not behave as declared`]
+
+    /*
+     * ## `expected` and `observed` are two vocabularies, not two values
+     *
+     * A case's `expected` is the *class of check* — `COMPLETE_RECOVERY` for a
+     * fault injected after the switch, `UNCHANGED` for one injected before it.
+     * Its `observed` is the outcome inside that class: `ROLLED_BACK`,
+     * `FAILED_BEFORE_SWITCH`. They are never equal by design, and comparing
+     * them directly marked all five passing cases as failures.
+     *
+     * What the report itself computes is `passed`, per case and for the matrix.
+     * That is the verdict, and it is derived from container state rather than
+     * from the word — which is why reading it is not the shortcut it looks
+     * like. A case that says `passed: false` is a case whose recovery did not
+     * restore the stack.
+     */
+    const wrong = cases.filter(entry => entry.passed === false)
+    if (wrong.length > 0) {
+      return [
+        `${wrong.length} fault-matrix case(s) did not behave as declared: ` +
+          wrong.map(entry => `${entry.id ?? '?'} (${entry.expected} → ${entry.observed})`).join(', '),
+      ]
+    }
+
+    /* A case with no verdict at all is not a passing case. */
+    const unjudged = cases.filter(entry => typeof entry.passed !== 'boolean')
+    if (unjudged.length > 0) {
+      return [`${unjudged.length} fault-matrix case(s) recorded no verdict: ${unjudged.map(entry => entry.id ?? '?').join(', ')}`]
+    }
+
+    const problems = Array.isArray(report?.problems) ? report.problems : []
+    if (problems.length > 0) return [`the fault matrix recorded ${problems.length} problem(s): ${problems.slice(0, 3).join('; ')}`]
+
     return report?.verdict === 'PASS' || report?.passed === true ? [] : ['the fault matrix did not record a pass']
   },
 

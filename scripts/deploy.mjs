@@ -119,6 +119,7 @@ import {
 } from './release/deployment-plan.mjs'
 import { candidateIdentity } from './release/release-candidate.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
+import { sourceVerdict } from './release/product-source.mjs'
 import { checkPlanUnit, readTopology } from './deployment/production-topology.mjs'
 import {
   captureSnapshot,
@@ -1366,10 +1367,26 @@ async function stageEvidence(values) {
    * not a delivery record for this candidate, however well formed it is.
    */
   if (deliveryReport?.sourceCommit && deliveryReport.sourceCommit !== ecosystemCommit) {
-    return fail(
-      `temp/release/image-delivery.json was written for ${deliveryReport.sourceCommit.slice(0, 12)}, ` +
-        `this tree is ${ecosystemCommit.slice(0, 12)}; the pushed images do not belong to this candidate`,
-    )
+    /*
+     * A publish from a commit that changed no product build input published
+     * these bytes for this tree too.
+     *
+     * Without this, every tooling commit after a publish demanded a re-publish,
+     * and a re-publish of unchanged sources is either a refused tag or a
+     * four-image rebuild — the loop `product-source.mjs` exists to break. The
+     * equivalence is computed from git, not assumed.
+     */
+    const equivalence = sourceVerdict({
+      root,
+      recorded: deliveryReport.sourceCommit,
+      tree: ecosystemCommit,
+    })
+    if (equivalence.state !== 'EQUIVALENT') {
+      return fail(
+        `temp/release/image-delivery.json was written for ${deliveryReport.sourceCommit.slice(0, 12)}, ` +
+            `this tree is ${ecosystemCommit.slice(0, 12)}; the pushed images do not belong to this candidate`,
+      )
+    }
   }
   if (deliveryReport?.sourceCommit && deliveryReport?.lockfileSha256 && deliveryReport.lockfileSha256 !== lockfileSha256) {
     return fail(

@@ -24,10 +24,32 @@
  */
 import { createHash } from 'node:crypto'
 
+/**
+ * The digest part of an image identity, without the repository it came from.
+ *
+ * ## Why the repository is not part of the candidate
+ *
+ * Two readers describe the same build differently. The bundle records
+ * `ccr.ccs.tencentyun.com/zeus123/admin@sha256:…` — a pullable reference. The
+ * visual acceptance records the local image id, which is `sha256:…`. Both name
+ * one image, and hashing the full strings produced two candidate ids for it:
+ * the bundle said `ce094223…`, the acceptance said `3492411724…`, and each
+ * refused the other as stale.
+ *
+ * A candidate is the *bytes* — the content digest — not the address they are
+ * stored at. Pinning the repository would also make moving a mirror change the
+ * candidate, which is the opposite of what an identity is for.
+ */
+function contentDigest(value) {
+  if (typeof value !== 'string') return String(value)
+  const at = value.lastIndexOf('@')
+  return at === -1 ? value : value.slice(at + 1)
+}
+
 export function candidateIdentity({ commit, lockfileSha256, pair, images }) {
   const imageLines = Object.entries(images ?? {})
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-    .map(([product, digest]) => `${product}=${digest}`)
+    .map(([product, digest]) => `${product}=${contentDigest(digest)}`)
   const material = [
     `ecosystem=${commit}`,
     `lockfile=${lockfileSha256 ?? 'unknown'}`,

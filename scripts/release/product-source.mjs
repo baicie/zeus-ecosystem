@@ -45,9 +45,31 @@ import { dirname, join, relative, resolve } from 'node:path'
  * `apps/` covers each app's source, its vite config and its package.json.
  * The rest are the resolution and toolchain inputs.
  */
+/**
+ * Paths a product build reads, named precisely.
+ *
+ * ## Why not `apps/` and `infra/`
+ *
+ * Both directories contain things no build reads. Each app's `scripts/`
+ * directory holds the browser and visual gates, and `infra/deployment` holds
+ * the deployment topology and the production compose templates. A change to a
+ * test assertion or to a compose template marked every published image stale,
+ * and clearing that meant rebuilding four images to deploy a tree whose product
+ * bytes were identical.
+ *
+ * What a build actually reads is the app's source, the two files that configure
+ * it, and the contracts that decide versions. The import closure below adds
+ * anything outside these — a release script a vite config imports, for instance
+ * — so this list is a floor rather than the whole answer.
+ */
 export const BUILD_INPUT_PATHS = [
-  'apps/',
-  'infra/',
+  'apps/*/src/',
+  'apps/*/vite.config.ts',
+  'apps/*/vite.config.mjs',
+  'apps/*/package.json',
+  'apps/*/index.html',
+  'apps/*/Dockerfile',
+  'infra/contracts/',
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
   'package.json',
@@ -101,7 +123,21 @@ export function productBuildClosure(root, appIds) {
       const file = join(directory, config)
       if (existsSync(file)) entries.push(file)
     }
-    entries.push(...walk(join(directory, 'src')), ...walk(join(directory, 'scripts')))
+    /*
+     * `src/` only — not `scripts/`.
+     *
+     * The app's `scripts/` directory holds the browser gates and the visual
+     * checks. They import `@playwright/test` and this repository's release
+     * tooling; the product build imports neither. Including them made a change
+     * to a *test assertion* mark the built images stale, which would force a
+     * four-image rebuild to deploy a tree whose product bytes were identical.
+     *
+     * What still counts is anything the build actually reaches: each app's
+     * `vite.config.ts` is an entry point above, and it imports
+     * `scripts/release/build-info.mjs`, so that file and its imports are in the
+     * closure through the config rather than through a blanket directory walk.
+     */
+    entries.push(...walk(join(directory, 'src')))
   }
 
   const seen = new Set()

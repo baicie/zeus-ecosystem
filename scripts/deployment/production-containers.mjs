@@ -1,6 +1,15 @@
 /**
  * Reads the containers a unit currently runs, from the daemon on the host.
  *
+ * ## Where this runs
+ *
+ * On the host, next to the daemon. `deploy.mjs production` is not a remote
+ * orchestrator: it reads the production data directories, writes the Caddyfile
+ * and runs `docker compose` against them, so it has to be executed where those
+ * paths exist. That is why this calls `docker` directly rather than over SSH —
+ * a reader that reached across a network would be measuring a different machine
+ * from the one the rest of the deployment touches.
+ *
  * ## Why this is separate from the transaction's own inspection
  *
  * The transaction inspects containers while it is deploying — after the lock is

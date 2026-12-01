@@ -571,14 +571,27 @@ const REPORT_PREDICATES = {
      * image. The deployment it authorises reconciles four, and the three it is
      * silent about are the ones whose rollback target nobody checked.
      */
+    /*
+     * ## What must be covered, not what must be the whole document
+     *
+     * The publish path writes one delivery report for the whole release, and a
+     * unit-scoped deployment reads it for the products that unit deploys. The
+     * check used to require the two sets to be equal, so deploying the
+     * Playground alone refused a report that also named Admin, the AI host and
+     * the workbench — all four of which were published, correctly, in the same
+     * run.
+     *
+     * What matters is that every product the plan deploys has an entry. Extra
+     * entries describe the rest of the release and are not this unit's business.
+     * A report missing one of the plan's products is still refused, which is the
+     * direction the check exists for: a plan cannot be authorised by a delivery
+     * report that never mentioned its image.
+     */
     const required = context?.releaseProducts ?? []
     const seen = new Set()
     for (const product of products) {
       if (seen.has(product?.product)) problems.push(`${product?.product} appears more than once in the delivery report`)
       seen.add(product?.product)
-      if (required.length > 0 && !required.includes(product?.product)) {
-        problems.push(`the delivery report names a product the release does not publish: ${JSON.stringify(product?.product)}`)
-      }
     }
     for (const product of required) {
       if (!seen.has(product)) problems.push(`the release publishes ${product}, and the delivery report has no entry for it`)

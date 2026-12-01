@@ -2255,7 +2255,8 @@ async function stageProduction(values) {
     const captured = captureSnapshot({
       unit: productionUnit,
       topologyUnit: unit,
-      layoutSha256: values['layout-sha256'],
+      /* The snapshot records the prefixed form, like every other digest here. */
+      layoutSha256: `sha256:${String(values['layout-sha256']).replace(/^sha256:/, '')}`,
       containers: inspectProductionContainers({ unit, products: plannedProducts }),
     })
 

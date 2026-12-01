@@ -35,7 +35,7 @@ import { createBuildInfo } from './build-info.mjs'
  * repository the publish never used is an evidence file about a different
  * artefact.
  */
-import { publicRepository } from './registry-config.mjs'
+import { archiveRepository, archiveConfig, primaryConfig, primaryRepository } from './registry-config.mjs'
 
 /** Reads the product declarations. */
 export function readProducts(root) {
@@ -66,11 +66,26 @@ function docker(args, options = {}) {
 }
 
 /**
- * The repository name an image is pushed to, or `undefined` when nothing is
- * pushed. Kept separate from the tag so the evidence can say which one exists.
+ * The reference an image is pushed to, or `undefined` when nothing is pushed.
+ *
+ * The primary registry when one is configured, because that is where a
+ * deployment resolves from. Falling back to the archive keeps `--push` usable
+ * on a machine that has no primary set, and the evidence records which address
+ * was used rather than leaving it to be inferred.
  */
-export function imageReference(product, tag) {
-  return `${publicRepository(product)}:${tag}`
+export function imageReference(product, tag, environment = process.env) {
+  const primary = primaryConfig(environment)
+  const repository =
+    (primary && !primary.invalid ? primaryRepository(product, primary) : undefined) ??
+    archiveRepository(product, archiveConfig(environment))
+
+  if (!repository) {
+    throw new Error(
+      `no registry is configured for ${product}; set ZEUS_PRIMARY_REGISTRY_HOST and ` +
+        'ZEUS_PRIMARY_NAMESPACE (or leave archiving on) before building with --push',
+    )
+  }
+  return `${repository}:${tag}`
 }
 
 /**

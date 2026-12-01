@@ -1,117 +1,161 @@
 /**
- * Where an image is published, and the four ways that configuration can be
- * wrong.
+ * Where an image is published, and the ways that configuration can be wrong.
  *
  * ## Why these are worth a test file
  *
- * The publish path had `ghcr.io` in two files and no way to say otherwise, so
- * a deployment host that cannot reach GHCR had nothing to configure. Adding the
+ * The publish path had `ghcr.io` in two files and no way to say otherwise, so a
+ * deployment host that cannot reach GHCR had nothing to configure. Adding the
  * setting is small; the ways it can be misconfigured are not, and each of them
  * produces a push that *succeeds* and an image nothing can pull:
  *
- *   * a namespace that is really a repository, so four products collide on
- *     one name
+ *   * a namespace that is really a repository, so four products collide on one
+ *     name
  *   * half the setting, so the host is set and the namespace is not
- *   * a mirror that is configured but unreachable, which must refuse rather
- *     than push the public half and call it complete
+ *   * a primary that is absent while an archive is configured, which produces a
+ *     release that looks complete and that a deployment must override to pull
+ *   * an archive turned off, which must be distinguishable from an archive left
+ *     unconfigured
  */
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
 import {
-  mirrorConfig,
-  mirrorRepository,
-  mirrorStatus,
-  publicRepository,
+  archiveConfig,
+  archiveRepository,
+  identityRepository,
+  primaryConfig,
+  primaryRepository,
   pullRepository,
+  registryStatus,
 } from '../release/registry-config.mjs'
 
-const configured = {
-  ZEUS_MIRROR_REGISTRY_HOST: 'ccr.ccs.tencentyun.com',
-  ZEUS_MIRROR_NAMESPACE: 'zeus123',
+const tcr = {
+  ZEUS_PRIMARY_REGISTRY_HOST: 'ccr.ccs.tencentyun.com',
+  ZEUS_PRIMARY_NAMESPACE: 'zeus123',
 }
 
-describe('the public registry', () => {
-  test('a product repository is the registry, the owner and the product', () => {
-    assert.equal(publicRepository('admin'), 'ghcr.io/baicie/zeus-admin')
-    assert.equal(publicRepository('ai-workbench'), 'ghcr.io/baicie/zeus-ai-workbench')
-  })
-})
-
-describe('the mirror', () => {
+describe('the primary registry', () => {
   test('one repository per product under the namespace', () => {
     /*
-     * The distinction the old `TCR_IMAGE` could not express. It held
+     * The distinction a single `TCR_IMAGE` could not express. It held
      * `ccr.ccs.tencentyun.com/zeus123/zeus`, so every product produced
      * `.../zeus123/zeus:tag` — four products in one repository, distinguished
      * only by tag, where the second overwrites the first's meaning.
      */
-    const config = mirrorConfig(configured)
-    assert.equal(mirrorRepository('playground', config), 'ccr.ccs.tencentyun.com/zeus123/playground')
-    assert.equal(mirrorRepository('admin', config), 'ccr.ccs.tencentyun.com/zeus123/admin')
-    assert.notEqual(mirrorRepository('admin', config), mirrorRepository('playground', config))
+    const config = primaryConfig(tcr)
+    assert.equal(primaryRepository('playground', config), 'ccr.ccs.tencentyun.com/zeus123/playground')
+    assert.equal(primaryRepository('admin', config), 'ccr.ccs.tencentyun.com/zeus123/admin')
+    assert.notEqual(primaryRepository('admin', config), primaryRepository('playground', config))
   })
 
-  test('no configuration is a normal state, not an error', () => {
-    assert.equal(mirrorConfig({}), undefined)
-    assert.deepEqual(mirrorStatus({}), { configured: false })
-    assert.equal(mirrorRepository('admin', undefined), undefined)
+  test('an unset primary is a readable absence, not an error', () => {
+    assert.equal(primaryConfig({}), undefined)
+    assert.equal(primaryRepository('admin', undefined), undefined)
   })
 
   test('half a configuration is refused with both values named', () => {
     /*
-     * `ZEUS_MIRROR_REGISTRY_HOST` without a namespace would otherwise produce
+     * `ZEUS_PRIMARY_REGISTRY_HOST` without a namespace would otherwise produce
      * `ccr.ccs.tencentyun.com/undefined/admin`, which pushes successfully on a
-     * registry that accepts it and reads as a working mirror.
+     * registry that accepts it and reads as a working repository.
      */
-    const status = mirrorStatus({ ZEUS_MIRROR_REGISTRY_HOST: 'ccr.ccs.tencentyun.com' })
-    assert.equal(status.configured, false)
-    assert.equal(status.invalid, true)
-    assert.match(status.why, /both/)
-    assert.match(status.why, /namespace=null/)
+    const status = registryStatus({ ZEUS_PRIMARY_REGISTRY_HOST: 'ccr.ccs.tencentyun.com' })
+    assert.equal(status.primary.configured, false)
+    assert.equal(status.primary.invalid, true)
+    assert.match(status.primary.why, /both/)
+    assert.match(status.primary.why, /namespace=null/)
   })
 
   test('a namespace containing a slash is refused, because it is a repository', () => {
-    const status = mirrorStatus({
-      ZEUS_MIRROR_REGISTRY_HOST: 'ccr.ccs.tencentyun.com',
-      ZEUS_MIRROR_NAMESPACE: 'zeus123/zeus',
+    const status = registryStatus({
+      ZEUS_PRIMARY_REGISTRY_HOST: 'ccr.ccs.tencentyun.com',
+      ZEUS_PRIMARY_NAMESPACE: 'zeus123/zeus',
     })
-    assert.equal(status.invalid, true)
-    assert.match(status.why, /contains a slash/)
+    assert.equal(status.primary.invalid, true)
+    assert.match(status.primary.why, /contains a slash/)
+  })
+})
+
+describe('the archive', () => {
+  test('on by default, at the owner the release always used', () => {
+    const config = archiveConfig({})
+    assert.equal(archiveRepository('admin', config), 'ghcr.io/baicie/zeus-admin')
+  })
+
+  test('turning it off is a configured word, and reported as off', () => {
+    /*
+     * `ZEUS_ARCHIVE=none` and "no archive configured" are different decisions
+     * with the same consequence — no public copy exists — and a report has to
+     * be able to say which was made.
+     */
+    assert.equal(archiveConfig({ ZEUS_ARCHIVE: 'none' }), undefined)
+    assert.deepEqual(registryStatus({ ZEUS_ARCHIVE: 'none' }).archive, {
+      configured: false,
+      disabled: true,
+    })
+  })
+
+  test('an explicit undefined means off, and an omitted argument means the environment', () => {
+    /*
+     * The bug this pins: `archiveRepository(product, config = archiveConfig())`
+     * re-evaluated the default when the caller passed `undefined` — which is
+     * exactly what "archiving is off" produces — so turning the archive off
+     * returned the archive anyway.
+     */
+    assert.equal(archiveRepository('admin', undefined), undefined)
+    assert.equal(archiveRepository('admin'), 'ghcr.io/baicie/zeus-admin')
+  })
+
+  test('the archive can be moved to another registry', () => {
+    const config = archiveConfig({
+      ZEUS_ARCHIVE_REGISTRY_HOST: 'mirror.example.com',
+      ZEUS_ARCHIVE_OWNER: 'someone',
+    })
+    assert.equal(archiveRepository('ai-host', config), 'mirror.example.com/someone/zeus-ai-host')
   })
 })
 
 describe('which registry a deployment pulls from', () => {
-  test('the public registry by default', () => {
-    assert.equal(pullRepository('admin', {}), 'ghcr.io/baicie/zeus-admin')
+  test('the primary', () => {
+    assert.equal(pullRepository('admin', tcr), 'ccr.ccs.tencentyun.com/zeus123/admin')
   })
 
-  test('the mirror when the host that deploys asks for it', () => {
-    assert.equal(
-      pullRepository('admin', { ...configured, ZEUS_IMAGE_SOURCE: 'mirror' }),
-      'ccr.ccs.tencentyun.com/zeus123/admin',
-    )
+  test('the archive when the deploying host asks for it', () => {
+    assert.equal(pullRepository('admin', { ...tcr, ZEUS_IMAGE_SOURCE: 'archive' }), 'ghcr.io/baicie/zeus-admin')
   })
 
-  test('asking for the mirror when none is configured throws rather than falling back', () => {
+  test('asking for the archive with archiving off throws rather than falling back', () => {
     /*
-     * The silent alternative — fall back to GHCR — is the failure that reads
-     * as success: the plan is built, the deploy starts, and the pull crawls at
-     * 10 KB/s or times out. Naming the missing setting is the only useful
-     * answer.
+     * The silent alternative — fall back to the primary — is the failure that
+     * reads as success: the plan is built, the deploy starts, and the pull goes
+     * to a registry this host chose the archive to avoid.
      */
     assert.throws(
-      () => pullRepository('admin', { ZEUS_IMAGE_SOURCE: 'mirror' }),
-      /no mirror is configured/,
+      () => pullRepository('admin', { ...tcr, ZEUS_ARCHIVE: 'none', ZEUS_IMAGE_SOURCE: 'archive' }),
+      /archiving is off/,
     )
   })
 
-  test('an unknown source is not silently the public registry', () => {
+  test('asking for the primary with none configured throws', () => {
+    assert.throws(() => pullRepository('admin', { ZEUS_ARCHIVE: 'none' }), /no primary registry is configured/)
+  })
+})
+
+describe('the identity a record names', () => {
+  test('the primary when there is one', () => {
+    assert.equal(identityRepository('admin', tcr), 'ccr.ccs.tencentyun.com/zeus123/admin')
+  })
+
+  test('the archive when there is no primary', () => {
+    assert.equal(identityRepository('admin', {}), 'ghcr.io/baicie/zeus-admin')
+  })
+
+  test('a bare product name when nothing is configured at all', () => {
     /*
-     * `ZEUS_IMAGE_SOURCE=mirrror` (a typo) currently falls through to public,
-     * which is what this test pins: the default is deliberate, and a typo
-     * gets the documented default rather than the string being accepted.
+     * A build record written on a machine with no registry configured still has
+     * to say something. `zeus-admin` is not a pullable reference, and it is not
+     * pretending to be one — which is why `imageDigest` is null on that path.
      */
-    assert.equal(pullRepository('admin', { ...configured, ZEUS_IMAGE_SOURCE: 'mirrror' }), 'ghcr.io/baicie/zeus-admin')
+    assert.equal(identityRepository('admin', { ZEUS_ARCHIVE: 'none' }), 'zeus-admin')
   })
 })

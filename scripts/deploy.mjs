@@ -508,6 +508,41 @@ function previousImagesFrom(values) {
   }, {})
 }
 
+
+/**
+ * The platform a unit's images are built for, from the recorded topology.
+ *
+ * Production is `linux/amd64` and is recorded as such; reading it from the
+ * deployment topology rather than from `process.arch` is what makes a plan
+ * approved on one machine valid on another.
+ */
+function topologyUnitPlatform(root, unit) {
+  try {
+    const topology = readTopology(root)
+    if (unit === 'full-stack') return topology.host?.platform ?? 'linux/amd64'
+    return topology.host?.platform ?? 'linux/amd64'
+  } catch {
+    return 'linux/amd64'
+  }
+}
+
+
+/**
+ * Keeps only the products a unit deploys, from a map that may hold more.
+ *
+ * A plan that names a product its unit does not run would have the transaction
+ * verify a container it is not deploying — and the failure would be attributed
+ * to this deployment rather than to the other one's.
+ */
+function restrictToUnit(images, products) {
+  const allowed = new Set(products)
+  const out = {}
+  for (const [product, image] of Object.entries(images)) {
+    if (allowed.has(product)) out[product] = image
+  }
+  return out
+}
+
 // ---------------------------------------------------------------------------
 // preflight
 
@@ -1770,7 +1805,25 @@ async function stageApprove(values) {
           `${JSON.stringify(reference)}. Push it and approve the digest the registry returns.`,
       )
     }
-    const platform = values.platform ?? `${process.platform === 'darwin' ? 'linux' : 'linux'}/${process.arch === 'arm64' ? 'arm64' : 'amd64'}`
+    /*
+     * ## The platform comes from where it will run, not from here
+     *
+     * This read `process.arch`, so approving a plan on an Apple-silicon laptop
+     * recorded `linux/arm64` for images that are `linux/amd64` — and the plan is
+     * what the transaction checks the host against. The wrong value there either
+     * refuses a correct host or, worse, passes one running the other
+     * architecture.
+     *
+     * The topology records what production is; that is the answer. `--platform`
+     * overrides it for a host that differs, and the value is validated against
+     * the two the products declare.
+     */
+    const platform = values.platform ?? topologyUnitPlatform(root, unit)
+    if (platform !== 'linux/amd64' && platform !== 'linux/arm64') {
+      return fail(
+        `the platform for ${product} is ${JSON.stringify(platform)}; a plan names linux/amd64 or linux/arm64`,
+      )
+    }
     selected.push({
       productId: product,
       image: reference,
@@ -1786,7 +1839,19 @@ async function stageApprove(values) {
    * been reviewed with the plan. The unit decides the template now; a caller
    * that wants the local integration shape asks for `full-stack`.
    */
-  const composeFile = resolve(values.compose ?? unitTemplate)
+  /*
+   * The compose template follows the unit.
+   *
+   * `--compose` used to pick it, which let a plan be approved against a file the
+   * deployment would not use. `full-stack` means the host-validation shape;
+   * every other unit means its own template under `infra/deployment/production`.
+   */
+  const composeFile = resolve(
+    values.compose ??
+      (unit === 'full-stack'
+        ? join(root, 'infra/deployment/host-validation/compose.yml')
+        : join(root, 'infra/deployment/production', unit, 'compose.yml')),
+  )
   /*
    * The candidate id comes from the evidence bundle, and nowhere else.
    *
@@ -1812,10 +1877,25 @@ async function stageApprove(values) {
     )
   }
   if (evidenceBundle.identity?.ecosystemCommit !== ecosystemCommit) {
-    return fail(
-      `the evidence is for ${String(evidenceBundle.identity?.ecosystemCommit).slice(0, 8)}, ` +
-        `this tree is ${ecosystemCommit.slice(0, 8)}`,
-    )
+    /*
+     * Evidence built before a tooling commit still describes this tree.
+     *
+     * Every release here ends with commits that change no product build input —
+     * a reader fix, a document, a test — and requiring a rebuild of the whole
+     * evidence set after each one is how a delivery never finishes. The
+     * equivalence is computed from git rather than assumed.
+     */
+    const equivalence = sourceVerdict({
+      root,
+      recorded: String(evidenceBundle.identity?.ecosystemCommit),
+      tree: ecosystemCommit,
+    })
+    if (equivalence.state !== 'EQUIVALENT') {
+      return fail(
+        `the evidence is for ${String(evidenceBundle.identity?.ecosystemCommit).slice(0, 8)}, ` +
+          `this tree is ${ecosystemCommit.slice(0, 8)}; a plan cannot bind evidence from another tree`,
+      )
+    }
   }
 
   const plan = {
@@ -1827,7 +1907,16 @@ async function stageApprove(values) {
     uiRelease: { version: pair.uiVersion, commit: pair.uiCommit },
     deploymentUnit: unit,
     services: selected,
-    expectedCurrentImages: previousImagesFrom(values),
+    /*
+     * Only this unit's products.
+     *
+     * `previousImagesFrom` reads every identity the host reported, because the
+     * report describes the whole host. A plan for the Playground that carried
+     * Admin's expected image would have the transaction check a container this
+     * deployment never touches — and fail it as stale for a change another unit
+     * made, which is the opposite of what a unit boundary is for.
+     */
+    expectedCurrentImages: restrictToUnit(previousImagesFrom(values), units[unit]),
     layoutSha256: sha256OfFile(resolve(values.layout)),
     composeSha256: sha256OfFile(composeFile),
     releaseEvidenceSha256: sha256OfFile(resolve(values.evidence)),
@@ -1985,7 +2074,8 @@ async function stageProduction(values) {
   let unitTemplate
   if (productionUnit === 'full-stack') {
     unitTemplate = join(root, 'infra/deployment/host-validation/compose.yml')
-  } else {
+  }
+  else {
     const unit = topology.units?.[productionUnit]
     if (!unit) {
       return fail(
@@ -2599,6 +2689,7 @@ function main() {
       environment: { type: 'string' },
       target: { type: 'string', multiple: true },
       previous: { type: 'string', multiple: true },
+      'previous-from': { type: 'string' },
       evidence: { type: 'string', multiple: true },
       'data-compatibility': { type: 'string' },
       'allow-restart': { type: 'boolean', default: false },

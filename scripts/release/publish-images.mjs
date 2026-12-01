@@ -140,45 +140,134 @@ async function planProduct({ product, commit, tagSuffix, target }) {
   const remoteConfig = await remoteConfigDigest(tag).catch(error => ({ ok: false, why: String(error?.message ?? error) }))
   const localConfig = tryDocker(['image', 'inspect', localTag, '--format', '{{.Id}}'])
 
+  const base = { product, target: target.name, repository: target.repository(product), tag, localTag, state }
+
   if (!remoteConfig.ok) {
     return {
-      product,
-      tag,
-      localTag,
-      state,
+      ...base,
       action: 'REFUSE',
       why: `the tag exists but its config digest could not be read (${remoteConfig.why}); refusing to guess whether it is the same build`,
     }
   }
   if (!localConfig.ok) {
-    return { product, target: target.name, repository: target.repository(product), tag, localTag, state, action: 'REFUSE', why: `the local tag ${localTag} does not exist` }
+    return { ...base, action: 'REFUSE', why: `the local tag ${localTag} does not exist` }
   }
-  if (remoteConfig.digest !== localConfig.value) {
+
+  /*
+   * ## Why the config digest is not the reuse test
+   *
+   * A rebuild of unchanged sources produces a *different* config digest: the
+   * config blob carries `created`, so two builds minutes apart are two
+   * documents. Comparing them reports "the registry has a different build" for
+   * the same product, and since a published tag is never overwritten, the
+   * publish can never converge — every rebuild invalidates the tag it needs to
+   * reuse, which is exactly what happened four times in a row here.
+   *
+   * What identifies the *build* is the revision label and the platform: which
+   * commit's sources are in there, and which architecture they were compiled
+   * for. `verify-artifact.mjs` already treats those two as the identity and
+   * pulls the image back by digest to read them; this is the same question
+   * asked before pushing, so a rebuild of the same sources reuses.
+   *
+   * The remote values are read from the registry, not from the local daemon:
+   * the local image is the one being questioned.
+   */
+  /*
+   * The registry's side of the comparison, from the same document.
+   *
+   * `remoteConfigDigest` already parsed the manifest list, which carries the
+   * platform per entry. The revision label is not in it, so the image is pulled
+   * by *manifest* digest — not the config digest, which is a different document
+   * and not addressable by this path.
+   */
+  const remoteIdentity = await remoteImageIdentity(base.repository, tag, remoteConfig.platform)
+  if (!remoteIdentity.ok) {
     return {
-      product,
-      tag,
-      localTag,
-      state,
+      ...base,
+      action: 'REFUSE',
+      why: `the tag exists but its labels could not be read (${remoteIdentity.why}); refusing to guess whether it is the same build`,
+    }
+  }
+
+  const localIdentity = localImageIdentity(localTag)
+  const sameRevision =
+    typeof remoteIdentity.revision === 'string' && remoteIdentity.revision === localIdentity.revision
+  const samePlatform = remoteIdentity.platform === localIdentity.platform
+
+  if (!sameRevision || !samePlatform) {
+    return {
+      ...base,
       action: 'REFUSE',
       why:
-        `the registry already has ${tag} with config ${remoteConfig.digest.slice(7, 19)}, ` +
-        `the local build is ${localConfig.value.slice(7, 19)}; a published tag is not overwritten`,
+        `the registry already has ${tag} for revision ${String(remoteIdentity.revision).slice(0, 12)} ` +
+        `(${remoteIdentity.platform}), the local build is ${String(localIdentity.revision).slice(0, 12)} ` +
+        `(${localIdentity.platform}); a published tag is not overwritten`,
       remoteConfigDigest: remoteConfig.digest,
       localConfigDigest: localConfig.value,
     }
   }
 
   return {
-    product,
-    target: target.name,
-    repository: target.repository(product),
-    tag,
-    localTag,
-    state,
+    ...base,
     action: 'REUSE',
-    why: `the registry already holds this exact build (config ${remoteConfig.digest.slice(7, 19)})`,
+    why:
+      `the registry already holds this build (revision ${String(remoteIdentity.revision).slice(0, 12)}, ` +
+      `${remoteIdentity.platform}, config ${remoteConfig.digest.slice(7, 19)})`,
     remoteConfigDigest: remoteConfig.digest,
     localConfigDigest: localConfig.value,
+  }
+}
+
+
+/**
+ * The revision and platform of an image a registry holds.
+ *
+ * Read by pulling the manifest digest the registry named and inspecting what
+ * arrived — the same operation `verify-artifact.mjs` performs, and for the same
+ * reason: the labels are the identity, and only the bytes can be asked.
+ */
+function remoteImageIdentity(repository, tag, platform) {
+  /*
+   * Pulled by tag *and platform*.
+   *
+   * The tag is what was asked about, and the platform narrows the manifest list
+   * to the entry this product is published as — an index holds the image, its
+   * attestation, and possibly several architectures. Pulling by the config
+   * digest would not work at all: a config blob is not a manifest and the
+   * registry answers HEAD for it with an error, which reads as "the labels could
+   * not be read" for an image that is perfectly fine.
+   */
+  const platformArgs = typeof platform === 'string' && platform !== '' ? ['--platform', platform] : []
+  const pulled = tryDocker(['pull', ...platformArgs, tag])
+  if (!pulled.ok) return { ok: false, why: pulled.why }
+
+  const inspectTag = platform ? `${tag}` : tag
+  const inspected = tryDocker(['image', 'inspect', inspectTag, '--format', '{{json .}}'])
+  if (!inspected.ok) return { ok: false, why: inspected.why }
+
+  let image
+  try {
+    image = JSON.parse(inspected.value)
+  } catch (error) {
+    return { ok: false, why: `the pulled image could not be read: ${String(error?.message ?? error)}` }
+  }
+
+  return {
+    ok: true,
+    revision: image?.Config?.Labels?.['org.opencontainers.image.revision'],
+    platform: `${image?.Os ?? 'unknown'}/${image?.Architecture ?? 'unknown'}`,
+  }
+}
+
+/** The same two values on the local image the plan would push. */
+function localImageIdentity(localTag) {
+  const inspected = tryDocker(['image', 'inspect', localTag, '--format', '{{json .}}'])
+  if (!inspected.ok) return { revision: undefined, platform: 'unknown/unknown' }
+
+  const image = JSON.parse(inspected.value)
+  return {
+    revision: image?.Config?.Labels?.['org.opencontainers.image.revision'],
+    platform: `${image?.Os ?? 'unknown'}/${image?.Architecture ?? 'unknown'}`,
   }
 }
 
@@ -196,10 +285,35 @@ async function remoteConfigDigest(tag) {
 
   const parsed = JSON.parse(result.value)
   const entries = Array.isArray(parsed) ? parsed : [parsed]
+
   for (const entry of entries) {
-    const config = entry?.Descriptor?.digest ?? entry?.config?.digest
+    /*
+     * The config digest is `OCIManifest.config.digest` — not `Descriptor.digest`.
+     *
+     * `Descriptor.digest` is the *manifest* digest: a hash of the document that
+     * names the config and the layers. Comparing it to a local image ID (the
+     * config digest) never matches, and the mismatch reads as "the registry
+     * already has a different build", which is what made a re-publish of the
+     * same images refuse with two hex strings a reader cannot tell apart.
+     *
+     * A build with provenance attestations pushes an index rather than a bare
+     * manifest, so what `--verbose` returns per entry is the platform manifest.
+     * Its `config.digest` is the value a local `docker image inspect --format
+     * '{{.Id}}'` reports, which is what the comparison is about.
+     */
+    const config = entry?.OCIManifest?.config?.digest ?? entry?.SchemaV2Manifest?.config?.digest
     if (typeof config === 'string' && /^sha256:[0-9a-f]{64}$/.test(config)) {
-      return { ok: true, digest: config }
+      /*
+       * Skip the attestation entry: buildkit pushes it as a second manifest
+       * whose config is not an image, and its presence would make the answer
+       * depend on the order the registry lists them.
+       */
+      if (entry?.Descriptor?.platform?.architecture === 'unknown') continue
+      return {
+        ok: true,
+        digest: config,
+        platform: `${entry.Descriptor.platform.os}/${entry.Descriptor.platform.architecture}`,
+      }
     }
   }
   return { ok: false, why: 'the manifest carries no config digest' }

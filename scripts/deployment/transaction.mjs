@@ -186,7 +186,32 @@ export async function runDeploymentTransaction(options) {
         writePreviousState(options.stateDir, deployId, previous);
         advanceJournal(options.stateDir, deployId, 'SNAPSHOTTED');
         advanceJournal(options.stateDir, deployId, 'VERIFIED');
-        const acceptanceManifestFile = writeAcceptanceManifest(options, layout, runtime.envFile);
+        /*
+         * ## A failure before any container is touched is a terminal state
+         *
+         * `writeAcceptanceManifest` runs after VERIFIED and before anything is
+         * stopped. It failed on a production path that had never been executed,
+         * and the journal stayed at VERIFIED — so the next run refused with
+         * "an unfinished deployment is recorded" about a transaction that never
+         * touched a container, and only `deploy:recover` could clear it.
+         *
+         * Everything from here to the first container mutation is preparation.
+         * A failure in it leaves the running system exactly as it was, and the
+         * journal says so rather than asking an operator to recover nothing.
+         */
+        let acceptanceManifestFile;
+        try {
+            acceptanceManifestFile = writeAcceptanceManifest(options, layout, runtime.envFile);
+        }
+        catch (error) {
+            advanceJournal(options.stateDir, deployId, 'ROLLED_BACK', {
+                recoveryReason: `preparation failed before any container was touched: ${
+                    error instanceof Error ? error.message : String(error)
+                }`,
+            });
+            journalState.active = false;
+            throw error;
+        }
         if (isAlreadyDeployed(options, layout, previous)) {
             const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'already-deployed', runtime);
             report = {
@@ -2280,6 +2305,8 @@ async function runAcceptance(options, layout, manifestFile, phase, runtime) {
         mode: options.mode,
         coreCommit: options.coreCommit,
         uiCommit: options.uiCommit,
+        /* The manifest products this deployment runs, so the check is about this stack. */
+        ...(Array.isArray(options.manifestProducts) ? { manifestProducts: options.manifestProducts } : {}),
         engines: options.browsers.length > 0
             ? options.browsers
             : options.mode === 'online'

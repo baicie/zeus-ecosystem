@@ -288,7 +288,8 @@ describe('transaction helpers', () => {
             'http://127.0.0.1:8080/',
             'http://127.0.0.1:8081/sandbox.html',
             'http://127.0.0.1:8082/api/health',
-            'http://127.0.0.1:8083/ai-host/health',
+            /* The workbench's own liveness; there is no Host to reach. */
+            'http://127.0.0.1:8083/healthz',
         ]);
     });
     it('checks the Caddyfile upstreams without modifying it', () => {

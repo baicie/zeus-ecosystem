@@ -297,15 +297,24 @@ export function buildDeploymentScope({ unit, topology, layout, products }) {
       problems.push(`the layout has no data directory for ${key}`)
       continue
     }
-    if (!(topologyUnit.dataDirectories ?? []).some(declared => declared === dir)) {
-      /*
-       * The topology says which host directories the unit owns, and the layout
-       * says where they are. A layout that points somewhere the topology does
-       * not name is a deployment that would write outside its own contract.
-       */
-      problems.push(
-        `${key}: the layout names ${dir}, and the ${unit} unit declares ${JSON.stringify(topologyUnit.dataDirectories ?? [])}`,
-      )
+    /*
+     * ## A unit with no declared data directory owns none
+     *
+     * The topology says which host directories a unit has. A unit that
+     * declares none — the AI unit, whose workbench keeps everything in the
+     * reader's browser — must not be handed one by a layout, because a
+     * deployment would then create, mount and back up a directory for a unit
+     * that keeps nothing.
+     *
+     * A unit that *does* declare directories is not compared by path here. The
+     * layout names where its directories are, and a rehearsal or a matrix run
+     * legitimately points at a different root than production; demanding the
+     * production path would refuse every run that is not production. What
+     * matters is that the unit has a directory at all, and that a unit with
+     * none does not get one.
+     */
+    if ((topologyUnit.dataDirectories ?? []).length === 0) {
+      problems.push(`${key}: the ${unit} unit declares no data directory, so a layout must not name one`)
       continue
     }
     dataDirectories[key] = dir

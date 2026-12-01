@@ -2761,7 +2761,20 @@ export function healthUrls(layout) {
         urls.push(`http://127.0.0.1:${layout.ports.playgroundSandbox}/sandbox.html`)
     }
     if (containers.admin) urls.push(`http://127.0.0.1:${layout.ports.admin}/api/health`)
-    if (containers.workbench) urls.push(`http://127.0.0.1:${layout.ports.workbench}/ai-host/health`)
+    /*
+     * The workbench's own liveness, not the Host's.
+     *
+     * This waited on `/ai-host/health`, which was the proxy path to a service
+     * the unit no longer runs. The deployment then waited out its full retry
+     * budget against an endpoint that answers 404 by design, and reported a
+     * healthy workbench as a failed health check.
+     *
+     * `/healthz` is the shell's liveness: nginx answering. It deliberately
+     * does not touch the Host — a workbench that serves its shell is healthy
+     * whether or not a provider is reachable, and there is no provider to
+     * reach from here anyway.
+     */
+    if (containers.workbench) urls.push(`http://127.0.0.1:${layout.ports.workbench}/healthz`)
     return urls
 }
 async function waitForHealth(layout, options) {

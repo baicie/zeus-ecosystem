@@ -1368,21 +1368,52 @@ export function buildCandidate(root, options = {}) {
   }
 
   /* ---- image delivery ------------------------------------------------ */
+  /*
+   * Two records, and the publish one is the authority.
+   *
+   * `delivery-evidence-<product>.json` is written by the *build* and carries a
+   * registry digest only when the build itself pushed. The publish path writes
+   * `temp/release/image-delivery.json`, which is the record of what actually
+   * reached a registry — and this dimension read only the first, so a release
+   * that had been published successfully still reported `0/4 pushed`. That is
+   * the same defect the evidence bundle had: two documents describing one
+   * delivery, and the reader looking at the one that does not record it.
+   */
+  const publishRecord = readJson(join(root, 'temp', 'release', 'image-delivery.json'))
+
+  const published =
+    publishRecord?.schema === 'zeus.ecosystem.image-delivery/v1' && publishRecord.conclusion === 'PUSHED'
+      ? (publishRecord.products ?? []).filter(
+          entry =>
+            (entry.status === 'PUSHED' || entry.status === 'REUSED') &&
+            typeof entry.manifestDigest === 'string',
+        )
+      : []
+
   const pushed = delivery.filter(record => typeof record.imageDigest === 'string' && record.imageDigest)
 
+  const publishedProducts = new Set(published.map(entry => entry.product))
+
   dimensions.push(
-    pushed.length === expectedProducts.length && expectedProducts.length > 0
+    published.length > 0 && expectedProducts.every(product => publishedProducts.has(product))
       ? dimension(
           'image-delivery',
           'PASS',
-          `${pushed.length} image(s) have registry digests`,
-          pushed.map(record => `${record.product}@${record.imageDigest.slice(0, 19)}…`),
+          `${published.length} image(s) published to ${published[0].reference ?? 'a registry'}`,
+          published.map(entry => `${entry.product}@${String(entry.manifestDigest).slice(0, 19)}…`),
         )
-      : dimension(
-          'image-delivery',
-          'INCOMPLETE',
-          `${pushed.length}/${expectedProducts.length} image(s) pushed; a local image ID is not a digest`,
-        ),
+      : pushed.length === expectedProducts.length && expectedProducts.length > 0
+        ? dimension(
+            'image-delivery',
+            'PASS',
+            `${pushed.length} image(s) have registry digests`,
+            pushed.map(record => `${record.product}@${record.imageDigest.slice(0, 19)}…`),
+          )
+        : dimension(
+            'image-delivery',
+            'INCOMPLETE',
+            `${published.length || pushed.length}/${expectedProducts.length} image(s) pushed; a local image ID is not a digest`,
+          ),
   )
 
   /* ---- data compatibility -------------------------------------------- */

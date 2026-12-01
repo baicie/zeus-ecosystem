@@ -22,15 +22,13 @@
     "workbench": "zeus-ai-workbench"
   },
   "legacyContainers": {
-    "admin": "zeus-admin-r43",
-    "aiHost": "zeus-ai-host-r43",
-    "workbench": "zeus-ai-workbench-r43"
+    "admin": "zeus-admin-r43"
   },
   "ports": {
     "playgroundHost": 18080,
     "playgroundSandbox": 18081,
-    "admin": 18090,
-    "workbench": 18091
+    "admin": 8080,
+    "workbench": 8083
   },
   "dataDirs": {
     "admin": "/home/ubuntu/zeus-admin/data",
@@ -40,7 +38,7 @@
   "caddyUpstreams": {
     "playground.moonbyte.top": "127.0.0.1:18080",
     "panel.moonbyte.top": "127.0.0.1:18081",
-    "admin.moonbyte.top": "127.0.0.1:18090",
-    "ai.moonbyte.top": "127.0.0.1:18091"
+    "admin.moonbyte.top": "127.0.0.1:8080",
+    "ai.moonbyte.top": "127.0.0.1:8083"
   }
 }

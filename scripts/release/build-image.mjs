@@ -257,7 +257,7 @@ export function staticTarget(product, root = process.cwd()) {
   return `${workdir ?? '/'}/${destination.replace(/^\.\//, '')}`.replace(/\/+/g, '/')
 }
 
-export function readImageBuildInfo(product, tag) {
+export function readImageBuildInfo(product, tag, root = process.cwd()) {
   const path = product.buildInfoPath
 
   if (!path) return { present: false, reason: 'the product declares no buildInfoPath' }
@@ -270,7 +270,7 @@ export function readImageBuildInfo(product, tag) {
    * the Dockerfile's own `COPY .../dist <target>` line.
    */
   const file = path.split('/').pop()
-  const target = staticTarget(product)
+  const target = staticTarget(product, root)
 
   if (!target) {
     return {

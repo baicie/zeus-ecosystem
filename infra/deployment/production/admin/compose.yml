@@ -29,12 +29,36 @@ services:
     environment:
       ZEUS_ADMIN_EMAIL: ${ZEUS_ADMIN_EMAIL:?Set ZEUS_ADMIN_EMAIL}
       ZEUS_ADMIN_PASSWORD: ${ZEUS_ADMIN_PASSWORD:?Set ZEUS_ADMIN_PASSWORD}
+      # ## The first-bootstrap switch is part of the contract
+      #
+      # Admin refuses to open a database with no users unless this is explicit:
+      # `Error: Admin database has no users; set ZEUS_ADMIN_BOOTSTRAP=true for
+      # an explicit first bootstrap`. Production never needed it because its
+      # database already has an administrator — so the template omitted it and
+      # the first deployment onto an empty data directory could not start at
+      # all.
+      #
+      # A default of `false` is the safe direction: it never creates an account
+      # on its own, and a deployment that intends to seed one says so.
+      ZEUS_ADMIN_BOOTSTRAP: ${ZEUS_ADMIN_BOOTSTRAP:-false}
       ZEUS_ADMIN_SEED_DEMO: 'false'
       ZEUS_ADMIN_SECURE_COOKIES: 'true'
       ZEUS_ADMIN_TRUST_PROXY: 'true'
       ZEUS_ADMIN_ORIGINS: ${ZEUS_ADMIN_ORIGINS:-https://admin.moonbyte.top:8443}
       ZEUS_ADMIN_DB: /data/admin.sqlite
       ZEUS_ADMIN_HOST: 0.0.0.0
+      # ## The port the server listens on is part of the contract
+      #
+      # This was left to the image's default, and the defaults differ between
+      # builds: the image in production listens on 8080, an image built from
+      # the same Dockerfile at a different commit listens on 8787. The
+      # published mapping and the health check both say 8080, so an image whose
+      # default is 8787 starts, serves nothing on 8080, and fails its health
+      # check with no error in its own log.
+      #
+      # Naming it makes the template the statement of record, and the image's
+      # default no longer decides whether a deployment works.
+      PORT: '8080'
       ZEUS_ADMIN_UPLOAD_BYTES: '65536'
     read_only: true
     tmpfs:

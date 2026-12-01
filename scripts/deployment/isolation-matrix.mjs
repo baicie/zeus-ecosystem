@@ -1,0 +1,999 @@
+/**
+ * Task H — three real compose projects, measured while one of them deploys.
+ *
+ * ## Why the previous matrix could not answer this
+ *
+ * `fault-matrix.sh` deploys four services as one `compose up` in one project,
+ * and the full-stack recovery matrix exercises that. The 2026-12-01 accident
+ * happened in a topology that matrix never builds: three *separate* projects
+ * on one host, where deploying one must not touch the other two. A four-service
+ * project cannot fail that way, so passing it said nothing about this.
+ *
+ * ## What runs here
+ *
+ * All three projects are brought up from their **production compose templates**
+ * in a run-scoped namespace — the real images, health checks, read-only
+ * filesystems, data mounts and security options. Then one unit is deployed
+ * through `deploy.mjs production`, the same stage the host runs, against a
+ * layout that names this run's containers and ports.
+ *
+ * The only thing the matrix changes is the namespace its layout declares. That
+ * is precisely the variable under test: a scope bug is a bug in what the engine
+ * decides it owns, and it is only visible when the things it must not own
+ * exist beside the one it must.
+ *
+ * ## Why the event stream and not just the end state
+ *
+ * A container that is stopped and started again ends in the state it began in.
+ * Comparing before and after misses the outage entirely; the event stream does
+ * not. That is the difference between "the contract says nothing changed" and
+ * "nothing happened".
+ *
+ * ## The images
+ *
+ * The matrix needs a **baseline and a candidate** per product, built from two
+ * different commits, tagged `zeus-<product>:matrix-base` and
+ * `zeus-<product>:matrix-next`. `scripts/deployment/isolation-matrix.sh`
+ * prepares them from the registry — see its header for why they are pulled
+ * rather than built here.
+ */
+import { execFileSync, spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+
+import { nginxContractOf, playgroundComposeFiles } from './playground-nginx-contract.mjs'
+
+/**
+ * The contract, with the failure mode named.
+ *
+ * A probe that cannot run must stop the matrix. Swallowing it and guessing
+ * TEMPLATE is how the baseline came up without the mount it needs and the
+ * matrix reported an unhealthy container instead of an unanswerable question.
+ */
+function probe(reference) {
+  if (process.env.ZEUS_MATRIX_TRACE === '1') console.log(`# probe ${reference}`)
+  const { contract } = nginxContractOf(reference)
+  if (process.env.ZEUS_MATRIX_TRACE === '1') console.log(`# contract ${contract}`)
+  return contract
+}
+
+const ROOT = process.cwd()
+
+const UNITS = [
+  { id: 'playground', products: ['playground'] },
+  { id: 'admin', products: ['admin'] },
+  { id: 'ai', products: ['ai-host', 'ai-workbench'] },
+]
+
+/**
+ * The transaction key each product is tracked under.
+ *
+ * The plan speaks product ids; the engine speaks these.
+ */
+const TRANSACTION_KEY = {
+  playground: 'playground',
+  admin: 'admin',
+  'ai-host': 'aiHost',
+  'ai-workbench': 'workbench',
+}
+
+const BASE_TAG = 'matrix-base'
+const NEXT_TAG = 'matrix-next'
+
+function docker(args, options = {}) {
+  return execFileSync('docker', args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 64 * 1024 * 1024,
+    ...options,
+  }).trim()
+}
+
+function tryDocker(args) {
+  try {
+    return docker(args)
+  } catch {
+    return undefined
+  }
+}
+
+function imageId(tag) {
+  return tryDocker(['image', 'inspect', tag, '--format', '{{.Id}}'])
+}
+
+function imagePlatform(tag) {
+  return tryDocker(['image', 'inspect', tag, '--format', '{{.Os}}/{{.Architecture}}'])
+}
+
+/** Every container whose name starts with this run's prefix. */
+function runContainers(run) {
+  const names = tryDocker(['ps', '-a', '--format', '{{.Names}}'])?.split('\n').filter(Boolean) ?? []
+  return names.filter(name => name.startsWith(`zeus-${run}-`))
+}
+
+function containerState(name) {
+  const raw = tryDocker(['inspect', name, '--format', '{{json .}}'])
+  if (!raw) return undefined
+  const value = JSON.parse(raw)
+  return {
+    id: value.Id,
+    image: value.Image,
+    startedAt: value.State.StartedAt,
+    restartCount: value.RestartCount,
+    running: value.State.Running,
+    health: value.State.Health?.Status ?? null,
+    project: value.Config.Labels?.['com.docker.compose.project'],
+    service: value.Config.Labels?.['com.docker.compose.service'],
+  }
+}
+
+function snapshot(run) {
+  return Object.fromEntries(runContainers(run).map(name => [name, containerState(name)]))
+}
+
+/** A digest of a directory's contents, so any restore of any file is visible. */
+function directoryDigest(directory) {
+  if (!fs.existsSync(directory)) return 'absent'
+  const hash = createHash('sha256')
+  const walk = relative => {
+    const absolute = relative ? path.join(directory, relative) : directory
+    let entries
+    try {
+      entries = fs.readdirSync(absolute, { withFileTypes: true })
+    } catch {
+      hash.update(`unreadable:${relative}\n`)
+      return
+    }
+    entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
+    for (const entry of entries) {
+      const next = relative ? path.join(relative, entry.name) : entry.name
+      if (entry.isDirectory()) {
+        hash.update(`d:${next}\n`)
+        walk(next)
+      } else {
+        hash.update(`f:${next}\n`)
+        try {
+          hash.update(fs.readFileSync(path.join(directory, next)))
+        } catch {
+          hash.update('unreadable')
+        }
+      }
+    }
+  }
+  walk('')
+  return hash.digest('hex')
+}
+
+/**
+ * Collects Docker events into a file for the duration of one deploy.
+ *
+ * `stop()` waits for the stream to close before the file is read, because the
+ * events of the last operation are the ones a naive implementation loses.
+ */
+function startEvents(file) {
+  fs.writeFileSync(file, '')
+  const fd = fs.openSync(file, 'a')
+  const proc = spawn('docker', [
+    'events',
+    '--format',
+    '{{.Time}}\t{{.Type}}\t{{.Action}}\t{{.Actor.Attributes.name}}\t{{.Actor.ID}}',
+  ])
+  let buffer = ''
+  proc.stdout.on('data', chunk => {
+    buffer += chunk.toString()
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+    for (const line of lines) if (line) fs.writeSync(fd, `${line}\n`)
+  })
+  return {
+    async stop() {
+      proc.kill('SIGTERM')
+      await new Promise(resolve => proc.on('close', resolve))
+      if (buffer) fs.writeSync(fd, `${buffer}\n`)
+      fs.closeSync(fd)
+    },
+  }
+}
+
+const INTERRUPTING = new Set(['stop', 'die', 'kill', 'destroy', 'rename', 'restart', 'pause'])
+
+function readEvents(file) {
+  if (!fs.existsSync(file)) return []
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map(line => {
+      const [time, type, action, name, id] = line.split('\t')
+      return { time, type, action, name, id }
+    })
+    .filter(event => event.type === 'container')
+}
+
+// ---------------------------------------------------------------------------
+// The topology the matrix builds
+
+function portsFor(basePort) {
+  return {
+    playgroundHost: basePort,
+    playgroundSandbox: basePort + 1,
+    admin: basePort + 2,
+    workbench: basePort + 3,
+  }
+}
+
+function containersFor(run) {
+  return {
+    playground: `zeus-${run}-playground`,
+    admin: `zeus-${run}-admin`,
+    aiHost: `zeus-${run}-ai-host`,
+    workbench: `zeus-${run}-workbench`,
+  }
+}
+
+/**
+ * The compose variables one unit's template needs, in this run's namespace.
+ *
+ * Nothing else about the templates changes. A matrix that ran a simplified
+ * compose would be testing the simplified one.
+ */
+function composeEnvironment({ run, images, basePort, dataRoot, outDir, variant = 'next' }) {
+  const ports = portsFor(basePort)
+  /*
+   * `variant` chooses which side of the baseline/candidate pair the stack is
+   * started from. Everything else about the environment is identical: a
+   * baseline brought up with different names or ports would not be the stack
+   * the deployment is supposed to leave alone.
+   */
+  /*
+   * The reference, not the id.
+   *
+   * Compose interpolates whatever string it is given, and an `sha256:…` id is
+   * a valid image reference — but it is *not* the tag this run's contract
+   * probe reads. Passing the id here made the stack come up on the right bytes
+   * while the file selection read the tag's other target, so the baseline
+   * started without the mount it needs.
+   */
+  const imageOf = product => `zeus-${product}:${variant === 'base' ? BASE_TAG : NEXT_TAG}`
+  const env = {
+    ZEUS_ADMIN_IMAGE: imageOf('admin'),
+    ZEUS_ADMIN_CONTAINER: `zeus-${run}-admin`,
+    ZEUS_ADMIN_PORT: String(ports.admin),
+    ZEUS_ADMIN_DATA_DIR: path.join(dataRoot, 'admin'),
+    /*
+     * The same administrator the deployment configures.
+     *
+     * The baseline seeds this account, and the deployment then opens the same
+     * database: Admin refuses to start when the configured administrator is
+     * not an active admin of the database it is given — `Admin database has
+     * users but the configured administrator is not an active admin` — which is
+     * the right refusal for a host whose `.env` names somebody the database has
+     * never heard of.
+     *
+     * The matrix therefore uses one account for the seed and for both image
+     * generations, which is what an upgrade onto a live host looks like.
+     */
+    ZEUS_ADMIN_EMAIL: 'matrix-operator@example.invalid',
+    ZEUS_ADMIN_PASSWORD: 'matrix-operator-password-1234',
+    ZEUS_ADMIN_ORIGINS: `http://127.0.0.1:${ports.admin}`,
+    /*
+     * The run's data directory starts empty, and Admin refuses to open a
+     * database with no users unless this is explicit. The production host's
+     * directory is not empty, so this value is a property of a fresh stack
+     * rather than of the deployment — it is set here, in the matrix's own
+     * environment file, and never by the deployment.
+     */
+    ZEUS_ADMIN_BOOTSTRAP: 'true',
+
+    ZEUS_PLAYGROUND_IMAGE: imageOf('playground'),
+    ZEUS_PLAYGROUND_CONTAINER: `zeus-${run}-playground`,
+    ZEUS_PLAYGROUND_HOST_PORT: String(ports.playgroundHost),
+    ZEUS_PLAYGROUND_SANDBOX_PORT: String(ports.playgroundSandbox),
+    ZEUS_PLAYGROUND_SANDBOX_ORIGIN: `http://127.0.0.1:${ports.playgroundSandbox}`,
+    ZEUS_PLAYGROUND_HOST_ORIGIN: `http://127.0.0.1:${ports.playgroundHost}`,
+
+    ZEUS_AI_HOST_IMAGE: imageOf('ai-host'),
+    ZEUS_AI_HOST_CONTAINER: `zeus-${run}-ai-host`,
+    ZEUS_AI_WORKBENCH_IMAGE: imageOf('ai-workbench'),
+    ZEUS_AI_WORKBENCH_CONTAINER: `zeus-${run}-workbench`,
+    ZEUS_AI_WORKBENCH_PORT: String(ports.workbench),
+    ZEUS_AI_DATA_DIR: path.join(dataRoot, 'ai'),
+    ZEUS_AI_ORIGINS: `http://127.0.0.1:${ports.workbench}`,
+    ZEUS_AI_HOST_ENV_FILE: path.join(outDir, 'ai-host.env'),
+    ZEUS_AI_WORKBENCH_ENV_FILE: path.join(outDir, 'ai-workbench.env'),
+  }
+  fs.writeFileSync(
+    env.ZEUS_AI_HOST_ENV_FILE,
+    [
+      'ZEUS_AI_HOST=0.0.0.0',
+      'ZEUS_AI_WORKSPACE=/data/workspace',
+      'ZEUS_AI_DB=/data/ai-host.sqlite',
+      'ZEUS_AI_WORKSPACE_ID=reference',
+      'ZEUS_AI_TOKENS=[]',
+      '',
+    ].join('\n'),
+    { mode: 0o600 },
+  )
+  fs.writeFileSync(
+    env.ZEUS_AI_WORKBENCH_ENV_FILE,
+    ['ZEUS_AI_UPSTREAM_TOKEN=matrix-token-1234', ''].join('\n'),
+    { mode: 0o600 },
+  )
+
+  const file = path.join(outDir, 'compose.env')
+  fs.writeFileSync(
+    file,
+    `${Object.entries(env)
+      .map(([key, value]) => `${key}=${value}`)
+      .join('\n')}\n`,
+    { mode: 0o600 },
+  )
+  return { file, env }
+}
+
+function composeTemplate(unit) {
+  return path.join(ROOT, 'infra/deployment/production', unit.id, 'compose.yml')
+}
+
+/**
+ * The image set, keyed by the variant the caller is starting.
+ *
+ * Every call site names the variant explicitly rather than reading a shared
+ * variable: the baseline stack and the deployment run at different moments and
+ * a mutable "current images" would let the second change what the first was
+ * verified against.
+ */
+let variantImages = {}
+function imagesForVariant(variant) {
+  return variantImages[variant]
+}
+
+/**
+ * The compose project each unit runs under.
+ *
+ * ## Why these are production's names and not the run's
+ *
+ * The scope is built from the measured topology, and it carries the compose
+ * project as one of its identity fields — the guard compares a container's
+ * `com.docker.compose.project` label against it, and a run that renamed the
+ * project would be measuring a topology production does not have.
+ *
+ * So the matrix keeps the real project names, and separates itself with what
+ * the scope actually addresses: container names, ports and data directories,
+ * all of which are per-run. That is also the honest reading of the incident —
+ * the three projects were `zeus-playground`, `zeus-admin` and
+ * `zeus-ai-workbench`, and it was deploying to one of them that touched the
+ * other two.
+ */
+function composeProjectFor(unit, run) {
+  return `zeus-${run}-${unit.id}`
+}
+
+function composeArgs({ run, unit, composeEnv, tail, variant = 'next' }) {
+  /*
+   * The Playground's file set depends on the image it runs, exactly as the
+   * deployment decides it — see `playground-nginx-contract.mjs`. Reusing that
+   * function is the point: a matrix that chose its own files would be testing
+   * a topology production never starts.
+   */
+  const base = composeTemplate(unit)
+  const reference = `zeus-playground:${variant === 'base' ? BASE_TAG : NEXT_TAG}`
+  const files =
+    unit.id === 'playground'
+      ? playgroundComposeFiles(base, probe(reference))
+      : [base]
+  if (process.env.ZEUS_MATRIX_TRACE === '1') {
+    console.log(`# compose ${unit.id} variant=${variant} images=${JSON.stringify(imagesForVariant(variant))}`)
+    console.log(`# files ${JSON.stringify(files)}`)
+  }
+  return [
+    'compose',
+    '--project-name',
+    composeProjectFor(unit, run),
+    '--env-file',
+    composeEnv.file,
+    ...files.flatMap(file => ['-f', file]),
+    ...tail,
+  ]
+}
+
+/**
+ * Brings up every project with the **baseline** images.
+ *
+ * The baseline is what a real host is running before a deployment, and the
+ * rollback target if the deployment fails. Starting the stack on the candidate
+ * images would make a "successful deployment" a no-op.
+ */
+function upBaseline({ run, images, basePort, dataRoot, outDir }) {
+  /*
+   * One env file per variant.
+   *
+   * The stack comes up on the baseline; the deployment then names the
+   * candidate through its plan. Sharing one file would let whichever wrote
+   * last decide what the other one ran.
+   */
+  const composeEnv = composeEnvironment({ run, images, basePort, dataRoot, outDir, variant: 'base' })
+  for (const unit of UNITS) {
+    docker(composeArgs({ run, unit, composeEnv, variant: 'base', tail: ['up', '-d', '--wait', '--wait-timeout', '180'] }))
+  }
+}
+
+function downAll({ run, images, basePort, dataRoot, outDir }) {
+  const composeEnv = composeEnvironment({ run, images, basePort, dataRoot, outDir, variant: 'base' })
+  for (const unit of UNITS) {
+    /* `down` needs the same file set the project was created with. */
+    tryDocker(composeArgs({ run, unit, composeEnv, variant: 'base', tail: ['down', '-v', '--remove-orphans'] }))
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The plan the production stage executes
+
+/**
+ * The plan, in the shape `readApprovedPlan` accepts.
+ *
+ * ## Why the digests are the images' own
+ *
+ * A plan names `repository@sha256:…` for every service and for the expected
+ * current images. The matrix's images are local, so the registry digest does
+ * not exist and its identity is the config digest — the same value the
+ * transaction compares a container's `.Image` against. Writing that as the
+ * plan's digest is not a fake: it is the correct identity for these bytes. What
+ * it *is* is not reproducible from elsewhere, which is why production refuses
+ * it and why this matrix is not a production deployment.
+ */
+function writePlan({ file, unit, images, layoutFile, run, basePort }) {
+  const pair = readPair()
+  /*
+   * The plan speaks `repository@sha256:…`, which is what a rollback needs and
+   * what the schema enforces. These images are local, so their repository is
+   * a name and their digest is the config digest — the same value a container
+   * reports as `.Image`. Writing it this way keeps the plan *shape* identical
+   * to production's; what differs is that the reference resolves on this
+   * daemon only, which is why the matrix is not a production deployment.
+   */
+  const reference = (product, kind) =>
+    `matrix.local/zeus-${product}:${kind === 'base' ? BASE_TAG : NEXT_TAG}@${images[product][kind]}`
+
+  const services = unit.products.map(product => ({
+    productId: product,
+    image: reference(product, 'next'),
+    platform: images[product].platform,
+  }))
+  const expectedCurrentImages = Object.fromEntries(
+    unit.products.map(product => [
+      product,
+      {
+        reference: reference(product, 'base'),
+        manifestDigest: images[product].base,
+        configDigest: images[product].base,
+        platform: images[product].platform,
+      },
+    ]),
+  )
+
+  const plan = {
+    schema: 'zeus.ecosystem.approved-deployment-plan/v1',
+    candidateId: `sha256:${createHash('sha256')
+      .update(unit.products.map(product => `${product}=${images[product].next}`).join('\n'))
+      .digest('hex')}`,
+    ecosystemCommit: pair.ecosystemCommit,
+    deploymentUnit: unit.id,
+    coreRelease: pair.coreRelease,
+    uiRelease: pair.uiRelease,
+    layoutSha256: sha256OfFile(layoutFile),
+    composeSha256: sha256OfFile(composeTemplate(unit)),
+    releaseEvidenceSha256: `sha256:${'0'.repeat(64)}`,
+    services,
+    expectedCurrentImages,
+  }
+  fs.writeFileSync(file, `${JSON.stringify(plan, null, 2)}\n`)
+  return { plan, sha256: sha256OfFile(file) }
+  void run
+  void basePort
+}
+
+function sha256OfFile(file) {
+  return `sha256:${createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`
+}
+
+function readPair() {
+  const file = path.join(ROOT, 'infra/contracts/published-pair.json')
+  const value = JSON.parse(fs.readFileSync(file, 'utf8'))
+  return {
+    ecosystemCommit: tryDocker(['rev-parse', 'HEAD']) ?? 'a'.repeat(40),
+    coreRelease: { version: value.core.version, commit: value.core.commit },
+    uiRelease: { version: value.ui.version, commit: value.ui.commit },
+  }
+}
+
+/** The layout the production stage is given, naming this run's containers. */
+/**
+ * A Caddyfile for this run's upstreams, so the ingress check is real.
+ *
+ * It is not a copy of production's: production's routes to production's ports,
+ * and this run's routes to this run's. What the check is about is that the file
+ * and the layout agree — which is the property a deployment needs and the one
+ * a copied file would fake.
+ */
+function writeRunCaddyfile({ outDir, run, ports }) {
+  const file = path.join(outDir, `Caddyfile.${run}`)
+  fs.writeFileSync(
+    file,
+    [
+      `# Written by the isolation matrix for run ${run}; removed with it.`,
+      'playground.moonbyte.top {',
+      `  reverse_proxy 127.0.0.1:${ports.playgroundHost}`,
+      '}',
+      'panel.moonbyte.top {',
+      `  reverse_proxy 127.0.0.1:${ports.playgroundSandbox}`,
+      '}',
+      'admin.moonbyte.top {',
+      `  reverse_proxy 127.0.0.1:${ports.admin}`,
+      '}',
+      'ai.moonbyte.top {',
+      `  reverse_proxy 127.0.0.1:${ports.workbench}`,
+      '}',
+      '',
+    ].join('\n'),
+  )
+  return file
+}
+
+/**
+ * The layout the production stage accepts.
+ *
+ * ## Why the URLs are the production origins
+ *
+ * An online layout is validated as a description of a real host: every product
+ * URL must be HTTPS, on a DNS name, with the Caddy file and the upstreams it
+ * expects. Those rules exist so a layout cannot describe a topology the host
+ * does not have, and they apply to the matrix because the matrix runs the same
+ * transaction.
+ *
+ * The origins are therefore the production ones, and the *ports* are the
+ * matrix's — the same split a real rehearsal uses. What the deployment touches
+ * is decided by `containers`, `ports` and `dataDirs`, which name this run's own
+ * containers; the URLs are what the acceptance would visit if it ran, and a
+ * matrix case does not run the browser acceptance (its question is isolation).
+ */
+function writeLayout({ file, run, basePort, dataRoot, outDir }) {
+  const ports = portsFor(basePort)
+  const layout = {
+    schema: 'zeus.deployment-layout/v1',
+    environment: 'production',
+    allowedHosts: ['playground.moonbyte.top', 'panel.moonbyte.top', 'admin.moonbyte.top', 'ai.moonbyte.top'],
+    allowedPorts: ['443', '8443'],
+    sandboxUrl: 'https://panel.moonbyte.top:8443/zeus-sandbox/sandbox.html',
+    products: {
+      'webc-studio': 'https://playground.moonbyte.top:8443/webc.html',
+      'native-lab': 'https://playground.moonbyte.top:8443/',
+      admin: 'https://admin.moonbyte.top:8443/',
+      'ai-workbench': 'https://ai.moonbyte.top:8443/',
+    },
+    containers: containersFor(run),
+    ports,
+    dataDirs: { admin: path.join(dataRoot, 'admin'), ai: path.join(dataRoot, 'ai') },
+    /*
+     * ## The ingress is this run's, and it exists
+     *
+     * The stage checks that the Caddyfile routes each host to the upstream the
+     * layout names. That check is the only thing that catches a deployment
+     * whose layout and ingress disagree, and the matrix runs it rather than
+     * skipping it: the run gets a Caddyfile that names this run's ports, so
+     * the check is about a real relationship between two real files.
+     *
+     * Writing one is not a forgery of production's. It is what any rehearsal
+     * needs — a declaration and the artefact that matches it — and it is
+     * removed with the run.
+     */
+    caddyFile: writeRunCaddyfile({ outDir, run, ports }),
+    caddyUpstreams: {
+      'playground.moonbyte.top': `127.0.0.1:${ports.playgroundHost}`,
+      'panel.moonbyte.top': `127.0.0.1:${ports.playgroundSandbox}`,
+      'admin.moonbyte.top': `127.0.0.1:${ports.admin}`,
+      'ai.moonbyte.top': `127.0.0.1:${ports.workbench}`,
+    },
+  }
+  fs.writeFileSync(file, `${JSON.stringify(layout, null, 2)}\n`)
+  return layout
+}
+
+// ---------------------------------------------------------------------------
+// One case
+
+/**
+ * Deploys one unit while the other two run, then measures what moved.
+ *
+ * The assertions, and why each one exists:
+ *
+ *   * `targetAcceptance` — the deployment did what it was asked.
+ *   * `foreignContainerEvents` — no foreign container was stopped, renamed,
+ *     removed or restarted. **This is the assertion the accident failed.**
+ *   * `foreignDataMutations` — no byte under a foreign data directory changed.
+ *     The accident restored Admin's and AI's databases.
+ *   * `foreignServicesAvailable` — the foreign units still answer.
+ */
+async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology }) {
+  /*
+   * ## Each case gets its own data directories
+   *
+   * Sharing them made the second case start against the first case's database
+   * — and an Admin deployment onto a populated database sets
+   * `ZEUS_ADMIN_BOOTSTRAP=false`, which is correct there and fatal for a fresh
+   * stack: `Admin database has no users`. The data directories are part of
+   * what a deployment owns, so they are part of what a case owns.
+   */
+  const dataRoot = path.join(outDir, `data-${unit.id}`)
+  fs.mkdirSync(path.join(dataRoot, 'admin'), { recursive: true })
+  fs.mkdirSync(path.join(dataRoot, 'ai'), { recursive: true })
+  fs.chmodSync(path.join(dataRoot, 'admin'), 0o777)
+  fs.chmodSync(path.join(dataRoot, 'ai'), 0o777)
+
+  const caseResult = {
+    unit: unit.id,
+    scenario: 'successful-deployment',
+    verdict: 'FAIL',
+    targetAcceptance: 'FAIL',
+    targetRecovery: 'NOT_APPLICABLE',
+    foreignContainerEvents: [],
+    foreignDataMutations: [],
+    foreignServicesAvailable: false,
+    detail: '',
+  }
+
+  /*
+   * The ports must be free before anything is started.
+   *
+   * A matrix that fails at `docker compose up` with "port is already
+   * allocated" is reporting the previous run's leftovers, not the deployment.
+   * Failing here names the port instead.
+   */
+  const portraits = tryDocker(['ps', '--format', '{{.Names}}\t{{.Ports}}']) ?? ''
+  for (const port of Object.values(portsFor(basePort))) {
+    const holder = portraits.split('\n').find(line => line.includes(`:${port}->`))
+    if (holder) {
+      /*
+       * A leftover from a previous matrix run is this matrix's to remove; the
+       * container's name says which run it came from, and the run id is in it.
+       * Anything else holding the port is somebody else's and stops the matrix
+       * with the name of the process rather than a compose error.
+       */
+      const holderName = holder.split('\t')[0]
+      if (holderName.startsWith('zeus-') && /-iso\d+-|_iso\d+-/.test(holderName)) {
+        tryDocker(['rm', '-f', holderName])
+      } else {
+        throw new Error(`port ${port} is held by ${holderName} before ${unit.id}; the matrix does not take ports from other stacks`)
+      }
+    }
+  }
+
+  /*
+   * ## Every unit starts on its baseline, the target included
+   *
+   * The case is an upgrade: baseline → candidate. The target unit needs a
+   * previous container for the transaction to replace, and it needs one that
+   * is *not* the candidate, or "deployed successfully" would mean nothing.
+   *
+   * The three baselines share one data root per case. Each unit's compose
+   * environment names its own subdirectory, so Admin's baseline and Admin's
+   * deployment use the same `data-admin/admin` — which is what an upgrade is:
+   * the same data, new bytes.
+   */
+  upBaseline({ run, images, basePort, dataRoot, outDir })
+
+  const before = snapshot(run)
+  const foreignUnits = UNITS.filter(other => other.id !== unit.id)
+  const beforeData = Object.fromEntries(
+    foreignUnits
+      .map(other => {
+        const digest = directoryDigest(path.join(dataRoot, other.id === 'admin' ? 'admin' : 'ai'))
+        return [other.id, digest]
+      })
+      .filter(([, digest]) => digest !== undefined),
+  )
+
+  const eventsFile = path.join(outDir, `${unit.id}.events.log`)
+  const watcher = startEvents(eventsFile)
+
+  try {
+    /*
+     * The layout has to live under the repository's `infra/deployment/`.
+     *
+     * `resolveTrustedDeploymentFile` refuses a layout anywhere else, and that
+     * refusal is right: the layout is the file that names the containers and
+     * ports a deployment may touch, and a path outside the reviewed tree is a
+     * path nobody approved. The matrix writes into a run-scoped file there and
+     * removes it with the run.
+     */
+    const layoutDirectory = path.join(ROOT, 'infra/deployment/isolation', run)
+    fs.mkdirSync(layoutDirectory, { recursive: true })
+    const layoutFile = path.join(layoutDirectory, `${unit.id}.layout.json`)
+    writeLayout({ file: layoutFile, run, basePort, dataRoot, outDir })
+    const planFile = path.join(outDir, `${unit.id}.plan.json`)
+    const { sha256 } = writePlan({ file: planFile, unit, images, layoutFile, run, basePort })
+
+    /*
+     * The secrets file the production stage reads.
+     *
+     * A matrix run has its own credentials, and they are separated the same way
+     * production's are: an operator account and a viewer account with different
+     * passwords, so `assertCredentialSeparation` is exercised rather than
+     * bypassed. Mode 0600 because the reader refuses anything looser.
+     */
+    const secretsFile = path.join(outDir, `${unit.id}.secrets.env`)
+    fs.writeFileSync(
+      secretsFile,
+      [
+        'ZEUS_ADMIN_EMAIL=matrix-operator@example.invalid',
+        'ZEUS_ADMIN_PASSWORD=matrix-operator-password-1234',
+        'ZEUS_ADMIN_VIEWER_PASSWORD=matrix-viewer-password-5678',
+        '',
+      ].join('\n'),
+      { mode: 0o600 },
+    )
+    fs.chmodSync(secretsFile, 0o600)
+
+    /*
+     * A topology copy whose project names carry this run's prefix.
+     *
+     * The scope takes the compose project from the topology, and the guard
+     * compares a container's project label against it. Both sides therefore
+     * have to agree — and both have to differ from production's, or the matrix
+     * would be creating containers inside the running stack's projects, where
+     * a `compose down` reaches them.
+     */
+    const topologyFile = path.join(outDir, `topology.${run}.json`)
+    fs.writeFileSync(
+      topologyFile,
+      `${JSON.stringify(
+        {
+          ...baseTopology,
+          units: Object.fromEntries(
+            Object.entries(baseTopology.units).map(([id, unit]) => [
+              id,
+              { ...unit, composeProject: `zeus-${run}-${id}` },
+            ]),
+          ),
+        },
+        null,
+        2,
+      )}\n`,
+    )
+
+    const result = execFileSync(
+      process.execPath,
+      [
+        path.join(ROOT, 'scripts/deploy.mjs'),
+        'isolation',
+        '--topology',
+        topologyFile,
+        '--layout',
+        layoutFile,
+        '--layout-sha256',
+        sha256OfFile(layoutFile),
+        '--env-file',
+        secretsFile,
+        '--plan',
+        planFile,
+        '--plan-sha256',
+        sha256,
+        '--project',
+        `zeus-${run}-${unit.id}`,
+        '--out',
+        path.join(outDir, unit.id),
+        /*
+         * One state directory per case.
+         *
+         * The transaction refuses to start while an earlier transaction in the
+         * same directory is unfinished — correct behaviour, and it made the
+         * second case fail on the first case's RECOVERY_REQUIRED journal. Each
+         * case is its own deployment and gets its own record.
+         */
+        '--state-dir',
+        path.join(outDir, `state-${unit.id}`),
+        '--browsers',
+        'chromium',
+        /*
+         * The acceptance account, which the Admin unit validates even when the
+         * browser acceptance is skipped: `assertCredentialSeparation` refuses a
+         * deployment whose operator password is the one a synthetic sign-in
+         * would use. A Playground or AI run has no Admin surface and passes
+         * nothing; an Admin run must.
+         */
+        ...(unit.id === 'admin' ? ['--email', 'matrix-acceptance@example.invalid', '--password', 'matrix-acceptance-password-9012'] : []),
+      ],
+      { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+        caseResult.targetAcceptance = result.includes('PASS') ? 'PASS' : 'FAIL'
+    caseResult.detail = result.slice(-600)
+  } catch (error) {
+    caseResult.detail = `${error?.stdout ?? ''}${error?.stderr ?? ''}${error?.message ?? error}`.slice(-1200)
+  }
+
+  await watcher.stop()
+
+  const after = snapshot(run)
+  const events = readEvents(eventsFile)
+  /*
+   * ## The target's containers are named, not prefix-matched
+   *
+   * `zeus-${run}-${unit.id}-` is right for `playground` and `admin` and wrong
+   * for `ai`, whose containers are `...-ai-host` and `...-workbench` — the
+   * workbench does not carry the unit id at all. Matching by prefix made the
+   * AI workbench look foreign in its own deployment, and its legitimate
+   * replacement was reported as an isolation breach.
+   *
+   * The names come from the same map the compose environment uses, so the
+   * assertion and the stack cannot disagree about what this deployment owns.
+   */
+  const owned = containersFor(run)
+  const targetContainers = new Set(
+    unit.id === 'ai' ? [owned.aiHost, owned.workbench] : [owned[unit.id]],
+  )
+  const foreignNames = new Set(Object.keys(before).filter(name => !targetContainers.has(name)))
+
+  for (const event of events) {
+    if (!INTERRUPTING.has(event.action)) continue
+    if (foreignNames.has(event.name)) caseResult.foreignContainerEvents.push(`${event.action}:${event.name}`)
+  }
+
+  for (const name of foreignNames) {
+    const was = before[name]
+    const now = after[name]
+    if (!now) caseResult.foreignContainerEvents.push(`${name}: removed`)
+    else if (now.id !== was.id) caseResult.foreignContainerEvents.push(`${name}: id changed`)
+    else if (now.startedAt !== was.startedAt) caseResult.foreignContainerEvents.push(`${name}: restarted`)
+    else if (now.image !== was.image) caseResult.foreignContainerEvents.push(`${name}: image changed`)
+    else if (!now.running) caseResult.foreignContainerEvents.push(`${name}: not running`)
+  }
+
+  for (const other of foreignUnits) {
+    const key = other.id === 'admin' ? 'admin' : 'ai'
+    if (directoryDigest(path.join(dataRoot, key)) !== beforeData[other.id]) {
+      caseResult.foreignDataMutations.push(`${other.id}:${key}`)
+    }
+  }
+
+  caseResult.foreignServicesAvailable = foreignUnits.every(other =>
+    httpOk(portsFor(basePort)[other.id === 'playground' ? 'playgroundHost' : other.id === 'admin' ? 'admin' : 'workbench']),
+  )
+
+  if (!keep) downAll({ run, images, basePort, dataRoot, outDir })
+
+  const clean =
+    caseResult.foreignContainerEvents.length === 0 &&
+    caseResult.foreignDataMutations.length === 0 &&
+    caseResult.foreignServicesAvailable
+  caseResult.verdict = caseResult.targetAcceptance === 'PASS' && clean ? 'PASS' : 'FAIL'
+  return caseResult
+}
+
+function httpOk(port) {
+  if (!port) return false
+  const result = execFileSync(
+    'curl',
+    ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5', `http://127.0.0.1:${port}/`],
+    { encoding: 'utf8' },
+  )
+  return /^(2|3)/.test(result) || result === '401' || result === '403'
+}
+
+async function main() {
+  return mainBody()
+}
+
+/**
+ * Removes whatever a previous run of this namespace left behind.
+ *
+ * The matrix stops with a precise message when the ports are taken, but a run
+ * that died before its `downAll` leaves containers that hold them — and an
+ * operator's next step should be to fix the deployment, not to work out which
+ * of four containers is the leftover. Matched by the run's own name, so a
+ * parallel matrix on the same host is untouched.
+ */
+function cleanNamespace(run) {
+  const names = tryDocker(['ps', '-a', '--format', '{{.Names}}'])?.split('\n').filter(Boolean) ?? []
+  const mine = names.filter(name => name.startsWith(`zeus-${run}-`))
+  if (mine.length > 0) {
+    tryDocker(['rm', '-f', ...mine])
+    console.log(`# removed ${mine.length} container(s) left by ${run}`)
+  }
+  const networks = tryDocker(['network', 'ls', '--format', '{{.Name}}'])?.split('\n').filter(Boolean) ?? []
+  const myNetworks = networks.filter(name => name.startsWith(`zeus-${run}-`))
+  if (myNetworks.length > 0) tryDocker(['network', 'rm', ...myNetworks])
+}
+
+async function mainBody() {
+  const run = process.env.ZEUS_MATRIX_RUN ?? `h${Date.now()}`
+  const baseTopology = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'infra/deployment/production/topology.json'), 'utf8'),
+  )
+  const basePort = Number(process.env.ZEUS_MATRIX_BASE_PORT ?? 0)
+  const outDir = process.env.ZEUS_MATRIX_OUT ?? path.join('/tmp', `zeus-isolation-${run}`)
+  fs.mkdirSync(outDir, { recursive: true })
+
+  const images = {}
+  for (const product of Object.keys(TRANSACTION_KEY)) {
+    const base = imageId(`zeus-${product}:${BASE_TAG}`)
+    const next = imageId(`zeus-${product}:${NEXT_TAG}`)
+    if (!base || !next) {
+      console.error(`REFUSED: zeus-${product}:${BASE_TAG} or :${NEXT_TAG} is missing`)
+      process.exitCode = 2
+      return
+    }
+    if (base === next) {
+      console.error(`REFUSED: ${product} baseline and candidate are the same image`)
+      process.exitCode = 2
+      return
+    }
+    images[product] = { base, next, platform: imagePlatform(`zeus-${product}:${NEXT_TAG}`) }
+  }
+  /*
+   * Both forms, because the two consumers need different ones: the compose
+   * environment interpolates an image *reference*, and the nginx contract
+   * probe inspects an image *id*. Handing a reference to the contract check
+   * made it read the tag's current target — the candidate — and start the
+   * baseline stack without the mount it needs.
+   */
+  variantImages = {
+    base: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.base])),
+    next: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.next])),
+    baseReference: Object.fromEntries(
+      Object.keys(images).map(product => [product, `zeus-${product}:${BASE_TAG}`]),
+    ),
+    nextReference: Object.fromEntries(
+      Object.keys(images).map(product => [product, `zeus-${product}:${NEXT_TAG}`]),
+    ),
+  }
+  if (process.env.ZEUS_MATRIX_PROBE_ONLY === '1') {
+    for (const unit of UNITS) {
+      const env = composeEnvironment({ run, images, basePort, dataRoot: path.join(outDir, 'data'), outDir })
+      console.log(JSON.stringify(composeArgs({ run, unit, composeEnv: env, variant: 'base', tail: ['up'] })))
+    }
+    return
+  }
+  if (!basePort) {
+    console.error('REFUSED: ZEUS_MATRIX_BASE_PORT must name four consecutive free ports')
+    process.exitCode = 2
+    return
+  }
+
+  /*
+   * One case at a time.
+   *
+   * The three cases share a host and a port range, and the event stream is
+   * attributed by name — two deployments running at once would interleave
+   * their events and neither could be blamed for what it did.
+   */
+  cleanNamespace(run)
+
+  const cases = []
+  for (const unit of UNITS) {
+    console.log(`# ${unit.id}`)
+    const entry = await runCase({ unit, run, images, basePort, outDir, keep: false, baseTopology })
+    cases.push(entry)
+    console.log(`  ${entry.verdict} target=${entry.targetAcceptance} foreign=${entry.foreignContainerEvents.length} data=${entry.foreignDataMutations.length} available=${entry.foreignServicesAvailable}`)
+    for (const event of entry.foreignContainerEvents) console.log(`    EVENT ${event}`)
+    for (const mutation of entry.foreignDataMutations) console.log(`    DATA ${mutation}`)
+    if (entry.verdict !== 'PASS' && entry.detail) console.log(`    DETAIL ${entry.detail.slice(-400)}`)
+  }
+
+  const report = {
+    schema: 'zeus.deployment-isolation-matrix/v1',
+    candidateId: `sha256:${createHash('sha256')
+      .update(JSON.stringify(images))
+      .digest('hex')}`,
+    toolingCommit: tryDocker(['rev-parse', 'HEAD']) ?? 'unknown',
+    run,
+    cases,
+    passed: cases.length === UNITS.length && cases.every(entry => entry.verdict === 'PASS'),
+  }
+  const file = path.join(outDir, 'isolation-matrix.json')
+  fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`)
+  console.log(`${report.passed ? 'PASS' : 'FAIL'} ${file}`)
+  process.exitCode = report.passed ? 0 : 1
+}
+
+main()

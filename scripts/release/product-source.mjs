@@ -62,6 +62,25 @@ import { dirname, join, relative, resolve } from 'node:path'
  * anything outside these — a release script a vite config imports, for instance
  * — so this list is a floor rather than the whole answer.
  */
+/**
+ * Turns the human-readable path list into pathspecs git will actually match.
+ *
+ *   * a trailing slash becomes a recursive glob, because a directory pathspec
+ *     with a slash matches nothing at all
+ *   * the magic prefix turns on recursive `**`, so a pattern's wildcard may
+ *     stand for one name and the rest of the pattern still reaches any depth
+ *
+ * The list stays readable because it is also documentation — the tests assert
+ * its contents by name — and this is the one place that translates it.
+ */
+export function pathspecs(paths) {
+  return paths.map(path => {
+    if (path.endsWith('/')) return `:(glob)${path}**`
+    if (path.includes('*')) return `:(glob)${path}`
+    return path
+  })
+}
+
 export const BUILD_INPUT_PATHS = [
   'apps/*/src/',
   'apps/*/vite.config.ts',
@@ -242,11 +261,31 @@ export function sourceVerdict({ root, recorded, tree }) {
  * keeps any file inside the computed import closure. Two commands rather than
  * one because the closure is a set of unrelated paths, and a pathspec with
  * several hundred entries is slower than filtering the result.
+ *
+ * ## Why the pathspecs are rewritten before use
+ *
+ * BUILD_INPUT_PATHS is written for a human: the app source entry reads as
+ * "every app's source tree". Git does not read it that way. Without the glob
+ * magic a pathspec wildcard does not cross a directory boundary, so the
+ * pattern matches one segment and stops — and a directory pathspec with a
+ * trailing slash matches nothing at all. Measured on this repository, between
+ * two commits that changed three Admin source files:
+ *
+ *     $ git diff --name-only A B -- <the entry as written>
+ *     (no output)
+ *     $ git diff --name-only A B -- <the entry with glob magic>
+ *     apps/admin/src/locales/en.ts
+ *
+ * A commit that changed nothing but Admin's locale files was therefore
+ * reported as EQUIVALENT, and a deployment would have kept images built from
+ * the old bytes. The import closure covered some of it by accident — the
+ * changed files happened to be reachable from a config — which is why the bug
+ * survived: it looked like the closure was doing its job.
  */
 export function changedBuildInputs({ root, from, to }) {
   let names
   try {
-    names = git(root, ['diff', '--name-only', from, to, '--', ...BUILD_INPUT_PATHS])
+    names = git(root, ['diff', '--name-only', from, to, '--', ...pathspecs(BUILD_INPUT_PATHS)])
   } catch (error) {
     return {
       state: 'UNKNOWN',

@@ -33,12 +33,19 @@ services:
       - '127.0.0.1:${ZEUS_PLAYGROUND_HOST_PORT:-18080}:80'
       - '127.0.0.1:${ZEUS_PLAYGROUND_SANDBOX_PORT:-18081}:81'
     read_only: true
-    volumes:
-      - ${ZEUS_PLAYGROUND_NGINX_CONF:-/home/ubuntu/zeus-playground/nginx.conf}:/etc/nginx/conf.d/default.conf:ro
+    # ## No config volume here, and that is deliberate
+    #
+    # Two image generations need opposite things at `/etc/nginx/conf.d`.
+    # See the tmpfs entry below and `compose.legacy-nginx.yml`.
     tmpfs:
       - /var/cache/nginx
       - /var/run
       - /tmp
+      # The render target. The base image's entrypoint writes here at start, and
+      # with `read_only: true` a tmpfs is the only place it may. It is unused by
+      # an image that mounts its config over this path, and required by one that
+      # renders into it.
+      - /etc/nginx/conf.d
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m

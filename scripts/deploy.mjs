@@ -120,13 +120,14 @@ import {
 import { candidateIdentity } from './release/release-candidate.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
 import { sourceVerdict } from './release/product-source.mjs'
-import { checkPlanUnit, readTopology } from './deployment/production-topology.mjs'
+import { checkPlanUnit, readTopology, validateTopology } from './deployment/production-topology.mjs'
 import {
   captureSnapshot,
   snapshotIsReplayable,
   writeSnapshot,
 } from './deployment/previous-snapshot.mjs'
 import { inspectProductionContainers } from './deployment/production-containers.mjs'
+import { nginxContractOf, playgroundComposeFiles } from './deployment/playground-nginx-contract.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 
@@ -152,6 +153,7 @@ const STAGES = [
   'simulate',
   'local',
   'production',
+  'isolation',
   'recover',
   'acceptance',
 ]
@@ -593,12 +595,33 @@ function writeProductionProvenance({ out, pair, products, images }) {
     if (!image) continue
 
     /*
-     * The build-info the image ships. A missing one is fatal: a provenance
-     * record invented here would verify against nothing.
+     * The build-info the image ships, read from where the image puts it.
+     *
+     * ## Why the path is not a constant
+     *
+     * It was `/usr/share/nginx/html/build-info.json`, which is where the three
+     * nginx images serve their dist. Admin does not: its Dockerfile copies
+     * `dist` to `/app/dist`, and the image runs from there. The hardcoded path
+     * therefore failed for Admin and only Admin — and since
+     * `writeProductionProvenance` runs before the transaction, a production
+     * Admin deployment died with `cat: /usr/share/nginx/html/build-info.json:
+     * No such file or directory` before it stopped anything.
+     *
+     * `staticTarget` reads the destination from the Dockerfile's own
+     * `COPY .../dist <target>` line, which is the one description of an
+     * image's layout that is checked in beside it.
      */
+    const declaration = readProducts(root).products.find(entry => entry.productId === product)
+    const target = declaration ? staticTarget(declaration, root) : undefined
+    if (!target) {
+      throw new Error(
+        `${product}: cannot tell where the image serves its dist; ` +
+          `its Dockerfile has no recognisable COPY of a dist directory`,
+      )
+    }
     const raw = execFileSync(
       'docker',
-      ['run', '--rm', '--entrypoint', 'cat', image.image, '/usr/share/nginx/html/build-info.json'],
+      ['run', '--rm', '--entrypoint', 'cat', image.image, `${target.replace(/\/+$/, '')}/build-info.json`],
       { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     )
 
@@ -676,7 +699,16 @@ function attachImageBuildInfo({ images, products }) {
     const declaration = declarations.find(entry => entry.productId === product)
     if (!declaration) continue
 
-    const buildInfo = readImageBuildInfo(declaration, image.imageDigest)
+    /*
+     * The reference, not the digest.
+     *
+     * `readImageBuildInfo` runs `docker run <tag> cat <path>`, and a config
+     * digest is not a runnable reference for an image that was never pushed —
+     * `docker run` reports the file missing rather than the reference invalid,
+     * which reads like a broken image. `image.image` is the name that resolved
+     * in the first place.
+     */
+    const buildInfo = readImageBuildInfo(declaration, image.image, root)
     if (!buildInfo.present) {
       if (declaration.staticArtifact) {
         throw new Error(
@@ -862,7 +894,7 @@ async function stageSimulate(values) {
      * nobody produced.
      */
     const declaration = readProducts(root).products.find(entry => entry.productId === product)
-    const buildInfo = readImageBuildInfo(declaration, image.imageDigest)
+    const buildInfo = readImageBuildInfo(declaration, image.imageDigest, root)
     if (buildInfo.present) {
       image.buildInfo = buildInfo.info
       /*
@@ -1080,6 +1112,19 @@ async function stageSimulate(values) {
      * containers are this deployment's business.
      */
     transactionServices: plannedProducts.map(product => TRANSACTION_KEYS[product]),
+    /*
+     * ## The scope's inputs, not a hint about them
+     *
+     * `transactionServices` was the only place the unit reached the
+     * transaction, and the transaction read it in one function. These three are
+     * what the transaction builds its immutable scope from: the approved unit,
+     * the measured topology, and the products the plan publishes. With them the
+     * transaction can refuse a service it does not own; without them it has to
+     * guess, and the accident is what guessing looks like.
+     */
+    deploymentUnit: productionUnit,
+    topology,
+    products: plannedProducts,
     /* The manifest products this unit serves; `ai-host` serves none of its own. */
     /* One image can serve several manifest products; the Playground serves two. */
     manifestProducts: plannedProducts.flatMap(product => PRODUCT_TO_MANIFEST[product] ?? []),
@@ -2428,6 +2473,28 @@ async function stageProduction(values) {
    */
   const composeFile = resolve(values.compose ?? unitTemplate)
 
+  /*
+   * ## The Playground's compose files depend on the image it is about to run
+   *
+   * Two generations of that image exist on the production host and they need
+   * opposite things at `/etc/nginx/conf.d/default.conf`: one renders its own
+   * configuration there, the other has none and needs the host's mounted in.
+   * Mounting over a renderer's target is what stopped the first unit
+   * deployment at `SWITCHING`; not mounting for the older image leaves it
+   * listening on nothing.
+   *
+   * The contract is read from the image's own filesystem — see
+   * `playground-nginx-contract.mjs` — and only the Playground has it. Every
+   * other unit passes its template alone.
+   */
+  let composeFiles = [composeFile]
+  if (productionUnit === 'playground') {
+    const reference = images.playground?.image ?? images.playground?.imageDigest
+    const { contract, why } = nginxContractOf(reference)
+    composeFiles = playgroundComposeFiles(composeFile, contract)
+    console.log(`  nginx:       ${contract} (${why})`)
+  }
+
   let previousSnapshot
   if (productionUnit !== 'full-stack' && topology.units[productionUnit]?.legacyAdoption === true) {
     const unit = topology.units[productionUnit]
@@ -2480,7 +2547,55 @@ async function stageProduction(values) {
     images,
   })
 
-  const report = await runDeploymentTransaction({
+  const report = await runDeploymentTransaction(
+    productionTransactionOptions({ values, out, pair, images, productionUnit, topology, plannedProducts, composeFile, composeFiles, approvedPlan, previousSnapshot, provenanceFile }),
+  )
+
+  write(join(out, 'transaction.json'), report)
+  console.log(`${report.status} ${out}`)
+  if (report.status !== 'PASS' && report.status !== 'ALREADY_DEPLOYED') process.exitCode = 1
+  return report
+}
+
+/**
+ * The options the production stage gives the transaction.
+ *
+ * ## Why this is a function
+ *
+ * The isolation matrix has to run *this* transaction — the scope, the guard,
+ * the capture, the stop loop, the rollback — and it must not re-type one line
+ * of it. A matrix that built its own options would test its own reading of the
+ * deployment rather than the deployment.
+ *
+ * What the matrix deliberately does not reuse is the *admission* around it:
+ * the approved-plan, release-evidence and registry-digest checks. Those answer
+ * "may these bytes be deployed", and the matrix's images are local builds whose
+ * answer is correctly no. Isolation is a different question, and it is answered
+ * by what happens to the containers — which is all below this line.
+ */
+function productionTransactionOptions({
+  values,
+  out,
+  pair,
+  images,
+  productionUnit,
+  topology,
+  plannedProducts,
+  composeFile,
+  composeFiles,
+  approvedPlan,
+  previousSnapshot,
+  provenanceFile,
+  acceptance,
+}) {
+  return {
+    /*
+     * Absent for production, which is the point: the browser acceptance is
+     * how a production deployment proves the products work, and a flag that
+     * could turn it off would be a flag that turns deployment evidence off.
+     */
+    ...(acceptance === undefined ? {} : { acceptance }),
+
     mode: 'online',
     provenanceFile,
     coreCommit: pair.coreCommit,
@@ -2499,6 +2614,14 @@ async function stageProduction(values) {
      * containers are this deployment's business.
      */
     transactionServices: plannedProducts.map(product => TRANSACTION_KEYS[product]),
+    /*
+     * The immutable scope's inputs. Without them the transaction refuses to
+     * start rather than guessing that every product belongs to every unit —
+     * which is the guess the 2026-12-01 incident was made of.
+     */
+    deploymentUnit: productionUnit,
+    topology,
+    products: plannedProducts,
     /* The manifest products this unit serves; `ai-host` serves none of its own. */
     /* One image can serve several manifest products; the Playground serves two. */
     manifestProducts: plannedProducts.flatMap(product => PRODUCT_TO_MANIFEST[product] ?? []),
@@ -2511,12 +2634,22 @@ async function stageProduction(values) {
      * exists to prevent.
      */
     composeFile,
+    composeFiles,
     layoutFile: resolve(values.layout),
     expectedCurrentImages: approvedPlan.expectedCurrentImages,
     ...(previousSnapshot ? { previousSnapshot } : {}),
     /* The transaction validates the prefixed form, like every digest it reads. */
     layoutSha256: `sha256:${String(values['layout-sha256']).replace(/^sha256:/, '')}`,
     envFile: resolve(values['env-file']),
+    /*
+     * The secrets file, for the Admin credentials the runtime needs.
+     *
+     * `createRuntimeConfiguration` reads `productionEnvFile` when this unit
+     * runs the Admin acceptance; the production stage validated the same file
+     * earlier, and passing its path here is what lets the transaction read the
+     * credentials rather than refusing because it was handed `undefined`.
+     */
+    productionEnvFile: resolve(values['env-file']),
     stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
     /*
      * The compose project the unit owns. Docker keys containers and networks
@@ -2526,8 +2659,18 @@ async function stageProduction(values) {
       values.project ??
       (productionUnit === 'full-stack' ? 'zeus-host-validation' : topology.units[productionUnit].composeProject),
     artifactDir: out,
-    acceptEmail: values.email,
-    acceptPassword: values.password,
+    /*
+     * The transaction reads `acceptanceEmail`, not `acceptEmail`.
+     *
+     * The two names were never the same key, and the production Admin path
+     * passed the shorter one — so `createRuntimeConfiguration` received
+     * `undefined` and `assertCredentialSeparation` died on
+     * `input.acceptanceEmail.toLowerCase()`. A Playground or AI deployment
+     * never reached the line, which is why the mismatch survived: the one unit
+     * that reads the value is the one that was never exercised end to end.
+     */
+    acceptanceEmail: values.email,
+    acceptancePassword: values.password,
     browsers: (values.browsers ?? 'chromium').split(','),
     /*
      * No failure injection in production, ever.
@@ -2539,12 +2682,129 @@ async function stageProduction(values) {
      */
     failureInjection: 'none',
     expectedEnvironment: values.environment ?? 'production',
+  }
+}
+
+// ---------------------------------------------------------------------------
+// isolation
+
+/**
+ * One unit deployment, with the production transaction's own options.
+ *
+ * ## What this is for
+ *
+ * Task H, the matrix that proves a unit deployment cannot touch another unit's
+ * containers. It runs the real transaction, built by
+ * `productionTransactionOptions`, against a topology of three separate compose
+ * projects in a run-scoped namespace.
+ *
+ * ## What it deliberately skips
+ *
+ * The admission checks `production` performs before it reaches the transaction:
+ * the approved plan, the release evidence bundle, the registry digests. Those
+ * answer "may these bytes be deployed", and a matrix built on locally built
+ * images would have to forge an answer to a question it is not asking. The
+ * question it *is* asking — what happens to the other containers — is decided
+ * entirely inside the transaction, which is the code this exercises unchanged.
+ *
+ * Every option below the admission is identical to production's. That is the
+ * property that makes the matrix evidence: the mechanism it measured is the one
+ * a production deployment uses.
+ */
+async function stageIsolation(values) {
+  if (!values.layout) return fail('isolation requires --layout <layout file>')
+  if (!values['env-file']) return fail('isolation requires --env-file <secrets file>')
+  if (!values.plan) return fail('isolation requires --plan <plan file>')
+  if (!values.project) return fail('isolation requires --project; a scope bug is invisible without its own project name')
+
+  const out = resolve(values.out ?? defaultOutput('isolation'))
+  mkdirSync(out, { recursive: true })
+  const pair = pairIdentity()
+  const approvedPlan = readApprovedPlan(resolve(values.plan))
+  const productionUnit = approvedPlan.deploymentUnit
+  /*
+   * ## The matrix runs a copy of the topology, with its own project names
+   *
+   * The scope carries the compose project as an identity field, and the guard
+   * compares a container's project label against it. A project name is
+   * therefore not a label the matrix may invent on one side only — the
+   * topology file it reads has to say the same thing.
+   *
+   * It also has to *differ* from production's. Reusing `zeus-playground`
+   * would put the matrix's containers in the running stack's project, where a
+   * `compose down` or a `--remove-orphans` reaches them. `--topology` is how
+   * the run gets a copy whose project names carry its own prefix; everything
+   * else in the file is production's, unchanged.
+   */
+  const topology = values.topology ? readTopologyAt(resolve(values.topology)) : readTopology(root)
+  const plannedProducts = Object.keys(planedToProduct(approvedPlan))
+
+  /*
+   * The plan names `repository@sha256:…`; the daemon is asked for the tag form.
+   *
+   * Both name one image, but `docker run <id>@<digest>` is not a valid
+   * reference — the id is already specific, and appending a digest to it is a
+   * syntax nothing resolves. The reference the plan carries is split back into
+   * the two things it was built from.
+   */
+  const images = resolveImages({
+    only: plannedProducts,
+    explicit: Object.fromEntries(
+      plannedProducts.map(product => {
+        const pinned = approvedPlan.services.find(service => service.productId === product).image
+        return [product, pinned.split('@')[0]]
+      }),
+    ),
   })
+  assertOnePlatform(images)
+  attachImageBuildInfo({ images, products: plannedProducts })
+
+  const composeFile = resolve(values.compose ?? join(root, 'infra/deployment/production', productionUnit, 'compose.yml'))
+  let composeFiles = [composeFile]
+  if (productionUnit === 'playground') {
+    const reference = images.playground?.image ?? images.playground?.imageDigest
+    const { contract } = nginxContractOf(reference)
+    composeFiles = playgroundComposeFiles(composeFile, contract)
+  }
+
+  const provenanceFile = writeProductionProvenance({ out, pair, products: plannedProducts, images })
+
+  const report = await runDeploymentTransaction(
+    productionTransactionOptions({
+      values,
+      out,
+      pair,
+      images,
+      productionUnit,
+      topology,
+      plannedProducts,
+      composeFile,
+      composeFiles,
+      approvedPlan,
+      previousSnapshot: undefined,
+      provenanceFile,
+      acceptance: 'skip-for-isolation',
+    }),
+  )
 
   write(join(out, 'transaction.json'), report)
   console.log(`${report.status} ${out}`)
   if (report.status !== 'PASS' && report.status !== 'ALREADY_DEPLOYED') process.exitCode = 1
   return report
+}
+
+/** The topology at an explicit path, validated the same way. */
+function readTopologyAt(file) {
+  const value = JSON.parse(readFileSync(file, 'utf8'))
+  const { errors } = validateTopology(value)
+  if (errors.length > 0) throw new Error(`topology ${file} is invalid: ${errors.join('; ')}`)
+  return value
+}
+
+/** The digest half of a plan service's `repository@sha256:…`. */
+function images_digestOf(plan, product) {
+  const service = plan.services.find(entry => entry.productId === product)
+  return service.image.slice(service.image.indexOf('@') + 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -2970,6 +3230,8 @@ function main() {
       target: { type: 'string', multiple: true },
       previous: { type: 'string', multiple: true },
       'previous-from': { type: 'string' },
+      /* The isolation stage runs a copy of the topology with its own projects. */
+      topology: { type: 'string' },
       evidence: { type: 'string', multiple: true },
       'data-compatibility': { type: 'string' },
       'allow-restart': { type: 'boolean', default: false },
@@ -3031,6 +3293,7 @@ function main() {
     simulate: stageSimulate,
     local: stageLocal,
     production: stageProduction,
+    isolation: stageIsolation,
     recover: stageRecover,
     acceptance: stageAcceptance,
   }[stage]

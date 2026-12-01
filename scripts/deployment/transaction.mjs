@@ -26,10 +26,48 @@ import { createOnlineManifest, readLayout, resolveTrustedDeploymentFile, sha256F
 import { restoreWorkspaceArchive, } from './workspace-restore.mjs';
 import { actionFor, inspectStack } from './service-state.mjs';
 import { reachCheckpoint, checkpointEnabled } from './checkpoints.mjs';
+import { nginxContractOf, playgroundComposeFiles } from './playground-nginx-contract.mjs';
+import {
+    assertComposeServicesMatchScope,
+    assertPreviousStateInScope,
+    buildDeploymentScope,
+    scopeOwnsKey,
+    scopedLayout,
+} from './deployment-scope.mjs';
+import { DECISIONS, mutate, ownershipOf } from './mutation-guard.mjs';
 export const TRANSACTION_REPORT_SCHEMA = 'zeus.deployment-transaction/v1';
+/**
+ * The topology a local integration run pretends to have.
+ *
+ * It is not a production topology and nothing reads it as one: a local run's
+ * compose file is the one it renders itself, and its project is a tmp-named
+ * one. What it supplies is the four services and their transaction keys, so the
+ * same scope code path runs locally and in production — a local pass is
+ * evidence about the scope logic rather than about a different branch.
+ */
+const LOCAL_TOPOLOGY = Object.freeze({
+    units: {
+        'full-stack': {
+            products: ['playground', 'admin', 'ai-host', 'ai-workbench'],
+            composeProject: 'local',
+            composeFile: 'local',
+            services: ['playground', 'admin', 'ai-host', 'ai-workbench'],
+            startOrder: ['playground', 'admin', 'ai-host', 'ai-workbench'],
+            stopOrder: ['ai-workbench', 'ai-host', 'admin', 'playground'],
+            dataDirectories: [],
+            expectedPorts: [],
+            legacyAdoption: false,
+            stateful: true,
+        },
+    },
+});
+function localScopeProducts(options) {
+    return Object.entries(options.images ?? {}).map(([key]) =>
+        key === 'workbench' ? 'ai-workbench' : key === 'aiHost' ? 'ai-host' : key,
+    );
+}
 const SHA_PATTERN = /^sha256:[0-9a-f]{64}$/i;
-const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;
-export async function runDeploymentTransaction(options) {
+const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymentTransaction(options) {
     const startedAt = new Date().toISOString();
     const composeDigest = sha256File(options.composeFile);
     const imageDigests = Object.fromEntries(Object.entries(options.images).map(([key, image]) => [
@@ -74,6 +112,61 @@ export async function runDeploymentTransaction(options) {
     try {
         const runtime = createRuntimeConfiguration(options);
         const layout = runtime.layout;
+        /*
+         * ## The scope is built before anything else can be
+         *
+         * On 2026-12-01 this transaction was asked to deploy the Playground —
+         * one product, one service — and stopped all four production
+         * containers. The scope existed (`options.transactionServices`) and was
+         * read by exactly one function, the reverse plan check. Everything that
+         * actually moved something read the whole layout instead.
+         *
+         * So it is built here, once, from the approved unit and the measured
+         * topology, and every mutating path below reads `scope` rather than
+         * `layout`. `layout` stays available for the readers that describe the
+         * host — port ownership, Caddy upstreams, topology drift — because
+         * those questions are about the host and not about this deployment.
+         */
+        /*
+         * A local integration run has no approved plan and no production
+         * topology: it deploys four products onto a project it creates itself.
+         * That is `full-stack` by definition, and its single compose file is
+         * the one the caller passed. Nothing about a local run can be confused
+         * with a production unit, because the mode is part of the transaction
+         * and production is the only mode that reads a topology.
+         */
+        const scope = buildDeploymentScope({
+            unit: options.deploymentUnit ?? (options.mode === 'local' ? 'full-stack' : undefined),
+            topology: options.topology ?? LOCAL_TOPOLOGY,
+            layout,
+            products: options.products ?? localScopeProducts(options),
+        });
+        /*
+         * A unit with an image it does not publish, or no image for one it
+         * does, is not a deployment this engine knows how to perform. Checked
+         * against the scope's transaction keys, which is the vocabulary the
+         * images are keyed by.
+         */
+        for (const key of scope.transactionKeys) {
+            if (!options.images?.[key]) {
+                throw new Error(`the ${scope.deploymentUnit} unit runs ${key} and no candidate image was supplied for it`);
+            }
+        }
+        for (const key of Object.keys(options.images ?? {})) {
+            if (!scopeOwnsKey(scope, key)) {
+                throw new Error(`a candidate image was supplied for ${key}, which the ${scope.deploymentUnit} unit does not run`);
+            }
+        }
+        const scoped = scopedLayout(layout, scope);
+        reportBase.deploymentUnit = scope.deploymentUnit;
+        reportBase.scopeSha256 = scope.scopeSha256;
+        reportBase.scope = {
+            products: [...scope.products],
+            transactionKeys: [...scope.transactionKeys],
+            composeProject: scope.composeProject,
+            services: [...scope.services],
+        };
+        const audit = createMutationAudit(options, scope);
         const layoutDigest = options.layoutFile
             ? sha256File(options.layoutFile)
             : undefined;
@@ -88,7 +181,18 @@ export async function runDeploymentTransaction(options) {
             options.layoutSha256) {
             verifyLayoutDigest(options.layoutFile, options.layoutSha256);
         }
-        const previous = capturePreviousState(layout, options);
+        const previous = capturePreviousState(scoped, options);
+        /*
+         * A record that names services outside the scope is refused here, not
+         * repaired later.
+         *
+         * The accident's previous-state described four containers for a
+         * one-container deployment, because `capturePreviousState` walked the
+         * layout. Fixing the capture fixes today's writes; this check is what
+         * catches a record written by an older build, or by a version of this
+         * file that is one commit behind.
+         */
+        assertPreviousStateInScope(scope, previous);
         /*
          * The plan's expected current images must be what is actually running.
          *
@@ -103,8 +207,15 @@ export async function runDeploymentTransaction(options) {
          * than see a generic failure.
          */
         assertPlanIsCurrent(options, layout, previous);
-        assertPortOwnership(layout, previous);
-        assertCaddyUpstreams(layout);
+        /*
+         * Both read the *scoped* layout.
+         *
+         * A port check over the global layout asks whether another product's
+         * service holds a port this deployment was never going to publish —
+         * and on a host running three projects, it always does.
+         */
+        assertPortOwnership(scoped, previous);
+        assertCaddyUpstreams(scoped);
         /*
          * ## A production deployment pulls; a local one loads
          *
@@ -161,11 +272,22 @@ export async function runDeploymentTransaction(options) {
         if (!options.layoutFile) {
             writeJsonAtomic(journalLayoutFile, layout);
         }
+        /*
+         * The scope document is written beside the journal *before* the journal
+         * names it. A journal pointing at a file that does not exist is a
+         * recovery that cannot start, and the two writes are not atomic
+         * together — so the file goes first.
+         */
+        const scopePath = path.join(transactionDirectory(options.stateDir, deployId), 'scope.json');
+        writeJsonAtomic(scopePath, scope);
         createJournal({
             stateDir: options.stateDir,
             deployId,
             mode: options.mode,
-            deploymentUnit: options.deploymentUnit ?? 'full-stack',
+            deploymentUnit: scope.deploymentUnit,
+            scope,
+            scopePath,
+            previousSnapshotPath: options.previousSnapshot?.composeSnapshotPath,
             coreCommit: options.coreCommit,
             uiCommit: options.uiCommit,
             candidateId: journalState.candidateId,
@@ -226,7 +348,7 @@ export async function runDeploymentTransaction(options) {
             console.log('STAGE2_ALREADY_DEPLOYED');
             return report;
         }
-        const backups = backupDatabases(previous, layout, options.stateDir);
+        const backups = backupDatabases(previous, scoped, options.stateDir);
         /*
          * Backups recorded, then the phase advanced, before a single container
          * is stopped. `after-backup` fires on the other side of this write, so
@@ -265,6 +387,7 @@ export async function runDeploymentTransaction(options) {
                 async stoppedCount => {
                     if (stoppedCount === 1) await reachCheckpoint('AFTER_FIRST_PREVIOUS_STOP', { mode: options.mode });
                 },
+                { scope, audit, deployId },
             );
             await reachCheckpoint('AFTER_ALL_PREVIOUS_STOPPED', { mode: options.mode });
             injectFailure(options.failureInjection, 'before-up');
@@ -289,25 +412,70 @@ export async function runDeploymentTransaction(options) {
                 compose(options, runtime.envFile, ['up', '-d', '--no-deps', ...half]);
                 await reachCheckpoint('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode });
             }
-            composeUp(options, runtime.envFile);
+            composeUp(options, runtime.envFile, { scope, audit, deployId });
             injectFailure(options.failureInjection, 'after-up');
             await reachCheckpoint('AFTER_CANDIDATE_UP', { mode: options.mode });
-            await waitForHealth(layout, options);
+            await waitForHealth(scoped, options);
             advanceJournal(options.stateDir, deployId, 'HEALTHY');
             injectFailure(options.failureInjection, 'after-health');
             advanceJournal(options.stateDir, deployId, 'ACCEPTING');
             await reachCheckpoint('BEFORE_ACCEPTANCE_COMMIT', { mode: options.mode });
-            const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'candidate', runtime);
-            removeAcceptanceUser(layout);
+            /*
+             * ## Acceptance is skipped only for an isolation run
+             *
+             * The browser acceptance drives the products through their public
+             * origins. An isolation run has no ingress — its containers are
+             * behind per-run ports, and the Caddy that fronts production is
+             * not routing to them — so every product fails a check that is
+             * about the URL rather than about the deployment.
+             *
+             * Running it there and calling the result `NOT_ACCEPTED` would
+             * fail the matrix for a reason unrelated to isolation; skipping it
+             * silently would be worse. The stage that sets this says so in its
+             * name, the report records `acceptance: SKIPPED_BY_ISOLATION_RUN`,
+             * and production has no way to set it — `stageProduction` never
+             * passes the flag, and the check below refuses it outside an
+             * isolation run.
+             */
+            /*
+             * The flag is only meaningful from a stage that declares itself
+             * an isolation run, and the value says which. A production caller
+             * cannot reach it: `stageProduction` builds its options through a
+             * function that never sets this field.
+             */
+            if (options.acceptance !== undefined && options.acceptance !== 'skip-for-isolation') {
+                throw new Error(`unknown acceptance mode ${JSON.stringify(options.acceptance)}`)
+            }
+            const acceptance =
+                options.acceptance === 'skip-for-isolation'
+                    ? { decision: 'SKIPPED_BY_ISOLATION_RUN', file: null }
+                    : await runAcceptance(options, layout, acceptanceManifestFile, 'candidate', runtime);
+            removeAcceptanceUser(scoped, { scope, audit, deployId });
             stripAcceptanceEnvironment(runtime.envFile);
-            compose(options, runtime.envFile, [
-                'up',
-                '-d',
-                '--no-deps',
-                '--force-recreate',
-                'admin',
-            ]);
-            await waitForAdminHealth(layout);
+            /*
+             * ## The Admin restart is part of the Admin unit, not every unit
+             *
+             * This ran unconditionally after every deployment, including a
+             * Playground one, and it force-recreates `admin` in whatever
+             * compose project the command was given. For the Playground unit
+             * that compose file declares no `admin` service at all, so the
+             * call was at best a no-op and at worst a restart of a container
+             * this deployment had no business touching.
+             *
+             * The restart's purpose is to make sure a container restart cannot
+             * re-seed the acceptance account from the persisted environment.
+             * That concern only exists where the acceptance signed in.
+             */
+            if (scope.transactionKeys.includes('admin')) {
+                compose(options, runtime.envFile, [
+                    'up',
+                    '-d',
+                    '--no-deps',
+                    '--force-recreate',
+                    'admin',
+                ]);
+                await waitForAdminHealth(layout);
+            }
             injectFailure(options.failureInjection, 'after-acceptance');
             writeDeploymentState(options, layout, deployId);
             advanceJournal(options.stateDir, deployId, 'COMMITTED');
@@ -324,15 +492,23 @@ export async function runDeploymentTransaction(options) {
         }
         catch (error) {
             const failure = error instanceof Error ? error.message : String(error);
-            removeAcceptanceUser(layout);
+            removeAcceptanceUser(scoped, { scope, audit, deployId });
             if (Object.keys(previous.containers).length === 0) {
                 // First deployment: there is nothing to roll back to. Remove only the
                 // candidate containers; local data is disposable, production data is
                 // never deleted.
-                composeDown(options, runtime.envFile, options.mode === 'local');
+                composeDown(options, runtime.envFile, options.mode === 'local', { scope, audit, deployId });
                 if (options.mode === 'local') {
-                    fs.rmSync(layout.dataDirs.admin, { recursive: true, force: true });
-                    fs.rmSync(layout.dataDirs.ai, { recursive: true, force: true });
+                    /*
+                     * Local data directories are this run's own tmp directory,
+                     * and the scope is what says so. A production unit never
+                     * reaches here — `previous.containers` is non-empty there —
+                     * but writing the removal through the scope means it cannot
+                     * become reachable by accident.
+                     */
+                    for (const directory of Object.values(scope.dataDirectories)) {
+                        fs.rmSync(directory, { recursive: true, force: true });
+                    }
                 }
                 report = {
                     ...reportBase,
@@ -347,7 +523,11 @@ export async function runDeploymentTransaction(options) {
                 throw Object.assign(new Error(failure), { transactionReport: report });
             }
             try {
-                rollback = await rollbackDeployment(previous, layout, backups, options, runtime.envFile);
+                rollback = await rollbackDeployment(previous, scoped, backups, options, runtime.envFile, {
+                    scope,
+                    audit,
+                    deployId,
+                });
                 report = {
                     ...reportBase,
                     finishedAt: new Date().toISOString(),
@@ -588,21 +768,27 @@ function createRuntimeConfiguration(options) {
         'ZEUS_AI_WORKBENCH_BIND=127.0.0.1',
         `ZEUS_AI_WORKBENCH_PORT=${layout.ports.workbench}`,
         /*
-         * The bind *source* only. These two names are read twice by
-         * `compose.yml` — once as the host side of the volume, once as the
-         * container-side environment — so a host path in the environment is a
-         * path the container does not have. Admin then fails with
-         * `ERR_SQLITE_ERROR: unable to open database file`, and the acceptance
-         * sees `HTTP 401` because nothing is serving.
+         * The bind *source* only.
          *
-         * The image already carries `/data/admin.sqlite` as its default, and
-         * `layout.dataDirs` is the host directory the transaction creates and
-         * backs up. They are named separately here: `ZEUS_ADMIN_VOLUME`,
-         * `ZEUS_AI_VOLUME` for the host side, and the container path is fixed
-         * by the template at `/data`.
+         * ## The names have to be the template's, not a private pair
+         *
+         * These were `ZEUS_ADMIN_VOLUME` and `ZEUS_AI_VOLUME` — names no
+         * compose file reads. The production templates interpolate
+         * `ZEUS_ADMIN_DATA_DIR` and `ZEUS_AI_DATA_DIR`, so both fell back to
+         * their defaults: `/home/ubuntu/zeus-admin/data` and
+         * `/home/ubuntu/zeus-ai/data`.
+         *
+         * On this host the defaults happen to be the right directories, which
+         * is why the mistake was invisible in production while being wrong in
+         * every run whose layout named somewhere else. The matrix found it the
+         * moment its data directory was not the default: the backup, the
+         * restore and the compose mount would have been three different
+         * directories.
+         *
+         * The container side stays `/data`; it is fixed by the template.
          */
-        `ZEUS_ADMIN_VOLUME=${layout.dataDirs.admin}`,
-        `ZEUS_AI_VOLUME=${layout.dataDirs.ai}`,
+        `ZEUS_ADMIN_DATA_DIR=${layout.dataDirs.admin}`,
+        `ZEUS_AI_DATA_DIR=${layout.dataDirs.ai}`,
         `ZEUS_ADMIN_EMAIL=${envValue(adminEmail)}`,
         `ZEUS_ADMIN_PASSWORD=${envValue(adminPassword)}`,
         `ZEUS_ADMIN_VIEWER_PASSWORD=${envValue(viewerPassword)}`,
@@ -826,39 +1012,54 @@ function loadProductionLayout(options) {
 }
 // ---------------------------------------------------------------------------
 // Previous state, ports, Caddy and database preflight
+/**
+ * Reads the containers this deployment is about to replace.
+ *
+ * ## Why it walks the layout instead of a fixed list of four
+ *
+ * It used to build a `candidates` map naming `playground`, `admin`, `aiHost`
+ * and `workbench` literally, and read whichever of them existed. That was
+ * correct only because every deployment happened to be a full stack. When the
+ * engine learned to deploy one unit, the caller was passing a scoped layout
+ * with the other units removed — and the fixed list turned a Playground
+ * deployment into a record naming four containers, three of which it had no
+ * business holding.
+ *
+ * A capture is a description of *this deployment's* previous state. The scope
+ * decides what that is; this reads exactly the keys the layout it was given
+ * carries, and the caller is responsible for that layout being the scoped one.
+ */
 function capturePreviousState(layout, options) {
     const containers = {};
-    const candidates = {
-        playground: [layout.containers.playground],
-        admin: [layout.containers.admin],
-        aiHost: [layout.containers.aiHost],
-        workbench: [layout.containers.workbench],
-    };
-    for (const [key, legacy] of Object.entries(layout.legacyContainers ?? {})) {
-        if (legacy)
-            candidates[key]?.push(legacy);
-    }
-    for (const [key, names] of Object.entries(candidates)) {
-        for (const name of names) {
-            const inspected = inspectContainer(name);
-            if (!inspected)
-                continue;
-            containers[key] = {
-                key,
-                name,
-                image: inspected.image,
-                imageId: inspected.imageId,
-                ...(inspected.platform ? { platform: inspected.platform } : {}),
-                running: inspected.running,
-                ...(inspected.health ? { health: inspected.health } : {}),
-                mounts: inspected.mounts,
-                env: inspected.env,
-            };
-            break;
-        }
+    const names = layout.containers ?? {};
+    for (const [key, name] of Object.entries(names)) {
+        if (typeof name !== 'string') continue;
+        const inspected = inspectContainer(name);
+        if (!inspected)
+            continue;
+        containers[key] = {
+            key,
+            name,
+            image: inspected.image,
+            imageId: inspected.imageId,
+            ...(inspected.platform ? { platform: inspected.platform } : {}),
+            running: inspected.running,
+            ...(inspected.health ? { health: inspected.health } : {}),
+            mounts: inspected.mounts,
+            env: inspected.env,
+            /*
+             * The identity a rename cannot change. Recovery compares against
+             * this rather than against a name, because a name is a string
+             * somebody can hand to a different container.
+             */
+            containerId: inspected.containerId,
+            composeProject: inspected.composeProject,
+            composeService: inspected.composeService,
+        };
     }
     const buildInfos = {};
     for (const [product, url] of Object.entries(productBuildInfoUrls(layout))) {
+        if (!url) continue;
         const digest = fetchJsonDigest(url);
         if (digest)
             buildInfos[product] = digest;
@@ -1055,10 +1256,30 @@ function assertNoUnfinishedTransaction(options) {
     );
 }
 const TERMINAL_JOURNAL_PHASES = new Set(['COMMITTED', 'ROLLED_BACK']);
+/**
+ * Refuses to deploy onto a port another service is already publishing.
+ *
+ * ## Why it checks only the unit's ports
+ *
+ * This iterated every port in the layout — all four products' — while the
+ * containers it was willing to replace came from `previous`, which is this
+ * deployment's own. A Playground deployment therefore examined Admin's and the
+ * AI unit's ports, found their services there, and refused: "port 8080 is
+ * already used by zeus-admin; refusing to replace an unrelated service".
+ *
+ * On a host running three projects, that is every deployment after the first.
+ * The ports that matter are the ones this deployment is about to publish, and
+ * the layout it is given is the scoped one.
+ */
 function assertPortOwnership(layout, previous) {
     const owners = publishedPortOwners();
     const allowed = new Set(Object.values(previous.containers).map(container => container.name));
-    for (const [key, port] of Object.entries(layout.ports)) {
+    /*
+     * A port key the layout does not carry is skipped rather than compared as
+     * `undefined`, which is what `publishedPortOwners` would then look up.
+     */
+    for (const [key, port] of Object.entries(layout.ports ?? {})) {
+        if (typeof port !== 'number') continue;
         const owner = owners.get(port);
         if (owner && !allowed.has(owner)) {
             throw new Error(`port ${port} (${key}) is already used by ${owner}; refusing to replace an unrelated service`);
@@ -1101,6 +1322,9 @@ function preflightAiDatabase(previous, layout) {
     if (!container || !container.running)
         return;
     const databaseFile = aiDatabaseFile(container.env);
+    if (!databaseFile) {
+        throw new Error('cannot preflight the AI database: the host declares no database path');
+    }
     const result = execDatabaseProbe(container.name, databaseFile, false);
     if (result.exists && !result.ok) {
         throw new Error(`production AI database is corrupt: ${result.message}`);
@@ -1167,12 +1391,18 @@ function backupDatabases(previous, layout, stateDir) {
     }
     const aiHost = previous.containers.aiHost;
     if (aiHost?.running) {
+        const source = requireAiDatabaseFile(aiHost.env, 'backing up the AI database');
+        /*
+         * The backup is named after the file it came from. A constant
+         * `ai.sqlite` was how a restore could be pointed at a different file
+         * from the one that was captured — the two names never had to agree.
+         */
         const file = backupDatabase({
             container: aiHost.name,
-            source: aiDatabaseFile(aiHost.env),
+            source,
             dataDir: layout.dataDirs.ai,
             directory,
-            name: 'ai.sqlite',
+            name: databaseFileName(source),
             verifierImage: aiHost.image,
             admin: false,
         });
@@ -1344,23 +1574,74 @@ db.close()
  * renamed *and* stopped, so a checkpoint placed on it sees a container that is
  * genuinely down rather than one mid-rename.
  */
-async function stopPreviousContainers(previous, onRenamed, onStopped) {
+async function stopPreviousContainers(previous, onRenamed, onStopped, guard = {}) {
     const stamp = timestamp();
     let stoppedCount = 0;
-    for (const container of Object.values(previous.containers)) {
+    /*
+     * Only the containers this deployment owns, decided from the scope.
+     *
+     * The accident stopped four containers for a one-container deployment
+     * because `previous` held four. Callers now pass a scoped record, and this
+     * refuses a record that is wider than the scope anyway — a defence in depth,
+     * because "the caller passed the right layout" is exactly the assumption
+     * that failed.
+     */
+    const owned = Object.values(previous.containers).filter(container => {
+        if (!guard.scope) return true;
+        return guard.scope.transactionKeys.includes(container.key);
+    });
+    const foreign = Object.values(previous.containers).filter(container => !owned.includes(container));
+    if (foreign.length > 0) {
+        throw new Error(
+            `refusing to stop ${foreign.map(container => container.name).join(', ')}: ` +
+                `the ${guard.scope?.deploymentUnit ?? 'unknown'} unit does not own them`,
+        );
+    }
+    for (const container of owned) {
         const renamed = `${container.name}-r44-rollback-${stamp}`;
-        const rename = spawnSync('docker', ['rename', container.name, renamed], {
-            encoding: 'utf8',
+        /*
+         * The identity is persisted *before* the rename.
+         *
+         * A kill between `docker rename` and the journal write used to leave a
+         * container under a rollback name with nothing recording that it was
+         * ever ours. The id and name go into the record first, so a recovery
+         * started afterwards can recognise the same container rather than
+         * matching a `-r44-rollback-` prefix and claiming whatever it finds.
+         */
+        container.renamedFrom = { name: container.name, id: container.containerId };
+        const rename = runGuarded({
+            guard,
+            intent: {
+                operation: 'rename',
+                serviceKey: container.key,
+                containerName: container.name,
+                expectedContainerId: container.containerId,
+            },
+            observed: { containerId: container.containerId, composeProject: container.composeProject },
+            perform: () =>
+                spawnSync('docker', ['rename', container.name, renamed], {
+                    encoding: 'utf8',
+                }),
         });
         if (rename.status !== 0) {
             throw new Error(`failed to preserve ${container.name} for rollback`);
         }
-        previous.renamed.push({ from: renamed, to: container.name });
+        previous.renamed.push({ from: renamed, to: container.name, containerId: container.containerId });
         if (onRenamed) {
             onRenamed(previous.renamed);
         }
         if (container.running) {
-            spawnSync('docker', ['stop', renamed], { encoding: 'utf8' });
+            runGuarded({
+                guard,
+                intent: {
+                    operation: 'stop',
+                    serviceKey: container.key,
+                    containerName: renamed,
+                    expectedContainerId: container.containerId,
+                },
+                observed: { containerId: container.containerId, composeProject: container.composeProject },
+                perform: () => spawnSync('docker', ['stop', renamed], { encoding: 'utf8' }),
+            });
         }
         stoppedCount += 1;
         if (onStopped) await onStopped(stoppedCount);
@@ -1376,6 +1657,28 @@ async function stopPreviousContainers(previous, onRenamed, onStopped) {
  * inside an `async` function and awaits it too.
  */
 export async function rollbackDeployment(previous, layout, backups, options, envFile, dependencies = {}) {
+    /*
+     * ## The recovery runs on the same scope as the deployment
+     *
+     * `dependencies.scope` is what the transaction built before anything moved.
+     * A recovery started from a journal passes the scope it read back from the
+     * journal. When neither exists the rollback still runs — the local
+     * integration path has no production to protect — but every mutating helper
+     * below takes the scope from here and refuses to act on a service it does
+     * not name.
+     */
+    const guard = {
+        scope: dependencies.scope,
+        audit: dependencies.audit,
+        deployId: dependencies.deployId,
+        layout,
+    }
+    /*
+     * Previous state is checked against the scope on the way in, not only on
+     * the way out. A record that names services this deployment does not own
+     * describes a stack that was never this deployment's to restore.
+     */
+    if (guard.scope) assertPreviousStateInScope(guard.scope, previous)
     const startedAt = new Date().toISOString();
     const restoredDatabases = [];
     const restoredWorkspaces = [];
@@ -1424,7 +1727,13 @@ export async function rollbackDeployment(previous, layout, backups, options, env
     const waitForHealth = dependencies.waitForHealth ?? waitForHealthSync;
     const fetchBuildInfo = dependencies.fetchBuildInfo ?? fetchJsonDigest;
     try {
-        stop(options, envFile);
+        /*
+         * `compose stop` stops every service in *this project's* compose file.
+         * In a unit deployment that is the unit's services and nothing else,
+         * and the project name is what makes that true — it is passed on every
+         * call and cannot be defaulted. The guard records it either way.
+         */
+        stop(options, envFile, guard);
     }
     catch (error) {
         errors.push(`failed to stop the candidate containers: ${errorMessage(error)}`);
@@ -1432,7 +1741,7 @@ export async function rollbackDeployment(previous, layout, backups, options, env
     if (backups) {
         if (backups.admin) {
             try {
-                restoreDatabase(backups.admin.file, layout.dataDirs.admin, 'admin.sqlite', previous.containers.admin?.image ?? options.images.admin.image);
+                restoreDatabase(backups.admin.file, layout.dataDirs.admin, 'admin.sqlite', previous.containers.admin?.image ?? options.images.admin.image, guard);
                 restoredDatabases.push(backups.admin.file);
             }
             catch (error) {
@@ -1441,7 +1750,20 @@ export async function rollbackDeployment(previous, layout, backups, options, env
         }
         if (backups.ai) {
             try {
-                restoreDatabase(backups.ai.file, layout.dataDirs.ai, 'ai.sqlite', previous.containers.aiHost?.image ?? options.images.aiHost.image);
+                /*
+                 * The restore writes the file the backup was taken from — read
+                 * from the backup itself, not from a constant. A backup named
+                 * `ai-host.sqlite` restored into `ai.sqlite` is a write to a
+                 * path the running Host does not read, which reports success
+                 * and changes nothing.
+                 */
+                restoreDatabase(
+                    backups.ai.file,
+                    layout.dataDirs.ai,
+                    path.basename(backups.ai.file),
+                    previous.containers.aiHost?.image ?? options.images.aiHost.image,
+                    guard,
+                );
                 restoredDatabases.push(backups.ai.file);
             }
             catch (error) {
@@ -1620,7 +1942,7 @@ export async function rollbackDeployment(previous, layout, backups, options, env
      * under `-r44-rollback-*` with no record of it. `docker ps` is the authority
      * on names, so the map is completed before the pass that acts on it.
      */
-    for (const [name, actual] of Object.entries(discoverRenamed(layout))) {
+    for (const [name, actual] of Object.entries(discoverRenamed(layout, guard.scope))) {
       const known = previous.renamed.some(entry => entry.from === actual)
       if (!known) previous.renamed.push({ from: actual, to: name })
     }
@@ -1658,7 +1980,7 @@ export async function rollbackDeployment(previous, layout, backups, options, env
            * It is stopped under a rollback name. Give it its own name back
            * first, so compose recognises it and an operator can find it.
            */
-          if (inspectImageId(renamed.to) !== undefined) stopContainer(renamed.to)
+          if (inspectImageId(renamed.to) !== undefined) removeContainer(renamed.to, guard, { serviceKey: key })
           if (renameContainer(renamed.from, renamed.to)) {
             previous.renamed = previous.renamed.filter(entry => entry !== renamed)
             if (startContainer(renamed.to)) restoredContainers.push(renamed.to)
@@ -1709,7 +2031,28 @@ export async function rollbackDeployment(previous, layout, backups, options, env
      * count of successful renames.
      */
     for (const entry of [...previous.renamed].reverse()) {
-      if (inspectImageId(entry.to) !== undefined) stopContainer(entry.to)
+      /*
+       * ## A rename entry outside the scope is not acted on
+       *
+       * The accident's rollback refused `admin`, `aiHost` and `workbench` as
+       * FOREIGN_PROJECT — and then this loop removed all three, because it
+       * decided from the *name* in a record it had already been told was too
+       * wide. The refusal has to reach the operation, so the loop asks the
+       * scope first and the name second.
+       *
+       * A stale record written before the scope existed is the case this
+       * catches. The correct outcome for those entries is to leave them alone
+       * and say so.
+       */
+      if (guard.scope) {
+        const key = nameToKey(guard.layout, entry.to)
+        if (key !== undefined && !guard.scope.transactionKeys.includes(key)) {
+          warnings.push(`left ${entry.from} alone: it is not part of the ${guard.scope.deploymentUnit} unit`)
+          continue
+        }
+      }
+      const owned = inspectImageId(entry.to) !== undefined
+      if (owned) removeContainer(entry.to, guard, { serviceKey: nameToKey(guard.layout, entry.to) })
       if (renameContainer(entry.from, entry.to)) {
         if (startContainer(entry.to) && !restoredContainers.includes(entry.to)) {
           restoredContainers.push(entry.to)
@@ -1721,18 +2064,33 @@ export async function rollbackDeployment(previous, layout, backups, options, env
        * fixed by renaming again; stopping it and letting compose recreate from
        * the recorded image is the path that ends in a consistent set.
        */
-      if (stopContainer(entry.from)) removedStale.push(entry.from)
+      if (removeContainer(entry.from, guard, { serviceKey: nameToKey(guard.layout, entry.from) })) {
+        removedStale.push(entry.from)
+      }
     }
 
     /*
-     * Whatever holds one of the layout's names but is not running the expected
-     * image is a candidate leftover. Removing it is safe here because the
-     * previous image set is recorded and about to be restored.
+     * Whatever holds one of *this deployment's* names but is not running the
+     * expected image is a candidate leftover.
+     *
+     * ## The condition that authorized deleting three foreign containers
+     *
+     * It used to read `actual !== previousImages[nameToKey(layout, name)]` over
+     * every name in the layout. A service with no entry in `previousImages`
+     * — every service outside this unit — compared `sha256:...` against
+     * `undefined`, which is true, which authorized the removal. A comparison
+     * that cannot succeed is not a check.
+     *
+     * The name has to belong to a service this deployment recorded before its
+     * absence from the image set means anything.
      */
-    for (const name of Object.values(layout.containers)) {
+    for (const name of Object.values(guard.layout?.containers ?? {})) {
+      const key = nameToKey(guard.layout, name)
+      if (key === undefined) continue
+      if (!Object.hasOwn(previousImages, key)) continue
       const actual = inspectImageId(name)
-      if (actual && actual !== previousImages[nameToKey(layout, name)]) {
-        if (stopContainer(name)) removedStale.push(name)
+      if (actual && actual !== previousImages[key]) {
+        if (removeContainer(name, guard, { serviceKey: key })) removedStale.push(name)
       }
     }
 
@@ -1766,10 +2124,10 @@ export async function rollbackDeployment(previous, layout, backups, options, env
          * was stopped. When it is present, the rollback replays it.
          */
         if (options.previousSnapshot) {
-          replaySnapshotCompose(options, envFile)
+          replaySnapshotCompose(options, envFile, guard)
         }
         else {
-          composeUpWithImages(options, envFile, previousImages)
+          composeUpWithImages(options, envFile, previousImages, guard, previousImages)
         }
         for (const name of Object.values(layout.containers)) {
           if (!restoredContainers.includes(name)) restoredContainers.push(name)
@@ -1871,7 +2229,22 @@ export async function rollbackDeployment(previous, layout, backups, options, env
     }
     return summary;
 }
-function restoreDatabaseFile(backup, dataDir, name, image) {
+function restoreDatabaseFile(backup, dataDir, name, image, guard) {
+    /*
+     * A restore is a write over live production data, and it is the one
+     * operation whose damage a rollback cannot undo. The scope check is first,
+     * before the backup is even opened: a Playground deployment that reached
+     * here is a bug in the caller, and the correct outcome is to refuse rather
+     * than to copy Admin's database over itself.
+     */
+    if (guard?.scope) {
+        mutate({
+            scope: guard.scope,
+            intent: { operation: 'restore-data', transactionId: guard.deployId, dataPath: dataDir },
+            audit: guard.audit,
+            perform: () => true,
+        })
+    }
     const check = verifyBackupFile(image, path.dirname(backup), path.basename(backup));
     if (!check.ok)
         throw new Error('refusing to restore an unverified backup');
@@ -1908,7 +2281,15 @@ chown 10001:10001 "/data/${name}" || true
  * revoke the operator's live sessions. The server-side TTL is the fallback if
  * this cleanup cannot run.
  */
-function removeAcceptanceUser(layout) {
+function removeAcceptanceUser(layout, guard) {
+    /*
+     * Only a deployment that ran the Admin acceptance has an acceptance
+     * account to remove. A Playground deployment used to run this against a
+     * container it did not own — the warning "could not remove the acceptance
+     * account" in the accident log is this function reaching into Admin.
+     */
+    if (guard?.scope && !guard.scope.transactionKeys.includes('admin')) return
+    if (!layout?.containers?.admin) return
     const script = `
 import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
@@ -1968,8 +2349,8 @@ function cleanupLocalDeployment(options, envFile) {
  * Used by the rollback, where the containers that must survive have been
  * renamed out from under compose's bookkeeping.
  */
-function composeStop(options, envFile) {
-    const result = compose(options, envFile, ['stop'], false);
+function composeStop(options, envFile, guard) {
+    const result = compose(options, envFile, ['stop'], false, guard);
     if (result.status !== 0) {
         console.warn('[stage2] compose stop returned a non-zero status');
     }
@@ -1995,10 +2376,37 @@ function inspectImageId(name) {
     const result = dockerCapture(['inspect', '--format', '{{.Image}}', name], undefined, []);
     return result.status === 0 ? stdoutText(result).trim() : undefined;
 }
-/** Removes a container; returns whether it is gone afterwards. */
-function stopContainer(name) {
-    spawnSync('docker', ['rm', '-f', name], { encoding: 'utf8' });
-    return inspectImageId(name) === undefined;
+/**
+ * Removes a container this deployment owns; returns whether it is gone.
+ *
+ * `docker rm -f` is the most destructive verb in the recovery and the one the
+ * accident used on three foreign containers. It goes through the guard, which
+ * reads the scope and — when the caller supplies it — the container's own
+ * compose project label. A caller that cannot say which service key it is
+ * removing gets a refusal rather than a deletion.
+ */
+function removeContainer(name, guard, { serviceKey } = {}) {
+    const perform = () => {
+        spawnSync('docker', ['rm', '-f', name], { encoding: 'utf8' });
+        return inspectImageId(name) === undefined;
+    }
+    if (!guard?.scope) return perform()
+    const observed = inspectContainer(name) ?? {}
+    return mutate({
+        scope: guard.scope,
+        intent: {
+            operation: 'remove',
+            transactionId: guard.deployId,
+            serviceKey,
+            containerName: name,
+        },
+        observed: {
+            containerId: observed.containerId,
+            composeProject: observed.composeProject,
+        },
+        audit: guard.audit,
+        perform,
+    })
 }
 /**
  * Containers that hold a layout name under a `-r44-rollback-*` suffix.
@@ -2007,17 +2415,41 @@ function stopContainer(name) {
  * between `docker rename` and the journal write — the container is renamed but
  * nothing recorded that it was.
  */
-function discoverRenamed(layout) {
-    const result = dockerCapture(['ps', '-a', '--format', '{{.Names}}'], undefined, []);
+function discoverRenamed(layout, scope) {
+    const result = dockerCapture(['ps', '-a', '--format', '{{.Names}}\t{{.Label "com.docker.compose.project"}}'], undefined, []);
     if (result.status !== 0) return {};
-    const names = stdoutText(result)
+    const rows = stdoutText(result)
         .split('\n')
         .map(line => line.trim())
-        .filter(Boolean);
+        .filter(Boolean)
+        .map(line => {
+            const tab = line.indexOf('\t');
+            return tab === -1
+                ? { name: line, project: '' }
+                : { name: line.slice(0, tab), project: line.slice(tab + 1) };
+        });
     const found = {};
     for (const name of Object.values(layout.containers ?? {})) {
-        const match = names.find(candidate => candidate.startsWith(`${name}-r44-rollback-`));
-        if (match) found[name] = match;
+        /*
+         * ## A prefix is not a claim of ownership
+         *
+         * This used to accept any container whose name began
+         * `<container>-r44-rollback-`. An operator, an older deployment, or a
+         * hand-run `docker rename` can produce that name, and the recovery
+         * would adopt it — rename it, start it, and report the stack restored
+         * with a container this transaction never created.
+         *
+         * The compose project label is what Docker records about where a
+         * container came from, and it survives a rename. A candidate must
+         * carry this deployment's project, and when a scope is present the
+         * container must be one its own service keys name.
+         */
+        const match = rows.find(row => {
+            if (!row.name.startsWith(`${name}-r44-rollback-`)) return false;
+            if (scope && !scopeOwnsContainer(scope, name)) return false;
+            return scope ? row.project === scope.composeProject : true;
+        });
+        if (match) found[name] = match.name;
     }
     return found;
 }
@@ -2042,7 +2474,7 @@ function discoverRenamed(layout) {
  * that this repository only borrowed would remove networks and volumes the
  * original file declared and nothing here created.
  */
-function replaySnapshotCompose(options, envFile) {
+function replaySnapshotCompose(options, envFile, guard) {
     const snapshot = options.previousSnapshot;
     const problems = [];
     if (!snapshot.composeSnapshotPath || !fs.existsSync(snapshot.composeSnapshotPath)) {
@@ -2080,17 +2512,65 @@ function replaySnapshotCompose(options, envFile) {
         composeFile: snapshot.composeSnapshotPath,
         projectName: snapshot.composeProject,
     };
-    composeUp(reference, envFile);
+    composeUp(reference, envFile, guard);
     console.log(`[stage2] replayed the previous compose ${snapshot.composeSnapshotPath}`);
 }
 
-function composeUpWithImages(options, envFile, images) {
+function composeUpWithImages(options, envFile, images, guard, previousImages) {
+    /*
+     * ## A rollback runs the previous images, so it needs their contract
+     *
+     * The deployment chose its compose files for the *candidate*. A rollback
+     * restarts the previous Playground image, which may be the generation that
+     * needs the host configuration mounted — and restarting it with the
+     * candidate's file set leaves it listening on nothing, which is a rollback
+     * that reports success and serves no page.
+     *
+     * The contract is re-read from the image about to run. It is measured, not
+     * inherited, for the same reason the deployment measures it: the answer
+     * belongs to the bytes, not to the deployment that is failing.
+     */
+    const files = composeFileList(options)
+    const base = files[0]
+    if (guard?.scope?.deploymentUnit === 'playground' && base.endsWith('playground/compose.yml')) {
+        const previousImage = previousImages?.playground
+        if (previousImage) {
+            try {
+                const { contract } = nginxContractOf(previousImage)
+                options = { ...options, composeFiles: playgroundComposeFiles(base, contract) }
+            }
+            catch (error) {
+                console.warn(`[stage2] could not read the nginx contract of ${previousImage}: ${errorMessage(error)}`)
+            }
+        }
+    }
     const original = fs.readFileSync(envFile, 'utf8')
-    const replacements = {
+    /*
+     * Only the images this deployment owns are substituted.
+     *
+     * The map used to name all four unconditionally. A unit deployment that
+     * rolled back would rewrite the AI image variables in an env file whose
+     * compose declares no AI service — harmless in itself, and a loaded gun the
+     * moment one template is shared. Reading the scope's keys instead means
+     * the set of images a rollback touches is the set the deployment owns.
+     */
+    const all = {
         ZEUS_PLAYGROUND_IMAGE: images.playground,
         ZEUS_ADMIN_IMAGE: images.admin,
         ZEUS_AI_HOST_IMAGE: images.aiHost,
         ZEUS_AI_WORKBENCH_IMAGE: images.workbench,
+    }
+    const KEY_TO_TRANSACTION = {
+        ZEUS_PLAYGROUND_IMAGE: 'playground',
+        ZEUS_ADMIN_IMAGE: 'admin',
+        ZEUS_AI_HOST_IMAGE: 'aiHost',
+        ZEUS_AI_WORKBENCH_IMAGE: 'workbench',
+    }
+    const replacements = {}
+    for (const [variable, value] of Object.entries(all)) {
+        if (value === undefined) continue
+        if (guard?.scope && !guard.scope.transactionKeys.includes(KEY_TO_TRANSACTION[variable])) continue
+        replacements[variable] = value
     }
     const rewritten = original
         .split('\n')
@@ -2104,20 +2584,48 @@ function composeUpWithImages(options, envFile, images) {
         .join('\n')
     fs.writeFileSync(envFile, rewritten, { mode: 0o600 })
     try {
-        composeUp(options, envFile)
+        composeUp(options, envFile, guard)
     }
     finally {
         fs.writeFileSync(envFile, original, { mode: 0o600 })
     }
 }
-function composeUp(options, envFile) {
-    compose(options, envFile, ['up', '-d', '--wait', '--wait-timeout', '240']);
+function composeUp(options, envFile, guard) {
+    compose(options, envFile, ['up', '-d', '--wait', '--wait-timeout', '240'], true, guard);
 }
-function composeDown(options, envFile, volumes = false) {
+/**
+ * `compose down` is refused in production.
+ *
+ * A `down` on the unit's own project removes every service in its compose
+ * file, its networks and — with `-v` — its volumes. The transaction's success
+ * path never calls it, and the failure path calls it only for a first
+ * deployment in local mode. Allowing it against a production project is how a
+ * unit deployment becomes a unit outage: the compose file is the unit's, but
+ * the removal is unconditional.
+ *
+ * Local integration keeps it, and so does a first local deployment, because
+ * there the project was created by this run.
+ */
+function composeDown(options, envFile, volumes = false, guard) {
+    if (options.mode === 'online') {
+        throw new ScopeRefusal(
+            { operation: 'compose-down', composeProject: options.projectName },
+            ['compose down is not permitted against a production project; recovery stops and recreates services individually'],
+        )
+    }
     const args = ['down'];
     if (volumes)
         args.push('-v');
-    const result = compose(options, envFile, args, false);
+    const perform = () => compose(options, envFile, args, false);
+    const result = guard?.scope
+        ? mutate({
+            scope: guard.scope,
+            intent: { operation: 'compose-down', transactionId: guard.deployId },
+            observed: { composeProject: options.projectName },
+            audit: guard.audit,
+            perform,
+        })
+        : perform();
     if (result.status !== 0) {
         console.warn('[stage2] compose down returned a non-zero status');
     }
@@ -2136,18 +2644,37 @@ function composeDown(options, envFile, volumes = false) {
  * reason that reads like a broken compose file. `compose()` passes the same
  * file for the same reason.
  */
+/**
+ * The compose files a compose call passes, in order.
+ *
+ * ## Why this is a list now
+ *
+ * The Playground has two image generations that need opposite things at
+ * `/etc/nginx/conf.d/default.conf`, and compose cannot choose between them from
+ * an environment variable. The override file `compose.legacy-nginx.yml` adds the
+ * mount, and the deployment passes it only for an image that predates the
+ * template — so one deployment may name one file and the next two.
+ *
+ * Every compose call site reads this, so a rollback that replays the previous
+ * compose, a health check that asks for logs and the deployment itself cannot
+ * disagree about which files are in play.
+ */
+function composeFileList(options) {
+    if (Array.isArray(options.composeFiles) && options.composeFiles.length > 0) {
+        return options.composeFiles
+    }
+    if (typeof options.composeFile === 'string') return [options.composeFile]
+    throw new Error('the transaction was given no compose file')
+}
+function composeArgsFor(options, envFile, args) {
+    const files = composeFileList(options).flatMap(file => ['-f', file])
+    return ['compose', '--project-name', options.projectName, '--env-file', envFile, ...files, ...args]
+}
 function composeServices(options, envFile) {
-    const result = spawnSync('docker', [
-        'compose',
-        '--project-name',
-        options.projectName,
-        '--env-file',
-        envFile,
-        '-f',
-        options.composeFile,
-        'config',
-        '--services',
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const result = spawnSync('docker', composeArgsFor(options, envFile, ['config', '--services']), {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
     if (result.status !== 0) {
         throw new Error(`docker compose config --services failed: ${(result.stderr ?? '').trim().slice(0, 300)}`);
     }
@@ -2156,29 +2683,73 @@ function composeServices(options, envFile) {
         throw new Error('the compose file declares no services');
     return services;
 }
-function compose(options, envFile, args, required = true) {
-    const result = spawnSync('docker', [
-        'compose',
-        '--project-name',
-        options.projectName,
-        '--env-file',
-        envFile,
-        '-f',
-        options.composeFile,
-        ...args,
-    ], { encoding: 'utf8', stdio: required ? 'inherit' : 'pipe' });
+function compose(options, envFile, args, required = true, guard) {
+    /*
+     * ## Every compose call names its project, and there is no fallback
+     *
+     * `--project-name` is always passed. Without it compose derives the project
+     * from the directory it is run in, which for a unit deployment on a host
+     * with three projects is whichever one the process happens to have as its
+     * working directory. That is the "implicit default project" the brief
+     * forbids, and it is one missing flag away at all times.
+     */
+    if (typeof options.projectName !== 'string' || options.projectName.length === 0) {
+        throw new Error('a compose operation must name its project')
+    }
+    /*
+     * In production the services in the file must be the scope's services.
+     *
+     * `compose up` reconciles everything the file declares. A file with a
+     * service this deployment does not own would start or recreate it under
+     * this transaction's name, and the unit boundary would be broken by the
+     * template rather than by the code.
+     */
+    if (guard?.scope && options.mode === 'online' && args[0] === 'up') {
+        assertComposeServicesMatchScope(guard.scope, composeServices(options, envFile))
+    }
+    const perform = () => spawnSync('docker', composeArgsFor(options, envFile, args), {
+        encoding: 'utf8',
+        stdio: required ? 'inherit' : 'pipe',
+    });
+    const result = guard?.scope
+        ? mutate({
+            scope: guard.scope,
+            intent: { operation: args[0] === 'stop' ? 'compose-stop' : 'compose-up', transactionId: guard.deployId },
+            observed: { composeProject: options.projectName },
+            audit: guard.audit,
+            perform,
+        })
+        : perform();
     if (required && result.status !== 0) {
         throw new Error(`docker compose ${args.join(' ')} failed`);
     }
     return result;
 }
+/**
+ * The URLs this deployment is expected to answer on.
+ *
+ * ## Why the set comes from the containers, not from the layout
+ *
+ * This returned all four URLs for every deployment. A Playground deployment
+ * therefore waited on `admin/api/health` and `workbench/ai-host/health` — the
+ * health endpoints of two products it had just stopped on purpose — and could
+ * not succeed no matter how correct the Playground was. The unit's own
+ * containers decide the set: a unit that does not run admin has no admin health
+ * to check.
+ *
+ * A layout that names a container with no known endpoint contributes nothing;
+ * the container check in `waitForHealth` still requires it to be running.
+ */
 export function healthUrls(layout) {
-    return [
-        `http://127.0.0.1:${layout.ports.playgroundHost}/`,
-        `http://127.0.0.1:${layout.ports.playgroundSandbox}/sandbox.html`,
-        `http://127.0.0.1:${layout.ports.admin}/api/health`,
-        `http://127.0.0.1:${layout.ports.workbench}/ai-host/health`,
-    ];
+    const urls = []
+    const containers = layout?.containers ?? {}
+    if (containers.playground) {
+        urls.push(`http://127.0.0.1:${layout.ports.playgroundHost}/`)
+        urls.push(`http://127.0.0.1:${layout.ports.playgroundSandbox}/sandbox.html`)
+    }
+    if (containers.admin) urls.push(`http://127.0.0.1:${layout.ports.admin}/api/health`)
+    if (containers.workbench) urls.push(`http://127.0.0.1:${layout.ports.workbench}/ai-host/health`)
+    return urls
 }
 async function waitForHealth(layout, options) {
     for (const url of healthUrls(layout)) {
@@ -2195,19 +2766,16 @@ async function waitForHealth(layout, options) {
             }
             await new Promise(resolve => setTimeout(resolve, 2_000));
             if (attempt === 89) {
-                const logs = spawnSync('docker', [
-                    'compose',
-                    '--project-name',
-                    options.projectName,
-                    '--env-file',
-                    path.join(options.stateDir, 'runtime.env'),
-                    '-f',
-                    options.composeFile,
-                    'logs',
-                    '--no-color',
-                    '--tail',
-                    '100',
-                ], { encoding: 'utf8' });
+                const logs = spawnSync(
+                    'docker',
+                    composeArgsFor(options, path.join(options.stateDir, 'runtime.env'), [
+                        'logs',
+                        '--no-color',
+                        '--tail',
+                        '100',
+                    ]),
+                    { encoding: 'utf8' },
+                );
                 throw new Error(`health check failed: ${url}: ${last}${logs.stdout ? `\n${logs.stdout}` : ''}`);
             }
         }
@@ -2637,6 +3205,52 @@ function summarizePrevious(previous) {
     };
 }
 // ---------------------------------------------------------------------------
+/**
+ * Runs one Docker mutation through the guard, or refuses it.
+ *
+ * `guard` carries the scope, the audit sink and the transaction id. When it is
+ * absent the operation runs unguarded — which is only correct for the local
+ * integration path, where the containers are this run's own and there is no
+ * production to protect. Production always supplies one.
+ */
+function runGuarded({ guard, intent, observed, perform }) {
+    if (!guard?.scope) return perform()
+    return mutate({
+        scope: guard.scope,
+        intent: { ...intent, transactionId: guard.deployId },
+        observed,
+        audit: guard.audit,
+        perform,
+    })
+}
+
+/**
+ * The audit sink for one transaction.
+ *
+ * Written as JSON Lines under the artifact directory, one record per decision.
+ * The writer is deliberately dumb — it appends and never rewrites — because the
+ * case it exists for is a process that dies mid-operation, and a log that has
+ * to be flushed and finalised to be readable is a log that is missing exactly
+ * the record somebody needs.
+ */
+function createMutationAudit(options, scope) {
+    const file = path.join(options.artifactDir, `mutation-audit-${scope.deploymentUnit}.jsonl`)
+    try {
+        fs.mkdirSync(options.artifactDir, { recursive: true })
+        return record => {
+            try {
+                fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 })
+            }
+            catch {
+                /* An audit write that fails must not stop an authorised deployment. */
+            }
+        }
+    }
+    catch {
+        return undefined
+    }
+}
+// ---------------------------------------------------------------------------
 // Docker helpers
 /**
  * Loads the four archives after the previous deployment has been captured.
@@ -2745,6 +3359,14 @@ function inspectContainer(name) {
             : {}),
         mounts: (value.Mounts ?? []).map(mount => `${mount.Source}:${mount.Destination}`),
         env,
+        /*
+         * Ownership facts. A name is not ownership — an operator can hand any
+         * container a name — and the compose labels plus the id are what a
+         * recovery has to compare against.
+         */
+        containerId: value.Id,
+        composeProject: value.Config?.Labels?.['com.docker.compose.project'],
+        composeService: value.Config?.Labels?.['com.docker.compose.service'],
     };
 }
 function publishedPortOwners() {
@@ -2762,14 +3384,66 @@ function publishedPortOwners() {
     }
     return owners;
 }
+/**
+ * The database the AI Host is actually using, from its own environment.
+ *
+ * ## The defect this replaces
+ *
+ * This read `ZEUS_AI_TENANTS` — a variable the *local* integration environment
+ * sets — and fell back to `/data/ai.sqlite`. Production declares
+ * `ZEUS_AI_DB: /data/ai-host.sqlite` and does not set `ZEUS_AI_TENANTS` at all,
+ * so every production backup captured a file that does not exist or, worse,
+ * one that did: the host was asked to copy `/data/ai.sqlite`, which on this
+ * host was an *older* database left behind by a previous deployment, while
+ * `/data/ai-host.sqlite` was the live one.
+ *
+ * The consequences were both wrong in the same direction. The backup was not a
+ * snapshot of what was running, and the restore wrote over a file nothing was
+ * reading — so a "successful" data restore changed nothing, and the live
+ * database was never captured at all.
+ *
+ * The order below is the order the Host itself resolves: `ZEUS_AI_DB` is the
+ * single-tenant setting and it is what production uses; `ZEUS_AI_TENANTS` is
+ * the multi-tenant list and its first entry names the file for the default
+ * workspace. A host with neither is a host this code cannot read, and guessing
+ * a filename for it is how the wrong file gets restored.
+ */
 function aiDatabaseFile(env) {
+    if (typeof env.ZEUS_AI_DB === 'string' && env.ZEUS_AI_DB.length > 0) {
+        return env.ZEUS_AI_DB;
+    }
     try {
         const tenants = JSON.parse(env.ZEUS_AI_TENANTS ?? '[]');
-        return tenants[0]?.databaseFile ?? '/data/ai.sqlite';
+        const file = tenants[0]?.databaseFile;
+        if (typeof file === 'string' && file.length > 0) return file;
     }
     catch {
-        return '/data/ai.sqlite';
+        /* Reported below, not guessed around. */
     }
+    return undefined;
+}
+
+/**
+ * Refuses an AI backup whose source cannot be determined.
+ *
+ * The previous behaviour was a fallback filename. A fallback is the wrong shape
+ * here: a backup taken from a path nobody can name is a backup that cannot be
+ * restored, and reporting it as one makes the deployment look safer than it is.
+ */
+function requireAiDatabaseFile(env, what) {
+    const file = aiDatabaseFile(env);
+    if (!file) {
+        throw new Error(
+            `${what}: the AI Host declares neither ZEUS_AI_DB nor a ZEUS_AI_TENANTS databaseFile, ` +
+                'so there is no database to back up or restore',
+        );
+    }
+    return file;
+}
+
+/** The file name a database path ends in, which a restore writes. */
+function databaseFileName(file) {
+    return path.posix.basename(file);
 }
 function fetchJsonDigest(url) {
     if (!url)

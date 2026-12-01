@@ -298,12 +298,28 @@ function artifactDigestFromImage(productId, declaration, reference) {
   }
 }
 
+/**
+ * Maps the products a deployment resolved onto the transaction's keys.
+ *
+ * ## Why a missing product is not an error here
+ *
+ * This required all four, which is right for the full-stack shape and wrong for
+ * a unit: deploying the Playground resolves one image, and the transaction was
+ * handed a map built by a function that refused to build a partial one.
+ *
+ * The transaction deploys the services its compose file declares. A project with
+ * one service needs one image; the check that matters is that every service the
+ * compose names has one, and `compose` itself refuses when a `${…:?}` variable
+ * is unset.
+ */
 function toTransactionImages(images) {
   const out = {}
   for (const [product, key] of Object.entries(TRANSACTION_KEYS)) {
     const image = images[product]
-    if (!image) throw new Error(`no image resolved for ${product}`)
-    out[key] = image
+    if (image) out[key] = image
+  }
+  if (Object.keys(out).length === 0) {
+    throw new Error('no images were resolved; a deployment with nothing to run is not a deployment')
   }
   return out
 }
@@ -541,6 +557,89 @@ function restrictToUnit(images, products) {
     if (allowed.has(product)) out[product] = image
   }
   return out
+}
+
+
+/**
+ * The provenance record the acceptance manifest is built from.
+ *
+ * ## Why production did not have one
+ *
+ * `stageSimulate` assembles it from the images' own `build-info.json`, and
+ * `stageProduction` never did — the transaction called
+ * `fs.copyFileSync(undefined, …)` and died with "The \"src\" argument must be
+ * of type string". The production path had never been run.
+ *
+ * ## Where the values come from
+ *
+ * Each image carries `build-info.json` inside it, which is the document the
+ * build wrote and the one the acceptance later fetches over HTTP. Reading it
+ * from the image means the record describes the artefact rather than this
+ * checkout.
+ *
+ * Only the products the plan deploys are included: `verifyProvenance` walks the
+ * manifest and requires a matching record for each product it finds, and a
+ * record for something the manifest cannot name is an entry no verifier reads.
+ */
+function writeProductionProvenance({ out, pair, products, images }) {
+  const file = join(out, 'provenance.json')
+
+  const records = []
+  for (const product of products) {
+    const manifestProduct = PRODUCT_TO_MANIFEST[product]
+    if (!manifestProduct) continue
+
+    const image = images[product]
+    if (!image) continue
+
+    /*
+     * The build-info the image ships. A missing one is fatal: a provenance
+     * record invented here would verify against nothing.
+     */
+    const raw = execFileSync(
+      'docker',
+      ['run', '--rm', '--entrypoint', 'cat', image.image, '/usr/share/nginx/html/build-info.json'],
+      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    )
+
+    const buildInfo = JSON.parse(raw)
+    records.push({
+      product: manifestProduct,
+      repository: manifestProduct === 'ai-workbench' ? 'baicie/zeus-ui' : 'baicie/zeus',
+      commit: manifestProduct === 'ai-workbench' ? pair.uiCommit : pair.coreCommit,
+      imageDigest: image.imageDigest,
+      artifactDigest: buildInfo.artifactDigest,
+      buildInfo,
+    })
+  }
+
+  write(file, {
+    schema: 'zeus.provenance/v1',
+    coreCommit: pair.coreCommit,
+    uiCommit: pair.uiCommit,
+    runId: process.env.GITHUB_RUN_ID ?? 'production-local',
+    runUrl:
+      process.env.GITHUB_RUN_ID && process.env.GITHUB_REPOSITORY
+        ? `${process.env.GITHUB_SERVER_URL ?? 'https://github.com'}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+        : 'local://production',
+    createdAt: new Date().toISOString(),
+    products: records,
+  })
+
+  return file
+}
+
+/**
+ * Which manifest product a deployment product serves.
+ *
+ * The Playground image serves two: the trusted host and the untrusted sandbox
+ * share one build. `ai-host` serves none — it is reached by the workbench over
+ * the compose network rather than accepted on its own.
+ */
+const PRODUCT_TO_MANIFEST = {
+  playground: 'native-lab',
+  admin: 'admin',
+  'ai-workbench': 'ai-workbench',
 }
 
 // ---------------------------------------------------------------------------
@@ -913,6 +1012,20 @@ async function stageSimulate(values) {
     uiCommit: pair.uiCommit,
     tenant,
     images: toTransactionImages(images),
+    /*
+     * Only the Admin unit and the full stack run the Admin acceptance. The
+     * Playground has no login, so requiring its credentials refuses the least
+     * risky unit for a reason that does not apply to it.
+     */
+    runsAdminAcceptance: productionUnit === 'full-stack' || productionUnit === 'admin',
+    /*
+     * The transaction keys, for the services this deployment's compose
+     * declares. The reverse plan check uses it to decide which running
+     * containers are this deployment's business.
+     */
+    transactionServices: plannedProducts.map(product => TRANSACTION_KEYS[product]),
+    /* The manifest products this unit serves; `ai-host` serves none of its own. */
+    manifestProducts: plannedProducts.map(product => PRODUCT_TO_MANIFEST[product]).filter(Boolean),
     provenanceFile,
     composeFile,
     layoutFile,
@@ -2245,6 +2358,13 @@ async function stageProduction(values) {
    * same as no rollback target, and discovering that during a failure is
    * discovering it too late.
    */
+  /*
+   * The template this unit deploys from, resolved once and used for both the
+   * plan check and the transaction — two resolutions would be two answers to
+   * "which file is this deployment about".
+   */
+  const composeFile = resolve(values.compose ?? unitTemplate)
+
   let previousSnapshot
   if (productionUnit !== 'full-stack' && topology.units[productionUnit]?.legacyAdoption === true) {
     const unit = topology.units[productionUnit]
@@ -2265,7 +2385,19 @@ async function stageProduction(values) {
     }
 
     const written = writeSnapshot({ snapshot: captured.snapshot, directory: snapshotDirectory })
-    const replayable = snapshotIsReplayable({ snapshot: captured.snapshot })
+
+    /*
+     * The check reads what was *written*, not what was captured.
+     *
+     * `captureSnapshot` produces a record with the compose content in it;
+     * `writeSnapshot` decides where the copy lives and puts the path into the
+     * record it writes. Validating the pre-write object asked about a
+     * `composeSnapshotPath` that did not exist yet, so every adoption refused
+     * with "the compose snapshot at undefined is missing" — a deployment
+     * stopped by its own ordering rather than by anything about the host.
+     */
+    const persisted = JSON.parse(readFileSync(written.recordPath, 'utf8'))
+    const replayable = snapshotIsReplayable({ snapshot: persisted })
 
     if (!replayable.replayable) {
       return fail(
@@ -2274,16 +2406,38 @@ async function stageProduction(values) {
       )
     }
 
-    previousSnapshot = { ...captured.snapshot, composeSnapshotPath: written.composePath }
+    previousSnapshot = persisted
     console.log(`  snapshot: ${written.recordPath}`)
   }
 
+  const provenanceFile = writeProductionProvenance({
+    out,
+    pair,
+    products: plannedProducts,
+    images,
+  })
+
   const report = await runDeploymentTransaction({
     mode: 'online',
+    provenanceFile,
     coreCommit: pair.coreCommit,
     uiCommit: pair.uiCommit,
     tenant: values.tenant ?? 'production-acceptance',
     images: toTransactionImages(images),
+    /*
+     * Only the Admin unit and the full stack run the Admin acceptance. The
+     * Playground has no login, so requiring its credentials refuses the least
+     * risky unit for a reason that does not apply to it.
+     */
+    runsAdminAcceptance: productionUnit === 'full-stack' || productionUnit === 'admin',
+    /*
+     * The transaction keys, for the services this deployment's compose
+     * declares. The reverse plan check uses it to decide which running
+     * containers are this deployment's business.
+     */
+    transactionServices: plannedProducts.map(product => TRANSACTION_KEYS[product]),
+    /* The manifest products this unit serves; `ai-host` serves none of its own. */
+    manifestProducts: plannedProducts.map(product => PRODUCT_TO_MANIFEST[product]).filter(Boolean),
     /*
      * The template the plan's unit chose, not a hardcoded default.
      *
@@ -2296,7 +2450,8 @@ async function stageProduction(values) {
     layoutFile: resolve(values.layout),
     expectedCurrentImages: approvedPlan.expectedCurrentImages,
     ...(previousSnapshot ? { previousSnapshot } : {}),
-    layoutSha256: values['layout-sha256'],
+    /* The transaction validates the prefixed form, like every digest it reads. */
+    layoutSha256: `sha256:${String(values['layout-sha256']).replace(/^sha256:/, '')}`,
     envFile: resolve(values['env-file']),
     stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
     /*

@@ -463,14 +463,18 @@ async function checkProduct(entry, manifest, provenance, context) {
                     const expectedAdminCsrfProbe = entry.product === 'admin' &&
                         status === 403 &&
                         url.includes('/api/settings');
-                    const expectedReadOnlyProbe = entry.product === 'ai-workbench' &&
-                        status === 403 &&
-                        url.includes('/ai-host/commands');
+                    /*
+                     * The AI unit's expected probe is gone with the Host.
+                     *
+                     * It used to tolerate a 403 on `/ai-host/commands` — the
+                     * public-replay write probe. Nothing requests that path
+                     * now, and a tolerance for a request that cannot happen is
+                     * a tolerance that hides the day it starts.
+                     */
                     if (status >= 400 &&
                         !url.endsWith('/favicon.ico') &&
                         !expectedAdminProbe &&
-                        !expectedAdminCsrfProbe &&
-                        !expectedReadOnlyProbe) {
+                        !expectedAdminCsrfProbe) {
                         failedResponses.push(`${status} ${url}`);
                     }
                 });
@@ -706,74 +710,56 @@ async function runProductSmoke(page, entry, context) {
         }
         return;
     }
-    const healthUrl = entry.healthUrl ?? new URL('/ai-host/health', entry.url).href;
-    const health = await fetchChecked(healthUrl, context.mode, context.manifest);
-    const healthData = parseJson(health.body, 'AI host health');
-    if (!isRecord(healthData) || healthData.ok !== true) {
-        throw new Error('AI host health check did not return ok');
-    }
-    if (context.tenant && healthData.workspace !== context.tenant) {
-        throw new Error(`AI workspace ${String(healthData.workspace)} is not the acceptance tenant`);
-    }
-    const composer = page.locator('zw-ai-composer textarea');
-    await composer.waitFor({ state: 'visible', timeout: 45_000 });
-    if (isRecord(healthData) && healthData.publicReplay === true) {
-        if (healthData.readOnly !== true || healthData.interactive !== false) {
-            throw new Error('public replay health does not report a read-only host');
-        }
-        await page
-            .locator('[data-testid="public-replay"]')
-            .waitFor({ state: 'visible', timeout: 20_000 });
-        if (!(await composer.isDisabled())) {
-            throw new Error('public replay composer must be disabled');
-        }
-        const probe = (await page.evaluate(`(async () => {
-      const readCount = async () => {
-        const response = await fetch('/ai-host/snapshots?streamId=reference')
-        const body = await response.json()
-        return Array.isArray(body.events) ? body.events.length : -1
-      }
-      const before = await readCount()
-      const response = await fetch('/ai-host/commands', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          schemaVersion: 2,
-          commandId: 'acceptance-write-probe',
-          idempotencyKey: 'acceptance-write-probe',
-          type: 'message.send',
-          target: { kind: 'conversation', id: 'workbench' },
-          payload: { text: 'acceptance must not persist this' },
-        }),
-      })
-      const body = await response.json()
-      const after = await readCount()
-      return {
-        status: response.status,
-        code: body.error && body.error.code,
-        before,
-        after,
-      }
-    })()`));
-        if (probe.status !== 403) {
-            throw new Error(`public replay write probe returned ${probe.status}, expected 403`);
-        }
-        if (probe.code !== 'AI_HOST_PUBLIC_REPLAY_READ_ONLY') {
-            throw new Error(`public replay write probe returned ${String(probe.code)}, expected AI_HOST_PUBLIC_REPLAY_READ_ONLY`);
-        }
-        if (probe.before !== probe.after || probe.before < 1) {
-            throw new Error('public replay write probe changed the event stream');
-        }
-        return;
-    }
-    const message = `[zeus-acceptance:${context.tenant ?? 'local'}] ${Date.now()}`;
-    await composer.fill(message);
-    await page.locator('zw-ai-composer button[aria-label="Send"]').click();
+    /*
+     * ## The workbench is the whole AI unit, so the check is about the page
+     *
+     * This used to probe `${url}/ai-host/health` and then drive a read-only
+     * replay through `/ai-host/snapshots` and `/ai-host/commands`. The unit no
+     * longer runs a Host: with BYOK the reader's provider is the upstream, and
+     * `/ai-host/` answers 404 by design.
+     *
+     * What a deployed workbench has to show is therefore:
+     *
+     *   * it serves its shell, and the shell executes;
+     *   * the Host mode is not offered — a build that still listed it would
+     *     let a reader pick an endpoint that is gone;
+     *   * BYOK is reachable and the provider panel opens, because that is the
+     *     only upstream this build has.
+     *
+     * The write path is not exercised: it goes to a provider the acceptance
+     * has no key for. `check:byok` in the app drives a real gateway against a
+     * fixture; this check is about the deployment.
+     */
     await page
-        .locator('zw-ai-message-timeline')
-        .getByText(message, { exact: false })
-        .waitFor({ state: 'visible', timeout: 20_000 });
+        .locator('zw-ai-composer textarea')
+        .waitFor({ state: 'visible', timeout: 45_000 });
+
+    const hostModeOffered = await page.evaluate(`(() => {
+      const menu = document.querySelector('[data-testid="model-menu"]')
+      if (!menu) return null
+      return menu.querySelector('[data-testid="mode-host"]') !== null
+    })()`);
+    if (hostModeOffered === null) {
+        throw new Error('the workbench did not render its model menu');
+    }
+    if (hostModeOffered) {
+        throw new Error(
+            'the workbench offers the Agent mode, but this unit runs no Host; ' +
+                'the mode was removed on purpose and a build that still shows it is a build that 404s',
+        );
+    }
+
+    const byokMode = page.locator('[data-testid="mode-byok"]');
+    await byokMode.waitFor({ state: 'visible', timeout: 20_000 });
+    await byokMode.click();
+
+    const providerPanel = page.locator('[data-testid="byok-composer"]');
+    await providerPanel.waitFor({ state: 'visible', timeout: 20_000 });
+    if (await providerPanel.count() === 0) {
+        throw new Error('the BYOK provider panel did not open');
+    }
 }
+
 async function assertSandboxIsolation(page, product, mode) {
     if (product !== 'webc-studio' && product !== 'native-lab')
         return;

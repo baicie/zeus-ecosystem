@@ -162,6 +162,17 @@ export function validateTopology(topology, { products } = {}) {
   if (products) {
     const covered = new Set(Object.values(units).flatMap(unit => unit.products ?? []))
     for (const product of products.products ?? []) {
+      /*
+       * A product with `deploymentUnit: null` is built and tested but not
+       * deployed. The reference AI Host is one: the production AI unit is the
+       * workbench alone, and the Host remains as the implementation of the
+       * `/ai-host/` protocol and the fixture its contract tests drive.
+       *
+       * A product with a unit that no topology entry runs is still an error —
+       * that is a contract that says "this is deployed" about something
+       * nothing deploys.
+       */
+      if (product.deploymentUnit === null) continue
       if (!covered.has(product.productId)) {
         errors.push(`product ${product.productId} is deployed by no unit`)
       }

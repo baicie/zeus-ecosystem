@@ -103,12 +103,19 @@ describe('the three production units', () => {
     assert.equal(scopeOwnsDataDirectory(scope, '/home/ubuntu/zeus-ai/data'), false)
   })
 
-  test('AI owns both of its services, in the order it must start them', () => {
-    const scope = build('ai', ['ai-host', 'ai-workbench'])
-    assert.deepEqual([...scope.transactionKeys].sort(), ['aiHost', 'workbench'])
-    assert.deepEqual(scope.services, ['ai-host', 'ai-workbench'])
-    assert.deepEqual(scope.startOrder, ['ai-host', 'ai-workbench'])
-    assert.deepEqual(scope.stopOrder, ['ai-workbench', 'ai-host'])
+  test('AI owns the workbench and nothing else', () => {
+    /*
+     * It used to own two services: the workbench proxied `/ai-host/` to a
+     * companion Host, so they were replaced together. With BYOK the reader's
+     * provider is the upstream, the Host is not deployed, and `aiHost` is
+     * outside the unit's scope — which is what stops a deployment from
+     * touching a service that does not exist.
+     */
+    const scope = build('ai', ['ai-workbench'])
+    assert.deepEqual([...scope.transactionKeys], ['workbench'])
+    assert.deepEqual(scope.services, ['ai-workbench'])
+    assert.deepEqual(scope.startOrder, ['ai-workbench'])
+    assert.deepEqual(scope.stopOrder, ['ai-workbench'])
     /*
      * The directory and the project disagree in production — `/home/ubuntu/
      * zeus-ai` runs project `zeus-ai-workbench` — and the project is what
@@ -117,10 +124,21 @@ describe('the three production units', () => {
     assert.equal(scope.composeProject, 'zeus-ai-workbench')
   })
 
-  test('AI publishes no host port of its own', () => {
-    const scope = build('ai', ['ai-host', 'ai-workbench'])
-    /* Only the workbench's 8083; the host is reached over the compose network. */
+  test('AI publishes one port, and it is the workbench\'s', () => {
+    const scope = build('ai', ['ai-workbench'])
     assert.deepEqual(scope.expectedPorts, [8083])
+  })
+
+  test('the AI unit is stateless: no data directory to back up or restore', () => {
+    /*
+     * The Host kept SQLite and a workspace. The workbench keeps nothing
+     * server-side — the reader's conversations live in their browser and the
+     * keys in its vault — so a deployment of this unit must not create, mount
+     * or back up a directory for it.
+     */
+    const scope = build('ai', ['ai-workbench'])
+    assert.deepEqual(scope.dataDirectories, {})
+    assert.equal(scopeOwnsDataDirectory(scope, '/home/ubuntu/zeus-ai/data'), false)
   })
 })
 
@@ -129,7 +147,12 @@ describe('a scope refuses to be wider than its unit', () => {
     assert.throws(() => build('playground', ['playground', 'admin']), ScopeError)
   })
 
-  test('an AI plan missing the workbench is refused', () => {
+  test('an AI plan naming the Host is refused', () => {
+    /*
+     * The shape a stale plan has after the unit shrank: it still lists the
+     * Host. Accepting it would deploy a service the compose file does not
+     * declare, and refusing it names the product.
+     */
     const error = (() => {
       try {
         build('ai', ['ai-host'])
@@ -140,13 +163,18 @@ describe('a scope refuses to be wider than its unit', () => {
     })()
     assert.ok(error instanceof ScopeError)
     assert.ok(
-      error.problems.some(problem => problem.includes('ai-workbench')),
+      error.problems.some(problem => problem.includes('ai-host')),
       error.problems.join('; '),
     )
   })
 
-  test('an AI plan missing the host is refused', () => {
-    assert.throws(() => build('ai', ['ai-workbench']), ScopeError)
+  test('the AI plan naming only the workbench is complete', () => {
+    /*
+     * This asserted the opposite while the unit was two services. The pair is
+     * gone with the Host, so the workbench alone is now the whole unit — and a
+     * check that still demanded a Host would refuse every correct deployment.
+     */
+    assert.doesNotThrow(() => build('ai', ['ai-workbench']))
   })
 
   test('an empty product set is refused', () => {
@@ -238,11 +266,8 @@ describe('a previous state that is wider than the scope', () => {
   })
 
   test('a record inside the scope is accepted', () => {
-    const scope = build('ai', ['ai-host', 'ai-workbench'])
-    assert.equal(
-      assertPreviousStateInScope(scope, { containers: { aiHost: {}, workbench: {} } }),
-      true,
-    )
+    const scope = build('ai', ['ai-workbench'])
+    assert.equal(assertPreviousStateInScope(scope, { containers: { workbench: {} } }), true)
   })
 })
 
@@ -253,13 +278,35 @@ describe('a compose file that declares more than the scope', () => {
   })
 
   test('a missing service is refused', () => {
-    const scope = build('ai', ['ai-host', 'ai-workbench'])
-    assert.throws(() => assertComposeServicesMatchScope(scope, ['ai-host']), ScopeError)
+    const scope = build('ai', ['ai-workbench'])
+    assert.throws(
+      () => assertComposeServicesMatchScope(scope, ['ai-host', 'ai-workbench']),
+      ScopeError,
+    )
   })
 
-  test('the exact set is accepted, in any order', () => {
-    const scope = build('ai', ['ai-host', 'ai-workbench'])
-    assert.equal(assertComposeServicesMatchScope(scope, ['ai-workbench', 'ai-host']), true)
+  test('the exact set is accepted', () => {
+    const scope = build('ai', ['ai-workbench'])
+    assert.equal(assertComposeServicesMatchScope(scope, ['ai-workbench']), true)
+  })
+
+  test('order is not part of the set', () => {
+    /*
+     * The comparison sorts, so a compose file that lists its services in a
+     * different order from the topology is the same set. Checked on the unit
+     * that still has more than one service — `full-stack` is the local
+     * integration shape and it declares four.
+     */
+    const scope = buildDeploymentScope({
+      unit: 'full-stack',
+      topology: readTopology(process.cwd()),
+      layout: productionLayout(),
+      products: ['playground', 'admin', 'ai-host', 'ai-workbench'],
+    })
+    assert.equal(
+      assertComposeServicesMatchScope(scope, ['ai-workbench', 'playground', 'admin', 'ai-host']),
+      true,
+    )
   })
 })
 

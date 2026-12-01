@@ -17,35 +17,60 @@
   },
   "units": {
     "playground": {
-      "products": ["playground"],
+      "products": [
+        "playground"
+      ],
       "composeProject": "zeus-playground",
       "composeFile": "/home/ubuntu/zeus-playground/docker-compose.deploy.yml",
       "workingDirectory": "/home/ubuntu/zeus-playground",
-      "services": ["playground"],
-      "startOrder": ["playground"],
-      "stopOrder": ["playground"],
+      "services": [
+        "playground"
+      ],
+      "startOrder": [
+        "playground"
+      ],
+      "stopOrder": [
+        "playground"
+      ],
       "dataDirectories": [],
-      "expectedPorts": [18080, 18081],
+      "expectedPorts": [
+        18080,
+        18081
+      ],
       "legacyEnvFiles": [],
       "legacyAdoption": true,
       "stateful": false,
       "note": [
         "No database. The image is read_only and mounts a host nginx.conf at",
-        "/home/ubuntu/zeus-playground/nginx.conf — that file pins frame-ancestors to the public",
+        "/home/ubuntu/zeus-playground/nginx.conf \u2014 that file pins frame-ancestors to the public",
         "Playground origin, and it is part of the production contract, not a local override."
       ]
     },
     "admin": {
-      "products": ["admin"],
+      "products": [
+        "admin"
+      ],
       "composeProject": "zeus-admin",
       "composeFile": "/home/ubuntu/zeus-admin/docker-compose.deploy.yml",
       "workingDirectory": "/home/ubuntu/zeus-admin",
-      "services": ["admin"],
-      "startOrder": ["admin"],
-      "stopOrder": ["admin"],
-      "dataDirectories": ["/home/ubuntu/zeus-admin/data"],
-      "expectedPorts": [8080],
-      "legacyEnvFiles": ["/home/ubuntu/zeus-admin/.env"],
+      "services": [
+        "admin"
+      ],
+      "startOrder": [
+        "admin"
+      ],
+      "stopOrder": [
+        "admin"
+      ],
+      "dataDirectories": [
+        "/home/ubuntu/zeus-admin/data"
+      ],
+      "expectedPorts": [
+        8080
+      ],
+      "legacyEnvFiles": [
+        "/home/ubuntu/zeus-admin/.env"
+      ],
       "legacyAdoption": true,
       "stateful": true,
       "note": [
@@ -55,25 +80,34 @@
       ]
     },
     "ai": {
-      "products": ["ai-host", "ai-workbench"],
+      "products": [
+        "ai-workbench"
+      ],
       "composeProject": "zeus-ai-workbench",
       "composeFile": "/home/ubuntu/zeus-ai/docker-compose.deploy.yml",
       "workingDirectory": "/home/ubuntu/zeus-ai",
-      "services": ["ai-host", "ai-workbench"],
-      "startOrder": ["ai-host", "ai-workbench"],
-      "stopOrder": ["ai-workbench", "ai-host"],
-      "dataDirectories": ["/home/ubuntu/zeus-ai/data"],
-      "expectedPorts": [8083],
-      "legacyEnvFiles": ["/home/ubuntu/zeus-ai/host.env", "/home/ubuntu/zeus-ai/workbench.env"],
+      "services": [
+        "ai-workbench"
+      ],
+      "startOrder": [
+        "ai-workbench"
+      ],
+      "stopOrder": [
+        "ai-workbench"
+      ],
+      "dataDirectories": [],
+      "expectedPorts": [
+        8083
+      ],
+      "legacyEnvFiles": [
+        "/home/ubuntu/zeus-ai/workbench.env"
+      ],
       "legacyAdoption": true,
-      "stateful": true,
+      "stateful": false,
       "note": [
-        "The compose project is named `zeus-ai-workbench`, not `zeus-ai` — the directory and the",
-        "project name disagree and the project name is what Docker keys on.",
-        "ai-host publishes no host port: the workbench reaches it over the compose network by",
-        "service name, and that network is where its tenant configuration is valid.",
-        "Both containers must be replaced together. A new host with an old workbench breaks the",
-        "proxy contract; an old host with a new workbench breaks the token."
+        "The workbench is the whole unit. It talks to the model provider the reader configured in the browser; there is no server-side conversation store and no upstream token to inject.",
+        "The Host that used to run here (/ai-host/ on the compose network) is not deployed: with BYOK the reader's own gateway is the only upstream, so the proxy path and its token are gone.",
+        "Loopback only; TLS terminates at the trusted ingress."
       ]
     }
   }

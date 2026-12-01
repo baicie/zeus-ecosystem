@@ -61,35 +61,43 @@ describe('the Admin template', () => {
 describe('the AI template', () => {
   const template = read('infra/deployment/production/ai/compose.yml')
 
-  test('mounts its data directory from the variable the code writes', () => {
-    assert.match(template, /\$\{ZEUS_AI_DATA_DIR:-/)
+  test('declares the workbench and no Host', () => {
+    /*
+     * The unit used to be two services: the workbench proxied `/ai-host/` to a
+     * companion Host, and they were replaced together. With BYOK the reader's
+     * provider is the upstream, so the Host is not deployed — and a template
+     * that still declared it would start a service nothing talks to, on a
+     * database nothing reads.
+     */
+    assert.match(template, /^\s{2}ai-workbench:$/m)
+    assert.doesNotMatch(template, /^\s{2}ai-host:$/m, 'the Host service must not be declared')
   })
 
-  test('takes the deployment\'s token set ahead of the host env file', () => {
+  test('has no proxy token to inject', () => {
     /*
-     * The deployment generates a token per run and writes it into the env file
-     * it hands compose. The service also names a long-lived `host.env`. Compose
-     * resolves `environment` ahead of `env_file`, so naming both here is what
-     * makes the deployment's token the one the Host validates.
-     *
-     * Without it the stack starts on the host's tokens while the workbench's
-     * upstream token is the deployment's — every command 401, both containers
-     * healthy.
+     * `ZEUS_AI_UPSTREAM_TOKEN` was the credential nginx sent to the Host on
+     * every `/ai-host/` request. There is no Host and no proxy, so there is no
+     * token — and a template that still required one would refuse to start a
+     * deployment that has nothing to authenticate.
      */
-    assert.match(template, /ZEUS_AI_TOKENS: \$\{ZEUS_AI_TOKENS:-\}/)
-    assert.match(template, /ZEUS_AI_UPSTREAM_TOKEN: \$\{ZEUS_AI_UPSTREAM_TOKEN:-\}/)
-    assert.match(template, /env_file:\n\s+- \$\{ZEUS_AI_HOST_ENV_FILE:/)
+    assert.doesNotMatch(template, /ZEUS_AI_UPSTREAM_TOKEN/)
+    assert.doesNotMatch(template, /ZEUS_AI_TOKENS/)
+    assert.doesNotMatch(template, /ZEUS_AI_TENANTS/)
   })
 
-  test('declares one database path, and the transaction reads the same name', () => {
-    /*
-     * The transaction read `ZEUS_AI_TENANTS` and fell back to `/data/ai.sqlite`,
-     * while production declares `ZEUS_AI_DB: /data/ai-host.sqlite`. The backup
-     * therefore captured a file nothing was using.
-     */
-    assert.match(template, /ZEUS_AI_DB: \/data\/ai-host\.sqlite/)
-    const transaction = read('scripts/deployment/transaction.mjs')
-    assert.match(transaction, /env\.ZEUS_AI_DB/, 'the backup must resolve the same variable')
+  test('exposes only the BYOK CSP knob', () => {
+    assert.match(template, /ZEUS_BYOK_CONNECT_SRC: \$\{ZEUS_BYOK_CONNECT_SRC:-\}/)
+  })
+
+  test('is read-only with a writable render target', () => {
+    assert.match(template, /read_only: true/)
+    assert.match(template, /^\s+- \/etc\/nginx\/conf\.d$/m)
+  })
+
+  test('publishes one loopback port', () => {
+    assert.match(template, /'127\.0\.0\.1:\$\{ZEUS_AI_WORKBENCH_PORT:-8083\}:80'/)
+    const ports = template.match(/^\s+- '127\.0\.0\.1:/gm) ?? []
+    assert.equal(ports.length, 1, 'one service, one published port')
   })
 })
 

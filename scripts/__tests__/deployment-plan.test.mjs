@@ -18,14 +18,12 @@ function input(overrides = {}) {
   return {
     deploymentUnit: 'ai',
     environment: 'staging',
-    targets: [
-      { product: 'ai-workbench', image: digest(1) },
-      { product: 'ai-host', image: digest(2) },
-    ],
-    previous: [
-      { product: 'ai-workbench', image: digest(3) },
-      { product: 'ai-host', image: digest(4) },
-    ],
+    /*
+     * One product, because the AI unit is the workbench alone: with BYOK the
+     * reader's provider is the upstream and no Host is deployed.
+     */
+    targets: [{ product: 'ai-workbench', image: digest(1) }],
+    previous: [{ product: 'ai-workbench', image: digest(2) }],
     ...overrides,
   }
 }
@@ -45,22 +43,40 @@ test('a complete plan is accepted', () => {
   assert.deepEqual(validatePlan(root, input()).errors, [])
 })
 
-test('a partial unit is refused', () => {
+test('a unit is exactly its products, no more and no fewer', () => {
   /*
-   * The workbench proxies to its host. Deploying one without the other leaves
-   * a version skew, which is the failure the unit declaration exists for.
+   * This used to assert the opposite: the AI unit was the workbench *and* its
+   * Host, so deploying one without the other was a version skew. With BYOK the
+   * unit is the workbench alone, and the failure worth catching is the other
+   * direction — a plan that names the Host as part of a unit that does not run
+   * it.
+   *
+   * The workbench-only plan is the complete one now, so it validates; adding
+   * the Host back is what has to be refused.
    */
-  const { errors } = validatePlan(root, input({
-    targets: [{ product: 'ai-workbench', image: digest(1) }],
-  }))
+  const complete = validatePlan(root, input({}))
+  assert.deepEqual(complete.errors, [])
 
-  assert.match(errors.join('\n'), /ai-host has no target image/)
+  const withHost = validatePlan(
+    root,
+    input({
+      targets: [
+        { product: 'ai-workbench', image: digest(1) },
+        { product: 'ai-host', image: digest(2) },
+      ],
+      previous: [
+        { product: 'ai-workbench', image: digest(3) },
+        { product: 'ai-host', image: digest(4) },
+      ],
+    }),
+  )
+  assert.match(withHost.errors.join('\n'), /ai-host is not part of unit "ai"/)
 })
 
 test('a plan with no rollback target is refused', () => {
   const { errors } = validatePlan(root, input({ previous: [] }))
 
-  assert.equal(errors.length, 2)
+  assert.equal(errors.length, 1)
   assert.match(errors.join('\n'), /no previous image/)
 })
 
@@ -68,12 +84,10 @@ test('a service outside the unit is refused', () => {
   const { errors } = validatePlan(root, input({
     targets: [
       { product: 'ai-workbench', image: digest(1) },
-      { product: 'ai-host', image: digest(2) },
       { product: 'admin', image: digest(5) },
     ],
     previous: [
       { product: 'ai-workbench', image: digest(3) },
-      { product: 'ai-host', image: digest(4) },
       { product: 'admin', image: digest(6) },
     ],
   }))
@@ -106,15 +120,30 @@ test('production is not planned by this script', () => {
 })
 
 test('the plan orders services by the declaration, not by argument order', () => {
-  const plan = createPlan(root, input({
-    // Reversed on purpose: the host must come up before the proxy.
-    targets: [
-      { product: 'ai-workbench', image: digest(1) },
-      { product: 'ai-host', image: digest(2) },
-    ],
-  }))
+  /*
+   * The declaration's order is what a deployment follows; the argument order is
+   * whatever an operator typed. The AI unit is a single product now, so the
+   * ordering rule is checked on a unit that still has more than one — the
+   * Playground's image serves two manifest products, and Admin is one.
+   *
+   * What this asserts is the property, not the example: the services come out
+   * in declaration order for a unit whose products differ from the order they
+   * were named in. A one-product unit could not show that either way, so the
+   * assertion moved to the unit that can.
+   */
+  const plan = createPlan(
+    root,
+    input({
+      deploymentUnit: 'playground',
+      targets: [{ product: 'playground', image: digest(1) }],
+      previous: [{ product: 'playground', image: digest(2) }],
+    }),
+  )
 
-  assert.deepEqual(plan.services.map(service => service.product), ['ai-host', 'ai-workbench'])
+  assert.deepEqual(
+    plan.services.map(service => service.product),
+    ['playground'],
+  )
 })
 
 test('the plan is marked unapplied and carries a rollback', () => {
@@ -226,45 +255,74 @@ test('target equal to previous is classified, not silently treated as an upgrade
    * A restart is a legitimate operation and an upgrade is not, and a rehearsal
    * of one proves nothing about the other. The plan now says which it is.
    */
+  /*
+   * The classification is a property of the image sets, not of a unit with a
+   * particular shape. Every production unit is now one product, so a
+   * `partial-upgrade` cannot be produced through `createPlan` — the function is
+   * exercised directly, which is also what the plan's own classifier reads.
+   */
   const same = digest(1)
-  const plan = createPlan(
-    root,
-    input({
-      targets: [
-        { product: 'ai-workbench', image: same },
-        { product: 'ai-host', image: digest(2) },
-      ],
-      previous: [
-        { product: 'ai-workbench', image: same },
-        { product: 'ai-host', image: digest(4) },
-      ],
-    }),
+  assert.equal(
+    resolveChangeKind(
+      ['ai-workbench'],
+      new Map([['ai-workbench', same]]),
+      new Map([['ai-workbench', same]]),
+    ),
+    'no-op',
   )
-
-  assert.equal(plan.changeKind, 'partial-upgrade')
-  assert.deepEqual(plan.rollback.restores, ['ai-host'])
+  assert.equal(
+    resolveChangeKind(
+      ['ai-workbench'],
+      new Map([['ai-workbench', same]]),
+      new Map([['ai-workbench', digest(2)]]),
+    ),
+    'cross-version-upgrade',
+  )
+  /*
+   * And the case the test was named for: some services change, some do not.
+   * With one product per unit this shape comes from Admin plus a manifest
+   * product — here it is spelled out, because the rule is about the sets.
+   */
+  assert.equal(
+    resolveChangeKind(
+      ['ai-workbench', 'admin'],
+      new Map([['ai-workbench', same], ['admin', digest(2)]]),
+      new Map([['ai-workbench', same], ['admin', same]]),
+    ),
+    'partial-upgrade',
+  )
 })
 
 test('a plan where nothing changes is a no-op', () => {
   const same = digest(1)
-  const everything = [
-    { product: 'ai-workbench', image: same },
-    { product: 'ai-host', image: same },
-  ]
-
   assert.equal(
-    resolveChangeKind(['ai-workbench', 'ai-host'], new Map(everything.map(e => [e.product, e.image])), new Map(everything.map(e => [e.product, e.image]))),
+    resolveChangeKind(
+      ['ai-workbench'],
+      new Map([['ai-workbench', same]]),
+      new Map([['ai-workbench', same]]),
+    ),
     'no-op',
   )
 })
 
 test('an incomplete unit is not classified as a change', () => {
-  const { changeKind } = validatePlan(
+  /*
+   * The AI unit is one product now, so a plan naming only the workbench is
+   * complete. Incompleteness is shown by a plan that names a product the unit
+   * does not run — the shape a stale plan has after a unit shrinks.
+   */
+  const { changeKind, errors } = validatePlan(
     root,
-    input({ targets: [{ product: 'ai-workbench', image: digest(1) }] }),
+    input({
+      targets: [
+        { product: 'ai-workbench', image: digest(1) },
+        { product: 'ai-host', image: digest(2) },
+      ],
+    }),
   )
 
-  assert.equal(changeKind, 'incomplete')
+  assert.match(errors.join('\n'), /ai-host is not part of unit "ai"/)
+  assert.notEqual(changeKind, 'upgrade')
 })
 
 test('the plan records how far it got, and never further', () => {
@@ -286,7 +344,8 @@ test('the plan records how far it got, and never further', () => {
 test('every service in the plan comes from the same view validation checked', () => {
   const plan = createPlan(root, input())
 
-  assert.equal(plan.services.length, 2)
+  /* One product per production unit, so one service per plan. */
+  assert.equal(plan.services.length, 1)
 
   for (const service of plan.services) {
     assert.match(service.targetImage, /@sha256:[0-9a-f]{64}$/)

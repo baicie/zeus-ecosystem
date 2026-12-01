@@ -186,6 +186,49 @@ function credentialFromHelper(helper, host) {
 }
 
 /**
+ * Reads a registry's own description of its token endpoint.
+ *
+ * Returns `{ realm, service, scope }` from the `WWW-Authenticate: Bearer ...`
+ * header of an unauthenticated request, or `undefined` when the registry does
+ * not challenge that way — in which case the caller falls back to the GHCR
+ * shape, which is what every registry this project used before TCR accepted.
+ *
+ * The header is parsed rather than pattern-matched: `realm="..."` is a quoted
+ * string that may contain `=` and `,`, so splitting on commas inside quotes
+ * would corrupt it.
+ */
+async function registryChallenge({ host, name, fetchImpl }) {
+  let response
+  try {
+    response = await fetchImpl(`https://${host}/v2/`, {
+      method: 'GET',
+      signal: AbortSignal.timeout(10_000),
+    })
+  } catch {
+    return undefined
+  }
+
+  const header = response.headers?.get?.('www-authenticate')
+  if (typeof header !== 'string' || !/^\s*Bearer\s/i.test(header)) return undefined
+
+  const params = Object.fromEntries(
+    [...header.matchAll(/(\w+)="([^"]*)"/g)].map(match => [match[1].toLowerCase(), match[2]]),
+  )
+  if (typeof params.realm !== 'string' || params.realm === '') return undefined
+
+  return {
+    realm: params.realm,
+    service: params.service,
+    /*
+     * The challenge names a scope only sometimes. When it does not, the caller
+     * supplies the one this request needs, which is the repository it is about
+     * — the challenge's own scope would be for `/v2/` and grant nothing.
+     */
+    scope: typeof params.scope === 'string' && params.scope !== '' ? params.scope : undefined,
+  }
+}
+
+/**
  * Exchanges credentials for the bearer token the v2 API wants.
  *
  * Returns `undefined` when the registry does not challenge with a bearer
@@ -194,10 +237,34 @@ function credentialFromHelper(helper, host) {
 async function bearerToken({ host, name, credentials, fetchImpl }) {
   if (!credentials) return undefined
 
-  const realm = `https://${host}/token`
-  const url = new URL(realm)
-  url.searchParams.set('service', host)
-  url.searchParams.set('scope', `repository:${name.replace(`${host}/`, '')}:pull`)
+  /*
+   * The token endpoint is read from the registry, not guessed.
+   *
+   * `https://<host>/token` is GHCR's path and only GHCR's. Tencent's registry
+   * answers at `/service/token` with `service=token-service`, and a guessed
+   * path returns 404 — which this module reported as "credentials were not
+   * accepted", the same answer it gives for a wrong password. Two very
+   * different problems, one message, and the fix is to ask.
+   *
+   * The OCI distribution spec has the registry describe its own auth in the
+   * `WWW-Authenticate` header of a 401. That header is the authority; the
+   * fallback below exists only for a registry that answers 401 without one.
+   */
+  const challenge = await registryChallenge({ host, name, fetchImpl })
+  const url = challenge?.realm
+    ? (() => {
+        const endpoint = new URL(challenge.realm)
+        if (challenge.service) endpoint.searchParams.set('service', challenge.service)
+        /* A scope the registry named wins; the challenge knows what it wants. */
+        endpoint.searchParams.set('scope', challenge.scope ?? `repository:${name.replace(`${host}/`, '')}:pull`)
+        return endpoint
+      })()
+    : (() => {
+        const endpoint = new URL(`https://${host}/token`)
+        endpoint.searchParams.set('service', host)
+        endpoint.searchParams.set('scope', `repository:${name.replace(`${host}/`, '')}:pull`)
+        return endpoint
+      })()
 
   const headers = {}
   if (credentials.token) headers.authorization = `Bearer ${credentials.token}`

@@ -84,8 +84,29 @@ describe('deployment layout', () => {
         const file = path.join(process.cwd(), 'infra/deployment/host-validation/production.layout.json');
         const result = validateLayout(readLayout(file), options);
         expect(result.errors).toEqual([]);
-        expect(result.layout?.ports.admin).toBe(18090);
+        /*
+         * The port is the one the host actually publishes on, not the one the
+         * layout used to declare.
+         *
+         * The checked-in layout said `18090` while `zeus-admin` had been
+         * serving on `8080` for eight days with Caddy pointing there — a
+         * declaration nobody had compared with the machine. Deploying against
+         * it would have started the new container on a port nothing routes to.
+         * The value below is measured, so a future change to it should be a
+         * deliberate one rather than a test edit that keeps both sides wrong
+         * together.
+         */
+        expect(result.layout?.ports.admin).toBe(8080);
+        expect(result.layout?.caddyUpstreams['admin.moonbyte.top']).toBe('127.0.0.1:8080');
+        /*
+         * Only the rollback target that exists.
+         *
+         * `zeus-ai-host-r43` and `zeus-ai-workbench-r43` were named here and are
+         * absent from the host; a rollback that targets a container that does
+         * not exist fails at the moment it is needed.
+         */
         expect(result.layout?.legacyContainers?.admin).toBe('zeus-admin-r43');
+        expect(result.layout?.legacyContainers?.aiHost).toBeUndefined();
     });
     it('rejects wrong environments, IP hosts, ports and origins', () => {
         const wrongEnvironment = validateLayout(productionLayout(), {

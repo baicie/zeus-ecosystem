@@ -65,6 +65,22 @@ describe('the AI template', () => {
     assert.match(template, /\$\{ZEUS_AI_DATA_DIR:-/)
   })
 
+  test('takes the deployment\'s token set ahead of the host env file', () => {
+    /*
+     * The deployment generates a token per run and writes it into the env file
+     * it hands compose. The service also names a long-lived `host.env`. Compose
+     * resolves `environment` ahead of `env_file`, so naming both here is what
+     * makes the deployment's token the one the Host validates.
+     *
+     * Without it the stack starts on the host's tokens while the workbench's
+     * upstream token is the deployment's — every command 401, both containers
+     * healthy.
+     */
+    assert.match(template, /ZEUS_AI_TOKENS: \$\{ZEUS_AI_TOKENS:-\}/)
+    assert.match(template, /ZEUS_AI_UPSTREAM_TOKEN: \$\{ZEUS_AI_UPSTREAM_TOKEN:-\}/)
+    assert.match(template, /env_file:\n\s+- \$\{ZEUS_AI_HOST_ENV_FILE:/)
+  })
+
   test('declares one database path, and the transaction reads the same name', () => {
     /*
      * The transaction read `ZEUS_AI_TENANTS` and fell back to `/data/ai.sqlite`,

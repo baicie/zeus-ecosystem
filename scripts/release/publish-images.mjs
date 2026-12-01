@@ -38,10 +38,11 @@ import { fileURLToPath } from 'node:url'
 
 import { RELEASE_PRODUCTS, preflightRelease } from './publish-preflight.mjs'
 import {
-  mirrorConfig,
-  mirrorRepository,
-  mirrorStatus,
-  publicRepository,
+  archiveConfig,
+  archiveRepository,
+  primaryConfig,
+  primaryRepository,
+  registryStatus,
 } from './registry-config.mjs'
 import { registryTagState } from './registry-tag-state.mjs'
 import { verifyPublishedArtifact } from './verify-artifact.mjs'
@@ -86,24 +87,26 @@ function sha256File(path) {
 /**
  * The registries a release is published to.
  *
- * `targets` is what the plan iterates: the public registry always, the mirror
- * when one is configured. A product is published per target, so "pushed" means
- * every configured target holds it.
+ * `targets` is what the plan iterates: the primary always (a release that did
+ * not reach it did not ship), the archive when it is enabled. A product is
+ * published per target, so "pushed" means every configured target holds it.
  *
- * See `registry-config.mjs` for why there are two and what each means.
+ * See `registry-config.mjs` for why the primary is the one deployments use and
+ * the archive is optional.
  */
 function releaseTargets(environment = process.env) {
-  const status = mirrorStatus(environment)
-  const targets = [
-    { name: 'public', repository: product => publicRepository(product) },
-  ]
-  if (status.configured) {
-    targets.push({
-      name: 'mirror',
-      repository: product => mirrorRepository(product, mirrorConfig(environment)),
-    })
+  const status = registryStatus(environment)
+  const primary = primaryConfig(environment)
+  const archive = archiveConfig(environment)
+
+  const targets = []
+  if (primary && !primary.invalid) {
+    targets.push({ name: 'primary', repository: product => primaryRepository(product, primary) })
   }
-  return { targets, mirror: status }
+  if (archive && !archive.invalid) {
+    targets.push({ name: 'archive', repository: product => archiveRepository(product, archive) })
+  }
+  return { targets, registries: status }
 }
 
 /**
@@ -300,18 +303,43 @@ async function main() {
   /*
    * Every product on every configured target, before the first push.
    *
-   * The mirror is planned exactly like the public registry: a tag that already
-   * holds a different build refuses, and the same build reuses. That is what
-   * makes a second `publish` after a partial failure converge instead of
-   * overwriting — the mirror is not a "just push again" escape hatch.
+   * Every target is planned the same way: a tag that already holds a different
+   * build refuses, and the same build reuses. That is what makes a second
+   * `publish` after a partial failure converge instead of overwriting — the
+   * archive is not a "just push again" escape hatch.
    */
-  const mirrorState = mirrorStatus()
-  if (mirrorState.invalid) {
-    console.error(`REFUSED: the mirror configuration is unusable: ${mirrorState.why}`)
+  const registryState = registryStatus()
+
+  /*
+   * A configuration that cannot name repositories is refused before planning.
+   *
+   * `registryStatus` reports `invalid` for half a configuration or a namespace
+   * that is really a repository, and both would otherwise produce tags that
+   * push successfully and cannot be pulled by name.
+   */
+  for (const [name, state] of Object.entries(registryState)) {
+    if (state.invalid) {
+      console.error(`REFUSED: the ${name} registry configuration is unusable: ${state.why}`)
+      return 2
+    }
+  }
+
+  /*
+   * No primary, no publish.
+   *
+   * The archive is a filing decision; the primary is where deployments resolve
+   * from. Publishing to the archive alone would produce a release that looks
+   * complete and that a deployment cannot pull without an override.
+   */
+  if (!registryState.primary.configured) {
+    console.error(
+      'REFUSED: no primary registry is configured; set ZEUS_PRIMARY_REGISTRY_HOST and ' +
+        'ZEUS_PRIMARY_NAMESPACE. The archive alone is not a release.',
+    )
     return 2
   }
 
-  const { targets, mirror } = releaseTargets()
+  const { targets, registries } = releaseTargets()
   const tagSuffix = commit.slice(0, 12)
   const plans = []
   for (const target of targets) {
@@ -346,7 +374,7 @@ async function main() {
       confirmedAt: new Date().toISOString(),
       dryRun: true,
       conclusion: 'DRY_RUN',
-      mirrors: mirror,
+      registries,
       products: plans.map(plan => ({
         product: plan.product,
         target: plan.target,
@@ -377,7 +405,7 @@ async function main() {
     lockfileSha256,
     confirmedAt: new Date().toISOString(),
     dryRun: false,
-    mirrors: mirror,
+    registries,
     products: [],
   }
 

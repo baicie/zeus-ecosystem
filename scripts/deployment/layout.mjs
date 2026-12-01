@@ -345,7 +345,19 @@ export function createOnlineManifest(input) {
         provenance: path.basename(input.provenanceFile),
         products,
     };
-    const validation = validateDeploymentManifest(manifest, input.coreCommit, input.uiCommit, 'online');
+    /*
+     * The manifest is re-validated here, and this call is why the unit's
+     * product set had to be threaded twice.
+     *
+     * `createOnlineManifest` builds the manifest for the products it was told
+     * about, then validates what it built. Without the same `products` argument
+     * the validator fell back to the full stack and refused the manifest the
+     * function had just produced — reporting three products missing from a
+     * document that was, for this unit, complete.
+     */
+    const validation = validateDeploymentManifest(manifest, input.coreCommit, input.uiCommit, 'online', {
+        expectedProducts: input.products,
+    });
     if (!validation.manifest)
         return { errors: validation.errors };
     return { manifest: validation.manifest, errors: [] };

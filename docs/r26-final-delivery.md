@@ -232,6 +232,36 @@ config blob 是 `architecture: amd64, os: linux`。
 
 推完每个镜像都按 digest 拉回验证。
 
+### 已发布
+
+四个 amd64 镜像已推送到 TCR，每个都按 digest 拉回验证：
+
+| 产品 | tag | manifest digest |
+|---|---|---|
+| playground | `36d94502b387` | `sha256:4738dd99f2a2c6c5bdf98b4231d2fe0bf1dea861ff6840b5b2630e136bce18f1` |
+| admin | `36d94502b387` | `sha256:dd8e07dfa511b521968783cb54d133fc682afe48a2a46f9177bab793376946b2` |
+| ai-host | `36d94502b387` | `sha256:af8c78223acad9e3f2ae1f84c48c3456080813505190aefe10b63b875be343c5` |
+| ai-workbench | `36d94502b387` | `sha256:1e8e1aacec4f897875ddd6d85a12652952a9026c1726e5a383d5e26562f8df7c` |
+
+### 发布链路上修掉的四个缺陷
+
+推一次就暴露一个，每个都是「推送成功但语义错误」：
+
+1. **token 端点路径写死** `https://<host>/token`（GHCR 专属）。TCR 在
+   `/service/token`，于是正确的凭据被报成「凭据未被接受」。改为读 registry 的
+   `WWW-Authenticate` challenge（OCI 规范做法）。
+2. **`pushProduct` 丢了 `repository` 绑定**——删 `repositoryFor` 时的遗留。
+   `node --check` 通过（语法有效），既有测试也只覆盖它调用的模块。是一次真实
+   推送发现的，当时 `playground` 已经落地。
+3. **拉回验证不指定平台**——裸 `docker pull` 按宿主架构解析，从 arm64 机器验证
+   amd64 镜像得到 `no matching manifest for linux/arm64/v8`。
+4. **复用判据用了 config digest**——config blob 含 `created`，同一份源码重建两次
+   就是两个 digest；而 tag 不覆盖，于是每次重建都让它需要的 tag 失效。改为按
+   revision label + platform 判定。
+
+另外 `remoteConfigDigest` 读的是 `Descriptor.digest`（**manifest** digest），
+不是 `OCIManifest.config.digest`，两者永不可能相等。
+
 ## 九、仍然存在的真实外部条件
 
 | 项 | 状态 | 需要的 |
@@ -239,7 +269,8 @@ config blob 是 `architecture: amd64, os: linux`。
 | 生产部署 | **无访问** | SSH 主机 `zeus_playground_deploy` 无法解析 |
 | 生产部署授权 | 未授予 | 明确的部署指令 |
 
-镜像已可发布到 TCR；部署需要服务器访问，这一项本仓库解决不了。
+镜像已在 TCR 上、架构正确、按 digest 验证过；部署需要服务器访问，这一项本仓库
+解决不了。
 
 ---
 

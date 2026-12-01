@@ -1991,7 +1991,17 @@ async function stageProduction(values) {
 
   const planFile = resolve(values.plan)
   const planSha = sha256OfFile(planFile)
-  if (planSha !== values['plan-sha256']) {
+  /*
+   * `sha256:` is optional on the command line.
+   *
+   * Everything this repository writes uses the prefixed form, and `shasum -a
+   * 256 | cut` produces the bare one — so an operator checking a plan by hand
+   * gets a correct digest in a format the comparison rejected, with a message
+   * that says the file changed. Both name the same value; accepting both is
+   * not a weaker check.
+   */
+  const approvedSha = String(values['plan-sha256'] ?? '').replace(/^sha256:/, '')
+  if (planSha.replace(/^sha256:/, '') !== approvedSha) {
     return fail(
       `the plan file is ${planSha}, not the approved ${values['plan-sha256']}; ` +
         'it changed after approval',
@@ -2002,15 +2012,6 @@ async function stageProduction(values) {
   const out = resolve(values.out ?? defaultOutput('production'))
   mkdirSync(out, { recursive: true })
   const pair = pairIdentity()
-
-  const secrets = readProductionSecrets(resolve(values['env-file']))
-  assertCredentialSeparation({
-    adminPassword: secrets.ZEUS_ADMIN_PASSWORD,
-    viewerPassword: secrets.ZEUS_ADMIN_VIEWER_PASSWORD,
-    acceptanceEmail: values.email ?? '',
-    acceptancePassword: values.password ?? '',
-    adminEmail: secrets.ZEUS_ADMIN_EMAIL,
-  })
 
   /*
    * The plan is the source of truth for images; the arguments are checked
@@ -2095,13 +2096,72 @@ async function stageProduction(values) {
     }
   }
 
+  /*
+   * ## Credentials are checked only for the units that read them
+   *
+   * `assertCredentialSeparation` exists because the acceptance signs in as a
+   * synthetic user, and that user's password must not be one an operator uses.
+   * It reads three secrets.
+   *
+   * The Playground has none of them: it is a static host and a sandbox, it has
+   * no login, and its unit does not run the Admin acceptance. Requiring a
+   * secrets file for it meant a deployment of the unit with the least risk
+   * could not start without credentials it would never read — which is how a
+   * safety check becomes a reason to skip the safe path.
+   *
+   * The file is still required for every unit, because `docker compose` reads
+   * it for the image variables; what changes is that its credential contents
+   * are validated against the units that use them.
+   */
+  const secretsFile = resolve(values['env-file'])
+  const needsAdminCredentials = productionUnit === 'full-stack' || productionUnit === 'admin'
+  const needsAiCredentials = productionUnit === 'full-stack' || productionUnit === 'ai'
+
+  const requiredSecrets = []
+  if (needsAdminCredentials) {
+    requiredSecrets.push('ZEUS_ADMIN_EMAIL', 'ZEUS_ADMIN_PASSWORD', 'ZEUS_ADMIN_VIEWER_PASSWORD')
+  }
+  const secrets = readProductionSecrets(secretsFile, { requiredSecrets })
+
+  if (needsAdminCredentials) {
+    assertCredentialSeparation({
+      adminPassword: secrets.ZEUS_ADMIN_PASSWORD,
+      viewerPassword: secrets.ZEUS_ADMIN_VIEWER_PASSWORD,
+      acceptanceEmail: values.email ?? '',
+      acceptancePassword: values.password ?? '',
+      adminEmail: secrets.ZEUS_ADMIN_EMAIL,
+    })
+  }
+  if (needsAiCredentials) {
+    for (const name of ['ZEUS_AI_TOKENS', 'ZEUS_AI_TENANTS']) {
+      if (typeof secrets[name] !== 'string' || secrets[name] === '') {
+        return fail(
+          `the ${productionUnit} unit needs ${name} in ${secretsFile}; ai-host reads its tenants and tokens from it`,
+        )
+      }
+    }
+  }
+
+
+  /*
+   * `checkPlanAgainst` reads the nested contract (`pair.core.commit`), and
+   * `pairIdentity()` returns the flat form the rest of this file uses. Passing
+   * the flat one made every comparison look at `undefined` and report a
+   * mismatch against `<missing>` — a plan that was correct in every field.
+   *
+   * The compose hash is the unit's template, not a hardcoded path: a plan for
+   * the Playground was approved against `production/playground/compose.yml`,
+   * and checking it against `host-validation/compose.yml` compares two
+   * different documents.
+   */
   const planProblems = checkPlanAgainst({
     plan: approvedPlan,
-    pair,
+    pair: {
+      core: { commit: pair.coreCommit, version: pair.coreVersion },
+      ui: { commit: pair.uiCommit, version: pair.uiVersion },
+    },
     layoutSha256: sha256OfFile(resolve(values.layout)),
-    composeSha256: sha256OfFile(
-      resolve(values.compose ?? join(root, 'infra/deployment/host-validation/compose.yml')),
-    ),
+    composeSha256: sha256OfFile(resolve(values.compose ?? unitTemplate)),
   })
   if (planProblems.length > 0) {
     return fail(`the approved plan does not describe this deployment: ${planProblems.join('; ')}`)

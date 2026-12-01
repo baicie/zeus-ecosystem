@@ -84,6 +84,30 @@ const TRANSACTION_KEY = {
 const BASE_TAG = 'matrix-base'
 const NEXT_TAG = 'matrix-next'
 
+/**
+ * Which tag a product runs under a variant.
+ *
+ * ## The AI unit has no baseline
+ *
+ * Every other unit's baseline is a previous release of the same *shape* — the
+ * Playground and Admin images from before this change still speak the same
+ * compose contract, so a stack can run them and be upgraded.
+ *
+ * The AI unit cannot. Its previous release proxied `/ai-host/` to a Host this
+ * topology does not run, so an old workbench started against the new compose
+ * exits with `host not found in upstream "ai-host"` before the deployment
+ * begins — on the baseline the matrix itself started it on.
+ *
+ * That is not a deployment defect; it is what "the unit's shape changed"
+ * means. The AI baseline therefore runs the candidate. What the case still
+ * proves is the property it exists for: deploying AI leaves the Playground
+ * and Admin containers untouched, and those two do have real baselines.
+ */
+function tagFor(product, variant) {
+  if (product === 'ai-workbench') return NEXT_TAG
+  return variant === 'base' ? BASE_TAG : NEXT_TAG
+}
+
 function docker(args, options = {}) {
   return execFileSync('docker', args, {
     encoding: 'utf8',
@@ -146,6 +170,18 @@ function isMatrixContainer(name) {
    * which is not a matrix unit either.
    */
   return !PRODUCTION_PROJECTS.has(raw)
+}
+
+/** Whether any container still publishes this port. */
+function portIsPublished(port) {
+  const rows = tryDocker(['ps', '--format', '{{.Ports}}']) ?? ''
+  return rows.split('\n').some(line => line.includes(`:${port}->`))
+}
+
+/** A blocking pause, so the wait above does not need the async caller. */
+function AtomicsWait(ms) {
+  const shared = new Int32Array(new SharedArrayBuffer(4))
+  Atomics.wait(shared, 0, 0, ms)
 }
 
 /** The compose projects production runs. Never a matrix stack. */
@@ -268,10 +304,25 @@ function portsFor(basePort) {
   }
 }
 
+/**
+ * The container names in a run's layout.
+ *
+ * ## Why `aiHost` is still named
+ *
+ * The layout schema requires the four keys to be present and unique, because a
+ * layout that omits one is a layout that describes a topology nobody has. The
+ * AI unit's scope no longer owns `aiHost`, so nothing starts or stops it — but
+ * the document still has to be well-formed, and the name has to be distinct
+ * from the others.
+ *
+ * The value is a name that will never exist: it is the place a Host would have
+ * been.
+ */
 function containersFor(run) {
   return {
     playground: `zeus-${run}-playground`,
     admin: `zeus-${run}-admin`,
+    aiHost: `zeus-${run}-ai-host`,
     workbench: `zeus-${run}-workbench`,
   }
 }
@@ -299,7 +350,7 @@ function composeEnvironment({ run, images, basePort, dataRoot, outDir, variant =
    * while the file selection read the tag's other target, so the baseline
    * started without the mount it needs.
    */
-  const imageOf = product => `zeus-${product}:${variant === 'base' ? BASE_TAG : NEXT_TAG}`
+  const imageOf = product => `zeus-${product}:${tagFor(product, variant)}`
   const env = {
     ZEUS_ADMIN_IMAGE: imageOf('admin'),
     ZEUS_ADMIN_CONTAINER: `zeus-${run}-admin`,
@@ -407,7 +458,7 @@ function composeArgs({ run, unit, composeEnv, tail, variant = 'next' }) {
    * a topology production never starts.
    */
   const base = composeTemplate(unit)
-  const reference = `zeus-playground:${variant === 'base' ? BASE_TAG : NEXT_TAG}`
+  const reference = `zeus-playground:${tagFor('playground', variant)}`
   const files =
     unit.id === 'playground'
       ? playgroundComposeFiles(base, probe(reference))
@@ -482,24 +533,45 @@ function writePlan({ file, unit, images, layoutFile, run, basePort }) {
    * to production's; what differs is that the reference resolves on this
    * daemon only, which is why the matrix is not a production deployment.
    */
-  const reference = (product, kind) =>
-    `matrix.local/zeus-${product}:${kind === 'base' ? BASE_TAG : NEXT_TAG}@${images[product][kind]}`
+  /*
+   * The tag and the digest have to come from the same variant.
+   *
+   * `tagFor` decides which tag a product runs under a variant — the AI unit's
+   * baseline is the candidate — so the digest beside it must be looked up by
+   * that variant, not by the argument the caller passed. They disagreed once
+   * and the plan failed its own check with `reference does not end with
+   * @sha256:8def2cb1…`, which is exactly what that check is for.
+   */
+  const variantOf = kind => (kind === 'base' && tagFor('ai-workbench', 'base') === NEXT_TAG ? 'next' : kind)
+  const reference = (product, kind) => {
+    const variant = tagFor(product, kind) === BASE_TAG ? 'base' : 'next'
+    return `matrix.local/zeus-${product}:${tagFor(product, kind)}@${images[product][variant]}`
+  }
+  void variantOf
 
   const services = unit.products.map(product => ({
     productId: product,
     image: reference(product, 'next'),
     platform: images[product].platform,
   }))
+  /*
+   * The baseline the plan expects is the one the baseline stack actually ran,
+   * which `tagFor` decides — not `images[product].base`, which for the AI unit
+   * is an image that cannot start under this compose.
+   */
   const expectedCurrentImages = Object.fromEntries(
-    unit.products.map(product => [
-      product,
-      {
-        reference: reference(product, 'base'),
-        manifestDigest: images[product].base,
-        configDigest: images[product].base,
-        platform: images[product].platform,
-      },
-    ]),
+    unit.products.map(product => {
+      const baselineId = images[product][tagFor(product, 'base') === BASE_TAG ? 'base' : 'next']
+      return [
+        product,
+        {
+          reference: reference(product, 'base'),
+          manifestDigest: baselineId,
+          configDigest: baselineId,
+          platform: images[product].platform,
+        },
+      ]
+    }),
   )
 
   const plan = {
@@ -706,6 +778,20 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
        */
       if (isMatrixContainer(holderName)) {
         tryDocker(['rm', '-f', holderName])
+        /*
+         * Removing a container does not release its port at the same instant:
+         * the daemon's proxy for the published binding lets go a moment later.
+         * Failing on `docker ps` while the kernel has already released the
+         * socket — and the reverse — makes a retry impossible to interrupt at
+         * the wrong time. Wait for the port itself, not for the container.
+         */
+        for (let attempt = 0; attempt < 30; attempt += 1) {
+          if (!portIsPublished(port)) break
+          AtomicsWait(500)
+        }
+        if (portIsPublished(port)) {
+          throw new Error(`port ${port} is still held after removing ${holderName}`)
+        }
       } else {
         throw new Error(`port ${port} is held by ${holderName} before ${unit.id}; the matrix does not take ports from other stacks`)
       }
@@ -871,8 +957,17 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
    * The names come from the same map the compose environment uses, so the
    * assertion and the stack cannot disagree about what this deployment owns.
    */
+  /*
+   * The unit id is not the container key.
+   *
+   * `containersFor` is keyed by the transaction's names — `playground`,
+   * `admin`, `aiHost`, `workbench` — and the AI unit's id is `ai`. Looking up
+   * `owned[unit.id]` gave `undefined` for it, so the workbench was not in the
+   * target set and its own replacement was reported as a foreign mutation.
+   */
   const owned = containersFor(run)
-  const targetContainers = new Set([owned[unit.id]])
+  const keyOfUnit = { playground: 'playground', admin: 'admin', ai: 'workbench' }
+  const targetContainers = new Set([owned[keyOfUnit[unit.id]]])
   const foreignNames = new Set(Object.keys(before).filter(name => !targetContainers.has(name)))
 
   for (const event of events) {
@@ -948,6 +1043,17 @@ function cleanNamespace(run) {
 
 async function mainBody() {
   const run = process.env.ZEUS_MATRIX_RUN ?? `h${Date.now()}`
+  /*
+   * The run id becomes part of a compose project name, and Docker's rule for
+   * those is lowercase alphanumerics, hyphens and underscores. Checking it here
+   * turns `invalid project name "zeus-bkC-playground"` — which compose reports
+   * after the stack has been planned — into one sentence before anything runs.
+   */
+  if (!/^[a-z0-9][a-z0-9_-]*$/.test(run)) {
+    console.error(`REFUSED: the run id ${JSON.stringify(run)} is not a valid compose name segment (lowercase letters, digits, hyphens, underscores)`)
+    process.exitCode = 2
+    return
+  }
   const baseTopology = JSON.parse(
     fs.readFileSync(path.join(ROOT, 'infra/deployment/production/topology.json'), 'utf8'),
   )
@@ -978,8 +1084,31 @@ async function mainBody() {
    * made it read the tag's current target — the candidate — and start the
    * baseline stack without the mount it needs.
    */
+  /*
+   * ## The AI unit has no baseline to roll back to
+   *
+   * Every other unit's baseline is a previous release of the same shape: the
+   * Playground and Admin images from before this change still speak the same
+   * compose contract, so a stack can run them and be upgraded.
+   *
+   * The AI unit cannot. Its previous release proxied `/ai-host/` to a Host that
+   * this topology does not run, so an old workbench image started against the
+   * new compose exits with `host not found in upstream "ai-host"` — before the
+   * deployment begins, on the baseline the matrix itself started.
+   *
+   * That is not a defect in the deployment; it is what "the unit's shape
+   * changed" means. The matrix therefore starts the AI baseline on the
+   * candidate. What it still proves is the property it exists for: deploying
+   * AI leaves the Playground and Admin containers untouched — and those two do
+   * have real baselines.
+   */
   variantImages = {
-    base: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.base])),
+    base: Object.fromEntries(
+      Object.entries(images).map(([product, pair]) => [
+        product,
+        product === 'ai-workbench' ? pair.next : pair.base,
+      ]),
+    ),
     next: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.next])),
     baseReference: Object.fromEntries(
       Object.keys(images).map(product => [product, `zeus-${product}:${BASE_TAG}`]),

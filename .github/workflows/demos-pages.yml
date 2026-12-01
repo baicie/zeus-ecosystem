@@ -1,0 +1,192 @@
+name: Demos Pages
+
+# Publishes the three products as static demos to GitHub Pages.
+#
+# ## Two deliveries from one repository
+#
+# The other delivery is the Docker deployment: three compose projects on a
+# host, each product a container behind Caddy. This workflow is the static
+# one — no server, no database, no provider key. The same sources produce
+# both, and the difference is a build flag rather than a second application.
+#
+#   admin        `ZEUS_ADMIN_DEMO=1`        a local fixture store instead of
+#                                           the Admin API
+#   ai           `ZEUS_AI_DEMO=1`           a recorded session replayed in the
+#                                           browser instead of a Host
+#   playground   `VITE_ZEUS_SANDBOX_SAME_ORIGIN=true`
+#                                           the sandbox document served beside
+#                                           the host, because Pages gives an
+#                                           account one origin for every site
+#
+# ## Where it publishes
+#
+# One Pages site per repository, and `baicie/zeus` already spends its own on
+# the documentation. The demos therefore live in `zeus-demos`, which is what
+# the previous delivery used and what the live URLs point at.
+#
+# ## What the sandbox isolation becomes
+#
+# Pages cannot give the preview a second origin, so the sandbox document is
+# served from the same origin as the host. The isolation is unchanged in the
+# way that matters: the iframe is always `sandbox="allow-scripts"` with no
+# `allow-same-origin`, which makes the browser hand it an opaque origin, and
+# `sandbox.ts` refuses to run unless `globalThis.origin === 'null'`. A build
+# that lost the attribute would fail closed rather than run with the host's
+# origin.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Push the built site to zeus-demos
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - 'apps/**'
+      - 'infra/contracts/**'
+      - '.github/workflows/demos-pages.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demos-pages
+  cancel-in-progress: false
+
+env:
+  # Pages serves a project site under /<repo>/, and the default build base is
+  # the same string. Both products read it from their own config.
+  SITE_BASE: /zeus-demos/
+
+jobs:
+  build:
+    name: Build the demo site
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.4
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 24.18.0
+          package-manager-cache: false
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      # ## The demo data is recorded, not written
+      #
+      # Both demos replay responses a real server produced. The snapshot and
+      # the recording are generated here, from this tree, so a demo cannot show
+      # data the product would not return — and a change to a route's shape
+      # fails this build instead of silently rendering nothing.
+      - name: Record the Admin snapshot
+        env:
+          ZEUS_APP_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/release/admin-demo-snapshot.mjs \
+            --out temp/demos/demo-snapshot.json
+
+      - name: Record the AI session
+        run: |
+          set -euo pipefail
+          NODE_OPTIONS=--experimental-sqlite pnpm --filter @zeus-ecosystem/ai-workbench \
+            exec tsx scripts/release/ai-demo-recording.ts \
+            --out temp/demos/ai-demo-recording.json \
+            --ui-commit "${{ github.sha }}" \
+            --core-commit "${{ github.sha }}"
+
+      # Admin: the API becomes a fixture store.
+      - name: Build Admin (demo)
+        env:
+          ZEUS_ADMIN_DEMO: '1'
+          ZEUS_ADMIN_DEMO_BASE: ${{ env.SITE_BASE }}admin/
+        run: pnpm --filter @zeus-ecosystem/admin exec vite build
+
+      # AI Workbench: the recording replaces the Host.
+      - name: Build AI Workbench (demo)
+        env:
+          ZEUS_AI_DEMO: '1'
+          ZEUS_AI_DEMO_BASE: ${{ env.SITE_BASE }}ai/
+        run: pnpm --filter @zeus-ecosystem/ai-workbench exec vite build
+
+      # Playground: one origin, so the sandbox document sits beside the host.
+      - name: Build Playground (demo)
+        env:
+          VITE_ZEUS_SANDBOX_URL: ${{ env.SITE_BASE }}playground/sandbox.html
+          VITE_ZEUS_SANDBOX_SAME_ORIGIN: 'true'
+          VITE_ZEUS_PLAYGROUND_HOST_ORIGINS: https://${{ github.repository_owner }}.github.io
+        run: pnpm --filter @zeus-ecosystem/playground exec vite build --base "${{ env.SITE_BASE }}playground/"
+
+      - name: Assemble the site
+        run: |
+          set -euo pipefail
+          mkdir -p site
+          cp -R apps/admin/dist/. site/admin/
+          cp -R apps/ai-workbench/dist/. site/ai/
+          cp -R apps/playground/dist/. site/playground/
+          # The demo data sits beside the bundle, not inside it: the apps fetch
+          # it at runtime from `BASE_URL`, which is the directory they are
+          # served from.
+          cp temp/demos/demo-snapshot.json site/admin/demo-snapshot.json
+          cp temp/demos/ai-demo-recording.json site/ai/ai-demo-recording.json
+          # Pages must not run Jekyll over the hashed asset names.
+          touch site/.nojekyll
+
+      - name: Write the index
+        run: |
+          set -euo pipefail
+          node scripts/release/demos-index.mjs --site site --base "${SITE_BASE}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demos-site
+          path: site
+          retention-days: 7
+
+  publish:
+    name: Publish to zeus-demos
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: demos-site
+          path: site
+
+      - name: Push to the Pages repository
+        env:
+          # A token that can push to zeus-demos. The default token is scoped to
+          # this repository and cannot.
+          PAGES_TOKEN: ${{ secrets.DEMOS_PAGES_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PAGES_TOKEN}" ]; then
+            echo "::error::DEMOS_PAGES_TOKEN is not set; refusing to publish nothing" >&2
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${PAGES_TOKEN}@github.com/${{ github.repository_owner }}/zeus-demos.git" published
+          # The build is the whole site: anything left from a previous run is
+          # a page nobody builds any more.
+          find published -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp -R site/. published/
+          cd published
+          git config user.name 'zeus-demos'
+          git config user.email 'zeus-demos@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo "no change"
+            exit 0
+          fi
+          git commit -m "demos: ecosystem ${GITHUB_SHA:0:12}"
+          git push

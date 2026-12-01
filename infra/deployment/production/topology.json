@@ -1,0 +1,80 @@
+{
+  "schema": "zeus.ecosystem.production-topology/v1",
+  "note": [
+    "What production actually runs, measured on 82.156.234.84 (linux/amd64, 2026-12-01).",
+    "Every value here was read from `docker inspect` on the running containers, not copied from a",
+    "layout that declared it. The three compose projects are kept separate on purpose: merging them",
+    "would restart three products to deploy one, and the whole point of a deployment unit is that it",
+    "can fail without taking the others with it.",
+    "`legacyAdoption` marks a project this repository did not create. The first deployment onto one",
+    "snapshots the existing compose file and containers before touching anything, because the only",
+    "reliable way back is the topology that was there."
+  ],
+  "host": {
+    "platform": "linux/amd64",
+    "measuredOn": "82.156.234.84",
+    "README": "The hostname is recorded for provenance; nothing in the deployment path connects to it by name."
+  },
+  "units": {
+    "playground": {
+      "products": ["playground"],
+      "composeProject": "zeus-playground",
+      "composeFile": "/home/ubuntu/zeus-playground/docker-compose.deploy.yml",
+      "workingDirectory": "/home/ubuntu/zeus-playground",
+      "services": ["playground"],
+      "startOrder": ["playground"],
+      "stopOrder": ["playground"],
+      "dataDirectories": [],
+      "expectedPorts": [18080, 18081],
+      "legacyEnvFiles": [],
+      "legacyAdoption": true,
+      "stateful": false,
+      "note": [
+        "No database. The image is read_only and mounts a host nginx.conf at",
+        "/home/ubuntu/zeus-playground/nginx.conf — that file pins frame-ancestors to the public",
+        "Playground origin, and it is part of the production contract, not a local override."
+      ]
+    },
+    "admin": {
+      "products": ["admin"],
+      "composeProject": "zeus-admin",
+      "composeFile": "/home/ubuntu/zeus-admin/docker-compose.deploy.yml",
+      "workingDirectory": "/home/ubuntu/zeus-admin",
+      "services": ["admin"],
+      "startOrder": ["admin"],
+      "stopOrder": ["admin"],
+      "dataDirectories": ["/home/ubuntu/zeus-admin/data"],
+      "expectedPorts": [8080],
+      "legacyEnvFiles": ["/home/ubuntu/zeus-admin/.env"],
+      "legacyAdoption": true,
+      "stateful": true,
+      "note": [
+        "SQLite lives at /home/ubuntu/zeus-admin/data/admin.sqlite and must survive a deploy.",
+        "The container runs as uid 10001 and the data directory is owned by it; a deployment that",
+        "recreates the directory as root breaks the database open with EACCES."
+      ]
+    },
+    "ai": {
+      "products": ["ai-host", "ai-workbench"],
+      "composeProject": "zeus-ai-workbench",
+      "composeFile": "/home/ubuntu/zeus-ai/docker-compose.deploy.yml",
+      "workingDirectory": "/home/ubuntu/zeus-ai",
+      "services": ["ai-host", "ai-workbench"],
+      "startOrder": ["ai-host", "ai-workbench"],
+      "stopOrder": ["ai-workbench", "ai-host"],
+      "dataDirectories": ["/home/ubuntu/zeus-ai/data"],
+      "expectedPorts": [8083],
+      "legacyEnvFiles": ["/home/ubuntu/zeus-ai/host.env", "/home/ubuntu/zeus-ai/workbench.env"],
+      "legacyAdoption": true,
+      "stateful": true,
+      "note": [
+        "The compose project is named `zeus-ai-workbench`, not `zeus-ai` — the directory and the",
+        "project name disagree and the project name is what Docker keys on.",
+        "ai-host publishes no host port: the workbench reaches it over the compose network by",
+        "service name, and that network is where its tenant configuration is valid.",
+        "Both containers must be replaced together. A new host with an old workbench breaks the",
+        "proxy contract; an old host with a new workbench breaks the token."
+      ]
+    }
+  }
+}

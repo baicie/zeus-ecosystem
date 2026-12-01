@@ -196,8 +196,17 @@ describe('validateDeploymentManifest', () => {
         const missing = manifest({ products: manifest().products.slice(0, 3) });
         expect(validateDeploymentManifest(missing, core, ui, 'online').errors).toEqual([
             'products is missing ai-workbench',
-            'products must contain exactly 4 entries',
+            'products must contain exactly 4 entries for this deployment',
         ]);
+    });
+    it('accepts a manifest that names only the products a unit runs', () => {
+        /*
+         * A unit-scoped deployment runs one of the four. Requiring all four
+         * meant a Playground deployment claimed to accept a stack that was not
+         * there — and was refused when it did not.
+         */
+        const unit = manifest({ products: manifest().products.filter(entry => entry.product === 'native-lab' || entry.product === 'webc-studio') });
+        expect(validateDeploymentManifest(unit, core, ui, 'online', { expectedProducts: ['webc-studio', 'native-lab'] }).errors).toEqual([]);
     });
 });
 describe('private address policy', () => {

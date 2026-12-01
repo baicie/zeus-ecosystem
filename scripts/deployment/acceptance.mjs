@@ -68,7 +68,7 @@ async function loadEngineTypes() {
 const MAX_REDIRECTS = 5;
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const HOP_TIMEOUT_MS = 15_000;
-export function validateDeploymentManifest(value, coreCommit, uiCommit, mode) {
+export function validateDeploymentManifest(value, coreCommit, uiCommit, mode, options = {}) {
     const errors = [];
     if (!isRecord(value))
         return { errors: ['manifest must be an object'] };
@@ -193,12 +193,31 @@ export function validateDeploymentManifest(value, coreCommit, uiCommit, mode) {
             });
         }
     }
-    for (const product of DEPLOYMENT_PRODUCTS) {
+    /*
+     * ## The manifest names the products this deployment runs
+     *
+     * It required all four and exactly four. A unit-scoped deployment runs one
+     * of them — the Playground unit runs the two manifest products its single
+     * image serves — and naming four would mean claiming to accept a stack that
+     * is not there.
+     *
+     * `expectedProducts`, when the caller supplies it, is the set that must be
+     * covered. Absent means the full stack, which is what a local simulation
+     * and a full-stack deployment both are.
+     *
+     * An unknown product is still refused, and a duplicate is still refused:
+     * the check is about the set being complete for *this* deployment, not
+     * about accepting anything a manifest happens to name.
+     */
+    const required = Array.isArray(options?.expectedProducts) && options.expectedProducts.length > 0
+        ? DEPLOYMENT_PRODUCTS.filter(product => options.expectedProducts.includes(product))
+        : DEPLOYMENT_PRODUCTS;
+    for (const product of required) {
         if (!seen.has(product))
             errors.push(`products is missing ${product}`);
     }
-    if (value.products.length !== DEPLOYMENT_PRODUCTS.length) {
-        errors.push(`products must contain exactly ${DEPLOYMENT_PRODUCTS.length} entries`);
+    if (value.products.length !== required.length) {
+        errors.push(`products must contain exactly ${required.length} entries for this deployment`);
     }
     const provenance = typeof value.provenance === 'string' ? value.provenance : undefined;
     return errors.length === 0
@@ -267,7 +286,13 @@ export async function runDeploymentAcceptance(options) {
             blockers: [`deployment manifest missing: ${options.manifestFile}`],
         };
     }
-    const validation = validateDeploymentManifest(raw, options.coreCommit, options.uiCommit, options.mode);
+    /*
+     * The products this deployment runs. Absent means the full stack, which is
+     * what a local simulation accepts.
+     */
+    const validation = validateDeploymentManifest(raw, options.coreCommit, options.uiCommit, options.mode, {
+        expectedProducts: options.manifestProducts,
+    });
     if (!validation.manifest) {
         return {
             schema: DEPLOYMENT_ACCEPTANCE_SCHEMA,

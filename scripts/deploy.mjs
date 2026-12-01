@@ -586,8 +586,8 @@ function writeProductionProvenance({ out, pair, products, images }) {
 
   const records = []
   for (const product of products) {
-    const manifestProduct = PRODUCT_TO_MANIFEST[product]
-    if (!manifestProduct) continue
+    const manifestProducts = PRODUCT_TO_MANIFEST[product]
+    if (!manifestProducts) continue
 
     const image = images[product]
     if (!image) continue
@@ -603,14 +603,16 @@ function writeProductionProvenance({ out, pair, products, images }) {
     )
 
     const buildInfo = JSON.parse(raw)
-    records.push({
-      product: manifestProduct,
-      repository: manifestProduct === 'ai-workbench' ? 'baicie/zeus-ui' : 'baicie/zeus',
-      commit: manifestProduct === 'ai-workbench' ? pair.uiCommit : pair.coreCommit,
-      imageDigest: image.imageDigest,
-      artifactDigest: buildInfo.artifactDigest,
-      buildInfo,
-    })
+    for (const manifestProduct of manifestProducts) {
+      records.push({
+        product: manifestProduct,
+        repository: manifestProduct === 'ai-workbench' ? 'baicie/zeus-ui' : 'baicie/zeus',
+        commit: manifestProduct === 'ai-workbench' ? pair.uiCommit : pair.coreCommit,
+        imageDigest: image.imageDigest,
+        artifactDigest: buildInfo.artifactDigest,
+        buildInfo,
+      })
+    }
   }
 
   write(file, {
@@ -637,9 +639,17 @@ function writeProductionProvenance({ out, pair, products, images }) {
  * the compose network rather than accepted on its own.
  */
 const PRODUCT_TO_MANIFEST = {
-  playground: 'native-lab',
-  admin: 'admin',
-  'ai-workbench': 'ai-workbench',
+  /*
+   * One image, two manifest products.
+   *
+   * The Playground image serves the trusted host and the untrusted sandbox, and
+   * the manifest names both because the acceptance drives both. A map to a
+   * single value would have listed one and left the other "missing" — which is
+   * exactly what happened: `products is missing webc-studio`.
+   */
+  playground: ['webc-studio', 'native-lab'],
+  admin: ['admin'],
+  'ai-workbench': ['ai-workbench'],
 }
 
 // ---------------------------------------------------------------------------
@@ -1025,7 +1035,8 @@ async function stageSimulate(values) {
      */
     transactionServices: plannedProducts.map(product => TRANSACTION_KEYS[product]),
     /* The manifest products this unit serves; `ai-host` serves none of its own. */
-    manifestProducts: plannedProducts.map(product => PRODUCT_TO_MANIFEST[product]).filter(Boolean),
+    /* One image can serve several manifest products; the Playground serves two. */
+    manifestProducts: plannedProducts.flatMap(product => PRODUCT_TO_MANIFEST[product] ?? []),
     provenanceFile,
     composeFile,
     layoutFile,
@@ -2437,7 +2448,8 @@ async function stageProduction(values) {
      */
     transactionServices: plannedProducts.map(product => TRANSACTION_KEYS[product]),
     /* The manifest products this unit serves; `ai-host` serves none of its own. */
-    manifestProducts: plannedProducts.map(product => PRODUCT_TO_MANIFEST[product]).filter(Boolean),
+    /* One image can serve several manifest products; the Playground serves two. */
+    manifestProducts: plannedProducts.flatMap(product => PRODUCT_TO_MANIFEST[product] ?? []),
     /*
      * The template the plan's unit chose, not a hardcoded default.
      *

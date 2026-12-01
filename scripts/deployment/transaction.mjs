@@ -1590,7 +1590,30 @@ export async function rollbackDeployment(previous, layout, backups, options, env
     const stillDown = Object.entries(actions).filter(([, entry]) => entry.action === 'START')
     if (needsCompose || stillDown.length > 0) {
       try {
-        composeUpWithImages(options, envFile, previousImages)
+        /*
+         * ## A legacy adoption rolls back to the compose that was there
+         *
+         * `composeUpWithImages` starts the previous *images* from the compose
+         * this deployment wrote — the right operation for an upgrade of a
+         * project this engine created, because the compose only changed its
+         * image references.
+         *
+         * It is the wrong operation for a first adoption. The project was
+         * created from a compose file that this repository did not write: it
+         * has its own environment sources, its own networks and possibly its own
+         * internal ports. Restoring images into our compose produces a stack
+         * nobody has run, and calling that "recovered" would be the claim the
+         * brief forbids.
+         *
+         * `options.previousSnapshot` is that compose, captured before anything
+         * was stopped. When it is present, the rollback replays it.
+         */
+        if (options.previousSnapshot) {
+          replaySnapshotCompose(options, envFile)
+        }
+        else {
+          composeUpWithImages(options, envFile, previousImages)
+        }
         for (const name of Object.values(layout.containers)) {
           if (!restoredContainers.includes(name)) restoredContainers.push(name)
         }
@@ -1841,6 +1864,69 @@ function discoverRenamed(layout) {
     }
     return found;
 }
+
+/**
+ * Starts the stack from the compose file that was running before the adoption.
+ *
+ * ## Why this is separate from `composeUpWithImages`
+ *
+ * That function rewrites image references in *our* env file and runs *our*
+ * compose. A legacy project was built from a file this repository does not own,
+ * and the only thing that is known to work is that file with the environment it
+ * came with.
+ *
+ * The snapshot's compose copy and its environment *paths* are what it uses — not
+ * the current env file, which by this point holds the candidate's values.
+ *
+ * ## What it deliberately does not do
+ *
+ * It does not `compose down` first. The recovery has already stopped and
+ * reconciled the containers it owns, by name; a `down` on a project directory
+ * that this repository only borrowed would remove networks and volumes the
+ * original file declared and nothing here created.
+ */
+function replaySnapshotCompose(options, envFile) {
+    const snapshot = options.previousSnapshot;
+    const problems = [];
+    if (!snapshot.composeSnapshotPath || !fs.existsSync(snapshot.composeSnapshotPath)) {
+        problems.push(`the previous compose snapshot ${snapshot.composeSnapshotPath ?? '(none)'} is missing`);
+    }
+    if (typeof snapshot.composeSha256 === 'string') {
+        const actual = sha256FileOrUndefined(snapshot.composeSnapshotPath);
+        if (actual !== snapshot.composeSha256) {
+            problems.push(`the previous compose snapshot is not the file that was captured (${actual} vs ${snapshot.composeSha256})`);
+        }
+    }
+    /*
+     * Images are pinned by digest into the environment the snapshot's compose
+     * reads. A tag would resolve to whatever the registry holds now, which is
+     * not what was running.
+     */
+    for (const service of snapshot.services ?? []) {
+        if (!/^sha256:[0-9a-f]{64}$/.test(String(service.configDigest))) {
+            problems.push(`${service.serviceId}: the snapshot records no digest to restore`);
+        }
+    }
+    if (problems.length > 0) {
+        throw new Error(`the previous deployment cannot be replayed: ${problems.join('; ')}`);
+    }
+    /*
+     * The snapshot's own environment, when the compose declared one.
+     *
+     * `envFile` here is the deployment's runtime file; the legacy file paths are
+     * named in `privateEnvSnapshotRef` and the compose reads them itself, so
+     * passing the deployment's file is correct — it supplies the image variables
+     * the snapshot compose expects, and the legacy files supply the rest.
+     */
+    const reference = {
+        ...options,
+        composeFile: snapshot.composeSnapshotPath,
+        projectName: snapshot.composeProject,
+    };
+    composeUp(reference, envFile);
+    console.log(`[stage2] replayed the previous compose ${snapshot.composeSnapshotPath}`);
+}
+
 function composeUpWithImages(options, envFile, images) {
     const original = fs.readFileSync(envFile, 'utf8')
     const replacements = {

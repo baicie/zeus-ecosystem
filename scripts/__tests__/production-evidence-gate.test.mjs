@@ -100,7 +100,14 @@ function reportBody(id, overrides = {}) {
       return {
         schema: 'zeus.ecosystem.fault-matrix/v1',
         verdict: 'PASS',
-        cases: [{ name: 'kill-during-switch', expected: 'RECOVERY_REQUIRED', observed: 'RECOVERY_REQUIRED' }],
+        /*
+         * The shape the fault matrix actually writes: `expected` names the class
+         * of check and `observed` the outcome inside it, so the two are never
+         * equal. `passed` is the report's own verdict, computed from container
+         * state — that is what the predicate reads.
+         */
+        cases: [{ id: 'before-up', expected: 'COMPLETE_RECOVERY', observed: 'ROLLED_BACK', passed: true }],
+        passed: true,
         ...overrides,
       }
     case 'crash-recovery':
@@ -585,7 +592,8 @@ describe('the report a bundle entry points at', () => {
       const fault = evidence.find(entry => entry.id === 'fault-matrix')
       // Rewrite the report, then fix the digest so only the content disagrees.
       const rewritten = writeReport(root, 'fault-matrix.json', reportBody('fault-matrix', {
-        cases: [{ name: 'kill-during-switch', expected: 'RECOVERY_REQUIRED', observed: 'COMMITTED' }],
+        cases: [{ id: 'before-up', expected: 'COMPLETE_RECOVERY', observed: 'COMMITTED', passed: false }],
+        passed: false,
       }))
       fault.sha256 = rewritten.sha256
 

@@ -1,0 +1,96 @@
+# Production AI unit — the compose this repository deploys from.
+#
+# ## Why both services live in one file
+#
+# The workbench's `/ai-host/` proxy targets the host by compose service name.
+# Publishing one without the other is not a partial deployment, it is a broken
+# one: a new host with an old workbench breaks the proxy contract, an old host
+# with a new workbench breaks the token. They are replaced together or not at
+# all, and the unit boundary is this file.
+#
+# ## What is a contract here
+#
+#   * `ai-host` publishes no host port. It is reachable only over the compose
+#     network, and its tenant origins are only valid there.
+#   * `ZEUS_AI_PUBLIC_REPLAY=true` is the security boundary for the published
+#     demo: it makes the host refuse every mutation and serve the seeded stream.
+#     Dropping it from the environment silently reopens writes.
+#   * `ZEUS_AI_WORKSPACE` is a subdirectory of the data volume, not the volume.
+#     Restoring a workspace into the volume root would put the host's database
+#     where the workspace archive expects to be unpacked.
+#   * credentials come from the two files the host already uses — `host.env` and
+#     `workbench.env` — and are never written by a deployment. `env_file` is
+#     read by Docker as KEY=VALUE, so a JSON array value does not have to be
+#     shell-quoted; sourcing it in a script would execute it.
+services:
+  ai-host:
+    image: ${ZEUS_AI_HOST_IMAGE:?ZEUS_AI_HOST_IMAGE must be set to a digest-pinned reference}
+    container_name: ${ZEUS_AI_HOST_CONTAINER:-zeus-ai-host}
+    restart: unless-stopped
+    expose:
+      - '8788'
+    env_file:
+      - ${ZEUS_AI_HOST_ENV_FILE:-/home/ubuntu/zeus-ai/host.env}
+    environment:
+      PORT: '8788'
+      ZEUS_AI_DB: /data/ai-host.sqlite
+      ZEUS_AI_WORKSPACE: /data/workspace
+      ZEUS_AI_MODE: ${ZEUS_AI_MODE:-replay}
+      ZEUS_AI_PUBLIC_REPLAY: ${ZEUS_AI_PUBLIC_REPLAY:-true}
+      ZEUS_AI_TRUST_PROXY: ${ZEUS_AI_TRUST_PROXY:-true}
+      ZEUS_AI_WORKSPACE_ID: ${ZEUS_AI_WORKSPACE_ID:-reference}
+      ZEUS_AI_ORIGINS: ${ZEUS_AI_ORIGINS:-https://ai.moonbyte.top:8443}
+    read_only: true
+    tmpfs:
+      - /tmp
+    volumes:
+      - ${ZEUS_AI_DATA_DIR:-/home/ubuntu/zeus-ai/data}:/data
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 320m
+    cpus: 0.50
+    logging:
+      driver: json-file
+      options: { max-size: '10m', max-file: '3' }
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8788/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  ai-workbench:
+    image: ${ZEUS_AI_WORKBENCH_IMAGE:?ZEUS_AI_WORKBENCH_IMAGE must be set to a digest-pinned reference}
+    container_name: ${ZEUS_AI_WORKBENCH_CONTAINER:-zeus-ai-workbench}
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${ZEUS_AI_WORKBENCH_PORT:-8083}:80'
+    depends_on:
+      - ai-host
+    env_file:
+      - ${ZEUS_AI_WORKBENCH_ENV_FILE:-/home/ubuntu/zeus-ai/workbench.env}
+    environment:
+      ZEUS_BYOK_CONNECT_SRC: ${ZEUS_BYOK_CONNECT_SRC:-}
+    read_only: true
+    tmpfs:
+      - /var/cache/nginx
+      - /var/run
+      - /tmp
+      - /etc/nginx/conf.d
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.50
+    logging:
+      driver: json-file
+      options: { max-size: '10m', max-file: '3' }
+    healthcheck:
+      test: ['CMD', 'wget', '-q', '-O', '/dev/null', 'http://127.0.0.1/healthz']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

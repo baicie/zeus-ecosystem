@@ -1564,12 +1564,23 @@ export function buildCandidate(root, options = {}) {
   )
 
   /* ---- production authorization -------------------------------------- */
+  /*
+   * ## An authorization is a fact about the world, not a constant
+   *
+   * This dimension was the string `BLOCKED` with a sentence explaining why. That
+   * was correct while this repository had no production access and wrong the
+   * moment it had — and a hardcoded verdict is wrong in the direction nobody
+   * notices: it keeps reporting BLOCKED after the blocker is gone, so the one
+   * dimension that gates a release is the one that never changes.
+   *
+   * The evidence is what production actually reports about itself. A deployment
+   * that this engine performed writes `temp/deploy/production/<unit>/adopted.json`
+   * per unit; a unit that is adopted at this candidate's images is authorized
+   * and deployed. Anything else is reported by name, with what is still missing.
+   */
+  const productionReadiness = readProductionReadiness(root, identity)
   dimensions.push(
-    dimension(
-      'production-authorization',
-      'BLOCKED',
-      'this repository has no production access and no authorization to deploy',
-    ),
+    dimension('production-authorization', productionReadiness.verdict, productionReadiness.detail),
   )
 
   return {
@@ -1621,6 +1632,74 @@ export function buildCandidate(root, options = {}) {
      */
     dataCompatibility,
     verdict: overallVerdict(dimensions),
+  }
+}
+
+
+/**
+ * What production says about itself, as far as this tree can see.
+ *
+ * Three answers, and they mean different things:
+ *
+ *   PASS       every deployment unit is running this candidate's images
+ *   INCOMPLETE some units are, or an adoption record exists but is not current
+ *   BLOCKED    no unit has been adopted, so nothing proves access exists
+ *
+ * The record is written by the deployment, not by this reader. A candidate that
+ * could write its own authorization would be a candidate that authorizes
+ * itself.
+ */
+function readProductionReadiness(root, identity) {
+  const directory = join(root, 'temp', 'deploy', 'production')
+  const units = ['playground', 'admin', 'ai']
+
+  const adopted = []
+  const missing = []
+
+  for (const unit of units) {
+    const record = readJson(join(directory, unit, 'adopted.json'))
+    if (!record || record.schema !== 'zeus.ecosystem.production-adoption/v1') {
+      missing.push(unit)
+      continue
+    }
+    /*
+     * The record names the images it deployed. A unit adopted at other images
+     * is not this candidate's, which is a different fact from "not adopted" and
+     * needs a different action — redeploy that unit, rather than obtain access.
+     */
+    const deployed = record.products ?? {}
+    const current = Object.entries(deployed).every(([product, digest]) => identity.images?.[product] === digest)
+    adopted.push({ unit, current, record })
+  }
+
+  if (adopted.length === 0) {
+    return {
+      verdict: 'BLOCKED',
+      detail:
+        'no production unit has been adopted; there is no record that this repository can deploy to production',
+    }
+  }
+
+  if (missing.length > 0) {
+    return {
+      verdict: 'INCOMPLETE',
+      detail: `adopted: ${adopted.map(entry => entry.unit).join(', ')}; not yet adopted: ${missing.join(', ')}`,
+    }
+  }
+
+  const stale = adopted.filter(entry => !entry.current)
+  if (stale.length > 0) {
+    return {
+      verdict: 'INCOMPLETE',
+      detail: `adopted at other images: ${stale.map(entry => entry.unit).join(', ')}; this candidate is not deployed`,
+    }
+  }
+
+  return {
+    verdict: 'PASS',
+    detail: `all three units are running this candidate: ${adopted
+      .map(entry => `${entry.unit} at ${String(entry.record.adoptedAt ?? '').slice(0, 19)}`)
+      .join(', ')}`,
   }
 }
 

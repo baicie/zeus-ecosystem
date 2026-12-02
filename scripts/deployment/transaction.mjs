@@ -2740,7 +2740,27 @@ function replaySnapshotCompose(options, envFile, guard) {
 
     fs.writeFileSync(envFile, withSnapshotImages, { mode: 0o600 })
     try {
-        composeUp({ ...options, composeFile: snapshot.composeSnapshotPath, projectName: snapshot.composeProject }, envFile, guard)
+        /*
+         * ## `composeFiles` has to be cleared, not just overridden
+         *
+         * `composeFileList` reads `options.composeFiles` first and falls back to
+         * `options.composeFile`. The production caller supplies the array — the
+         * unit template plus `compose.legacy-nginx.yml` — so setting
+         * `composeFile` alone left the replay running the *candidate's* file
+         * set. The snapshot's own compose, the one file that declares the host
+         * `nginx.conf` mount, was never read: the previous image came up with
+         * nginx configured for nothing and the container answered no port.
+         *
+         * Measured on 2026-12-02: every rollback brought the container back
+         * with `Mounts: []` while the snapshot on disk had the mount in it, and
+         * the branch log said the replay path was taken. The file it was given
+         * and the file it ran were two different files.
+         */
+        composeUp(
+            { ...options, composeFiles: undefined, composeFile: snapshot.composeSnapshotPath, projectName: snapshot.composeProject },
+            envFile,
+            guard,
+        )
     }
     finally {
         fs.writeFileSync(envFile, original, { mode: 0o600 })

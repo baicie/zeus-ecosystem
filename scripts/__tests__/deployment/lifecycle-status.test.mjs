@@ -9,6 +9,7 @@ import { describe, test } from 'node:test'
 import {
   deploymentToolingVerdict,
   isolationReportProblems,
+  observationProgress,
 } from '../../deployment/lifecycle-status.mjs'
 import {
   REQUIRED_SCENARIOS,
@@ -200,5 +201,40 @@ describe('re-deriving the formal isolation evidence', () => {
     assert.ok(
       isolationReportProblems(ROOT, report).some(problem => problem.includes('compose.yml changed')),
     )
+  })
+})
+
+describe('the observation window is per unit', () => {
+  const observation = {
+    status: 'COMPLETE',
+    minimumHours: 48,
+    startedAt: '2026-12-02T08:04:36Z',
+    units: [
+      { unit: 'playground', startedAt: '2026-12-02T08:04:36Z' },
+      { unit: 'admin', startedAt: '2026-12-02T08:30:40Z' },
+      { unit: 'ai', startedAt: '2026-12-02T09:15:50Z' },
+    ],
+  }
+
+  test('the earliest unit reaching 48h does not complete the period', () => {
+    const progress = observationProgress(observation, Date.parse('2026-12-04T08:04:36Z'))
+    assert.equal(progress.complete, false)
+    assert.ok(progress.elapsedHours < 48)
+    assert.equal(progress.units.find(entry => entry.unit === 'ai').elapsedHours < 47, true)
+  })
+
+  test('the period completes only when the last unit reaches 48h', () => {
+    const progress = observationProgress(observation, Date.parse('2026-12-04T09:15:50Z'))
+    assert.equal(progress.complete, true)
+    assert.equal(progress.elapsedHours >= 48, true)
+  })
+
+  test('a missing unit start is refused rather than guessed', () => {
+    const progress = observationProgress(
+      { ...observation, units: observation.units.slice(0, 2) },
+      Date.parse('2026-12-04T09:15:50Z'),
+    )
+    assert.equal(progress.complete, false)
+    assert.ok(progress.problems.some(problem => problem.includes('ai')))
   })
 })

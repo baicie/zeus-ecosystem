@@ -375,21 +375,73 @@ function production(root) {
   )
 }
 
+/**
+ * The observation window is per unit, not per document.
+ *
+ * The three units did not start at the same minute: using the earliest
+ * container's timestamp for all of them would declare the period over while
+ * the last unit still had an hour to run. Each unit's own `startedAt` is the
+ * only clock that answers "has this unit been observed for 48 hours".
+ */
+export function observationProgress(observation, now = Date.now()) {
+  const minimumHours = Number(observation?.minimumHours ?? 48)
+  const required = minimumHours * HOURS
+  const expected = ['playground', 'admin', 'ai']
+  const starts = (Array.isArray(observation?.units) ? observation.units : [])
+    .map(unit => ({ unit: unit?.unit, startedAt: Date.parse(unit?.startedAt) }))
+    .filter(entry => typeof entry.unit === 'string' && Number.isFinite(entry.startedAt))
+  const missing = expected.filter(unit => !starts.some(entry => entry.unit === unit))
+  if (missing.length > 0) {
+    return {
+      complete: false,
+      minimumHours,
+      elapsedHours: 0,
+      requiredHours: minimumHours,
+      units: [],
+      problems: [`observation has no start time for ${missing.join(', ')}`],
+    }
+  }
+
+  const units = starts.map(entry => ({
+    unit: entry.unit,
+    startedAt: new Date(entry.startedAt).toISOString(),
+    elapsedHours: Math.max(0, now - entry.startedAt) / HOURS,
+  }))
+  const elapsedHours = Math.min(...units.map(entry => entry.elapsedHours))
+  return {
+    complete: observation?.status === 'COMPLETE' && elapsedHours * HOURS >= required,
+    minimumHours,
+    elapsedHours,
+    requiredHours: minimumHours,
+    units,
+    problems: [],
+  }
+}
+
 function observationStatus() {
   const observation = readJson('temp/deploy/production/observation.json')
   if (!observation) return status('OBSERVATION_COMPLETE', 'INCOMPLETE', 'no production observation')
-  const start = Date.parse(observation.startedAt)
-  const elapsed = Date.now() - start
-  const required = Number(observation.minimumHours ?? 48) * HOURS
-  if (observation.status === 'COMPLETE' && elapsed >= required) {
-    return status('OBSERVATION_COMPLETE', 'PASS', `${(elapsed / HOURS).toFixed(1)}h observed`, [
+  const progress = observationProgress(observation)
+  if (progress.problems.length > 0) {
+    return status('OBSERVATION_COMPLETE', 'INCOMPLETE', progress.problems.join('; '), [
       'temp/deploy/production/observation.json',
     ])
+  }
+  const perUnit = progress.units
+    .map(entry => `${entry.unit} ${entry.elapsedHours.toFixed(1)}h`)
+    .join(', ')
+  if (progress.complete) {
+    return status(
+      'OBSERVATION_COMPLETE',
+      'PASS',
+      `${progress.elapsedHours.toFixed(1)}h observed for all units (${perUnit})`,
+      ['temp/deploy/production/observation.json'],
+    )
   }
   return status(
     'OBSERVATION_COMPLETE',
     'IN_PROGRESS',
-    `${(elapsed / HOURS).toFixed(1)}h of ${observation.minimumHours ?? 48}h observed`,
+    `${progress.elapsedHours.toFixed(1)}h of ${progress.minimumHours}h observed for all units (${perUnit})`,
     ['temp/deploy/production/observation.json'],
   )
 }

@@ -120,8 +120,15 @@ function main() {
   }
   fs.writeFileSync(STATE, `${JSON.stringify(document, null, 2)}\n`)
 
-  const hours = (Date.now() - Date.parse(document.startedAt)) / 3_600_000
-  console.log(`sample ${document.samples.length} at ${sample.at} — ${hours.toFixed(1)}h of ${document.minimumHours}h`)
+  const elapsed = document.units.map(unit => ({
+    unit: unit.unit,
+    hours: Math.max(0, Date.now() - Date.parse(unit.startedAt)) / 3_600_000,
+  }))
+  const hours = Math.min(...elapsed.map(entry => entry.hours))
+  console.log(
+    `sample ${document.samples.length} at ${sample.at} — ${hours.toFixed(1)}h of ${document.minimumHours}h for all units`,
+  )
+  for (const entry of elapsed) console.log(`  ${entry.unit.padEnd(11)} ${entry.hours.toFixed(1)}h`)
   for (const [unit, code] of Object.entries(sample.endpoints)) console.log(`  ${unit.padEnd(11)} ${code}`)
   console.log(`  admin db    ${sample.adminIntegrity}`)
   if (sample.anomalies.length > 0) {

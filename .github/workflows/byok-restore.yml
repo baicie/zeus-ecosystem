@@ -1,0 +1,73 @@
+# CURRENT_VERSION_RESTORE on an independent Linux AMD64 host.
+#
+# The local macOS arm64 run proves the restore mechanism but cannot qualify E3:
+# E3 asks for a Linux AMD64 host and Docker engine. This job runs the same
+# script on a GitHub-hosted ubuntu-24.04 runner, which is independent of the
+# production host and is exactly that platform.
+#
+# It is manual-only. It pulls the recorded production digest and starts an
+# isolated compose project; it never touches the production host or registry.
+name: BYOK Restore E3
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: byok-restore-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+
+jobs:
+  restore:
+    name: CURRENT_VERSION_RESTORE / linux-amd64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.4
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Record the platform
+        run: |
+          {
+            echo "### Restore environment"
+            echo
+            echo '| key | value |'
+            echo '| --- | --- |'
+            echo "| host | $(uname -s)/$(uname -m) |"
+            echo "| docker | $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') |"
+            echo "| compose | $(docker compose version --short) |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: CURRENT_VERSION_RESTORE
+        run: node scripts/deployment/restore-byok-baseline.mjs
+
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: byok-restore-e3
+          path: |
+            temp/deploy/production/ai/restore.json
+            temp/deploy/production/ai/browser-persistence-*.json
+          if-no-files-found: warn

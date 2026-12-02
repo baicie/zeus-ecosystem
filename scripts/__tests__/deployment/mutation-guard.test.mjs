@@ -209,6 +209,70 @@ describe('authorizeMutation', () => {
   })
 })
 
+describe('a container this deployment renamed', () => {
+  /*
+   * ## The 2026-12-02 outage, as one assertion
+   *
+   * A Playground deployment renamed `zeus-playground` to
+   * `zeus-playground-r44-rollback-<stamp>` to preserve it, started the new
+   * container, failed acceptance, and rolled back. The rollback tried to remove
+   * the renamed container and was refused — "is not one of this deployment's
+   * containers" — because the removal carried no service key and the long name
+   * is not in `scope.containerNames`.
+   *
+   * The refusal was correct by the rule it applied and fatal by its effect: the
+   * deployment could not put back the container it had moved aside, the new one
+   * had already been removed, and production served nothing until the original
+   * compose file was applied by hand.
+   *
+   * A renamed container is identified by the id the rename recorded. That is
+   * the fact the rollback has and the name check does not.
+   */
+  const renamed = 'zeus-playground-r44-rollback-2026-12-02T06-11-53-160Z'
+  const recordedId = '9ae0f0d804a92f21e9cfdf4bc765cf96a143a0fea983389fe63506b72c55a908'
+
+  test('is refused without the facts that identify it', () => {
+    const verdict = authorizeMutation(
+      playgroundScope,
+      { operation: 'remove', containerName: renamed },
+      { containerId: recordedId, composeProject: 'zeus-playground' },
+    )
+    assert.equal(verdict.decision, DECISIONS.REFUSED)
+  })
+
+  test('is authorized by its service key and the recorded id', () => {
+    const verdict = authorizeMutation(
+      playgroundScope,
+      { operation: 'remove', serviceKey: 'playground', containerName: renamed, expectedContainerId: recordedId },
+      { containerId: recordedId, composeProject: 'zeus-playground' },
+    )
+    assert.equal(verdict.decision, DECISIONS.AUTHORIZED)
+  })
+
+  test('a different container under that name is still refused', () => {
+    /*
+     * The name survived the rename; a hand-recreated container did not. Passing
+     * the id must not turn the name into the authority — this is the check that
+     * keeps a recovery from removing somebody's replacement.
+     */
+    const verdict = authorizeMutation(
+      playgroundScope,
+      { operation: 'remove', serviceKey: 'playground', containerName: renamed, expectedContainerId: recordedId },
+      { containerId: 'a-replacement-container-id', composeProject: 'zeus-playground' },
+    )
+    assert.equal(verdict.decision, DECISIONS.REFUSED)
+  })
+
+  test('another unit\'s renamed container is still refused', () => {
+    const verdict = authorizeMutation(
+      playgroundScope,
+      { operation: 'remove', serviceKey: 'admin', containerName: 'zeus-admin-r44-rollback-2026', expectedContainerId: 'abc' },
+      { containerId: 'abc', composeProject: 'zeus-admin' },
+    )
+    assert.equal(verdict.decision, DECISIONS.REFUSED)
+  })
+})
+
 describe('mutate', () => {
   test('an authorized operation runs once and is audited twice', () => {
     const audit = []

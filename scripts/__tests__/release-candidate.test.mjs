@@ -10,6 +10,7 @@ import {
   isRealPlaygroundCrossVersion,
   newestPassingForUnit,
   overallVerdict,
+  productionDeliveryProblems,
   rehearsalFamily,
   rehearsalImages,
   rehearsalUnit,
@@ -48,6 +49,47 @@ test('an empty dimension list is not READY', () => {
    * "ready".
    */
   assert.equal(overallVerdict([]), 'INCOMPLETE')
+})
+
+test('a local registry rehearsal is not production delivery', () => {
+  const primary = { host: 'ccr.example.com', namespace: 'zeus123' }
+  const digest = `sha256:${'a'.repeat(64)}`
+  const record = {
+    schema: 'zeus.ecosystem.image-delivery/v1',
+    conclusion: 'PUSHED',
+    registries: { primary: { configured: true, host: primary.host, namespace: primary.namespace } },
+    products: [
+      {
+        product: 'playground',
+        reference: `${primary.host}/${primary.namespace}/playground`,
+        manifestDigest: digest,
+        status: 'PUSHED',
+      },
+    ],
+  }
+
+  assert.deepEqual(productionDeliveryProblems(record, primary), [])
+
+  const loopback = { host: '127.0.0.1:5000', namespace: 'zeus-test' }
+  assert.match(productionDeliveryProblems(record, loopback)[0], /loopback/)
+
+  assert.match(
+    productionDeliveryProblems(
+      { ...record, registries: { primary: { configured: true, host: loopback.host, namespace: loopback.namespace } } },
+      primary,
+    )[0],
+    /targets 127\.0\.0\.1:5000\/zeus-test/,
+  )
+
+  assert.match(
+    productionDeliveryProblems(
+      { ...record, products: [{ ...record.products[0], reference: `${loopback.host}/${loopback.namespace}/playground` }] },
+      primary,
+    )[0],
+    /not the production primary/,
+  )
+
+  assert.match(productionDeliveryProblems(record, null)[0], /no production primary/)
 })
 
 test('reads both spellings of a rehearsal image set', () => {

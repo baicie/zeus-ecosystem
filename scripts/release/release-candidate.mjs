@@ -55,9 +55,76 @@ import { join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { approvalApplies, readApproval } from './design-approval.mjs'
+import { primaryConfig } from './registry-config.mjs'
 import { readAcceptance, validateAcceptance } from './visual-acceptance.mjs'
 
 const FULL_SHA = /^[0-9a-f]{40}$/
+
+/**
+ * Whether a configured registry host can only be a local rehearsal.
+ *
+ * A loopback registry is a real registry and a useful release rehearsal, but it
+ * is not where a deployment pulls from. Letting its `PUSHED` report satisfy the
+ * product candidate's `image-delivery` dimension is how an isolated test run
+ * becomes a green delivery claim without any production address involved.
+ */
+function isLoopbackRegistryHost(host) {
+  const bare = String(host ?? '').replace(/^https?:\/\//, '').replace(/\/.*$/, '').replace(/:\d+$/, '')
+  return (
+    bare === 'localhost' ||
+    bare === 'host.docker.internal' ||
+    bare === '0.0.0.0' ||
+    bare === '::1' ||
+    /^127\./.test(bare)
+  )
+}
+
+/**
+ * Why a publish report cannot speak for production delivery.
+ *
+ * The report is written by `publish-images.mjs`, whose target is whatever the
+ * environment names. The candidate must compare that target with the configured
+ * production primary, not just ask whether some registry accepted a push.
+ */
+export function productionDeliveryProblems(record, primary = primaryConfig()) {
+  if (!primary || primary.invalid) {
+    return [
+      'no production primary registry is configured (ZEUS_PRIMARY_REGISTRY_HOST / ZEUS_PRIMARY_NAMESPACE)',
+    ]
+  }
+  if (isLoopbackRegistryHost(primary.host)) {
+    return [`the configured primary registry ${primary.host} is loopback, not a production delivery target`]
+  }
+  if (record?.schema !== 'zeus.ecosystem.image-delivery/v1') {
+    return ['no image-delivery report']
+  }
+  if (record.conclusion !== 'PUSHED') {
+    return [`the image-delivery report conclusion is ${JSON.stringify(record.conclusion)}`]
+  }
+
+  const named = record.registries?.primary
+  if (!named?.configured) {
+    return ['the image-delivery report does not name a configured primary registry']
+  }
+  if (named.host !== primary.host || named.namespace !== primary.namespace) {
+    return [
+      `the report targets ${String(named.host)}/${String(named.namespace)}, ` +
+        `the production primary is ${primary.host}/${primary.namespace}`,
+    ]
+  }
+
+  const prefix = `${primary.host}/${primary.namespace}/`
+  for (const entry of record.products ?? []) {
+    if (typeof entry?.reference !== 'string' || !entry.reference.startsWith(prefix)) {
+      return [
+        `${String(entry?.product)} is recorded against ${String(entry?.reference)}, ` +
+          `not the production primary ${prefix}<product>`,
+      ]
+    }
+  }
+
+  return []
+}
 
 /** The dimensions a candidate is judged on, in the order a reader needs them. */
 export const DIMENSIONS = [
@@ -1380,9 +1447,15 @@ export function buildCandidate(root, options = {}) {
    * delivery, and the reader looking at the one that does not record it.
    */
   const publishRecord = readJson(join(root, 'temp', 'release', 'image-delivery.json'))
+  const primary = primaryConfig()
+  const publishProblems = publishRecord ? productionDeliveryProblems(publishRecord, primary) : []
+  const productionPrefix =
+    primary && !primary.invalid && !isLoopbackRegistryHost(primary.host)
+      ? `${primary.host}/${primary.namespace}/`
+      : undefined
 
   const published =
-    publishRecord?.schema === 'zeus.ecosystem.image-delivery/v1' && publishRecord.conclusion === 'PUSHED'
+    publishRecord && publishProblems.length === 0
       ? (publishRecord.products ?? []).filter(
           entry =>
             (entry.status === 'PUSHED' || entry.status === 'REUSED') &&
@@ -1390,29 +1463,54 @@ export function buildCandidate(root, options = {}) {
         )
       : []
 
-  const pushed = delivery.filter(record => typeof record.imageDigest === 'string' && record.imageDigest)
+  /*
+   * A build that pushed its own image is delivery evidence too, but only when
+   * the record names the production primary. A digest with no address cannot
+   * tell a production push from a local rehearsal.
+   */
+  const pushed = delivery.filter(
+    record =>
+      typeof record.imageDigest === 'string' &&
+      /^sha256:[0-9a-f]{64}$/.test(record.imageDigest) &&
+      typeof record.imageReference === 'string' &&
+      productionPrefix !== undefined &&
+      record.imageReference.startsWith(productionPrefix),
+  )
 
   const publishedProducts = new Set(published.map(entry => entry.product))
 
-  dimensions.push(
+  const allPublished =
     published.length > 0 && expectedProducts.every(product => publishedProducts.has(product))
+  const allPushed =
+    pushed.length === expectedProducts.length && expectedProducts.length > 0
+
+  const deliveryDetail = publishProblems.length > 0
+    ? `no production delivery: ${publishProblems[0]}`
+    : !publishRecord
+      ? productionPrefix
+        ? `no published image-delivery report; ${pushed.length}/${expectedProducts.length} build record(s) name the production primary`
+        : productionDeliveryProblems(undefined, primary)[0]
+      : `${published.length}/${expectedProducts.length} image(s) published to ${primary.host}/${primary.namespace}`
+
+  dimensions.push(
+    allPublished
       ? dimension(
           'image-delivery',
           'PASS',
           `${published.length} image(s) published to ${published[0].reference ?? 'a registry'}`,
           published.map(entry => `${entry.product}@${String(entry.manifestDigest).slice(0, 19)}…`),
         )
-      : pushed.length === expectedProducts.length && expectedProducts.length > 0
+      : allPushed
         ? dimension(
             'image-delivery',
             'PASS',
-            `${pushed.length} image(s) have registry digests`,
+            `${pushed.length} image(s) have production registry digests`,
             pushed.map(record => `${record.product}@${record.imageDigest.slice(0, 19)}…`),
           )
         : dimension(
             'image-delivery',
             'INCOMPLETE',
-            `${published.length || pushed.length}/${expectedProducts.length} image(s) pushed; a local image ID is not a digest`,
+            deliveryDetail,
           ),
   )
 

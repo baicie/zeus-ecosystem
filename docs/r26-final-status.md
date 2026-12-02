@@ -9,14 +9,16 @@
 
 ## 1. 三仓基线
 
-| 仓库 | HEAD | CI |
+| 仓库 | 工程 HEAD | CI |
 | --- | --- | --- |
 | `zeus` | `836171b8cd1e11d6c418353d25fbe1ba1a3761ed` | 4/4 workflow success（CI、Docs、Compiler Native Matrix、Release Canary） |
 | `zeus-ui` | `b84eca3eadf53f7272b13004988e7307256a9e02` | CI、docs、Zeus Canary Compatibility 均 success |
-| `zeus-ecosystem` | `050e3458666cff682b126054952b0c743613e0a0` | 5/5 push workflow success（Repository policy、AI Apps、App images、Published consumer、Published Core consumer smoke） |
+| `zeus-ecosystem` | `050e3458666cff682b126054952b0c743613e0a0`（工具链） | 5/5 push workflow success（Repository policy、AI Apps、App images、Published consumer、Published Core consumer smoke） |
 
 `zeus-ecosystem` 的 `da7ddbc` 修复发布 REUSE 判定，`050e345` 修复发布门禁的
-生产 registry 身份判定；两者都不改变任何产品构建输入。
+生产 registry 身份判定；两者都不改变任何产品构建输入。本状态文档由后续
+docs-only 提交发布，因此 `git rev-parse HEAD` 会指向该文档提交，而隔离与
+生命周期证据的 tooling 仍是 `050e345`。
 
 ## 2. 生产与 Journal（A）
 

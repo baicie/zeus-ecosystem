@@ -60,7 +60,7 @@ import { providerStore } from './byok/profiles'
 import { mountProviderPanel } from './byok/provider-panel'
 import { createComposerDock } from './composer-dock'
 import { createCopy, refreshOnLanguageChange } from './copy'
-import { createDeferredDemoHost, isDemoBuild } from './demo-host'
+import { createDeferredDemoHost, createUnavailableHost, isDemoBuild } from './demo-host'
 import { highlightCodeBlocks } from './highlight'
 import {
   applyInitialLanguage,
@@ -113,19 +113,21 @@ const hostBaseUrl = configuredHost ?? `${location.origin}/ai-host`
 /*
  * ## A build without the Host mode must not build a Host adapter
  *
- * `createSseHostAdapter` is lazy about its requests but the session subscribes
+ * `createSseHostAdapter` is lazy about its requests, but the session subscribes
  * on construction, and the subscription is a real `GET /ai-host/health` plus an
  * event stream. In a build where `hostModeAvailable` is false there is no
  * `/ai-host/` to answer: nginx returns 404 for it on purpose, and the browser
- * reports two failed responses on a workbench whose BYOK path is working.
+ * reports failed responses on a workbench whose BYOK path is working.
  *
- * The deferred adapter is the same one the Pages demo uses: it resolves
- * nothing until a mode asks for it, so a build that never offers the Host
- * never touches the path.
+ * The demo host is not a substitute either — it fetches the recording file,
+ * which production does not ship. `createUnavailableHost` answers nothing and
+ * leaves the network alone.
  */
-const host = isDemoBuild || !hostModeAvailable
+const host = isDemoBuild
   ? createDeferredDemoHost()
-  : createSseHostAdapter({ baseUrl: hostBaseUrl })
+  : hostModeAvailable
+    ? createSseHostAdapter({ baseUrl: hostBaseUrl })
+    : createUnavailableHost()
 let readOnly = false
 const session = createAiSession({
   host,

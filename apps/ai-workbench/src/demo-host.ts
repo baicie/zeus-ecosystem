@@ -145,3 +145,39 @@ export function createDeferredDemoHost(): AiHostAdapter {
     },
   }
 }
+
+/**
+ * A host that answers nothing and touches no network.
+ *
+ * A build with `__ZEUS_AI_HOST_MODE__` false has no Host: the unit no longer
+ * deploys one, nginx answers 404 for `/ai-host/`, and BYOK is the only upstream.
+ * The session is constructed at module scope and subscribes on construction, so
+ * an adapter that does the real work issues `GET /ai-host/health` and an event
+ * stream before the shell paints — two failed responses on a workbench that is
+ * working, which is what the acceptance refused.
+ *
+ * The deferred demo host was the wrong substitute: it fetches
+ * `ai-demo-recording.json`, which production does not ship.
+ *
+ * `subscribe` yields nothing and completes. A caller that reaches it has chosen
+ * a mode this build does not offer, and an empty stream says that plainly
+ * instead of pretending to load.
+ */
+export function createUnavailableHost(): AiHostAdapter {
+  return {
+    async execute(): Promise<CommandAck> {
+      throw new Error('this build runs no Host; the reader provides the provider')
+    },
+    subscribe(): AsyncIterable<AnyDomainEvent> {
+      return (async function* () {
+        /* No stream: there is no Host to stream from. */
+      })()
+    },
+    async getSnapshot(): Promise<HostSnapshotPayload> {
+      throw new Error('this build runs no Host; there is no snapshot to read')
+    },
+    async loadAsset(): Promise<AssetContent> {
+      throw new Error('this build runs no Host; there are no assets to load')
+    },
+  }
+}

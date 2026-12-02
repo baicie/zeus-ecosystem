@@ -5,7 +5,10 @@
 and the operator's manual rebuild; the Admin and AI endpoints returned 502 for
 that window
 **Severity** production outage, two of three public products
-**Status** service restored · data integrity `DATA_LOSS_UNKNOWN` · defects fixed
+**Status** service restored · data integrity `DATA_LOSS_UNKNOWN` · defects **partly**
+fixed — see [`2026-12-02-playground-adoption-attempts.md`](./2026-12-02-playground-adoption-attempts.md),
+which found two of the fixes incomplete: the rollback could not remove a
+container it had renamed, and the snapshot replay restarted the candidate
 · **production adoption not started**
 
 ---

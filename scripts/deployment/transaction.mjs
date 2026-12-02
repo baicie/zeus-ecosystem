@@ -1089,7 +1089,7 @@ const PLAN_PRODUCT_TO_CONTAINER = {
     'ai-host': 'aiHost',
     'ai-workbench': 'workbench',
 };
-function assertPlanIsCurrent(options, layout, previous) {
+export function assertPlanIsCurrent(options, layout, previous) {
     const expected = options.expectedCurrentImages;
     if (!expected) {
         /*
@@ -1172,7 +1172,29 @@ function assertPlanIsCurrent(options, layout, previous) {
             }
             continue;
         }
-        if (actual !== plannedImage) {
+        /*
+         * ## A string plan entry names a reference; the container names its image
+         *
+         * `--previous <product>=<repository>@<digest>` stores the whole
+         * reference, and a container reports `.Image`, which is a bare digest.
+         * Comparing the two directly never matches, so a plan approved against
+         * exactly the image the host is running was reported as
+         *
+         *     plan expects …zeus-playground@sha256:0d573df6…
+         *     container … runs    sha256:0d573df6…
+         *
+         * — the same digest on both lines, as a mismatch. The operator's only
+         * reading of that message is that the host moved, which it had not.
+         *
+         * The digest is what names immutable content; the repository names where
+         * it came from. Comparing digests keeps the check exactly as strict —
+         * a different build still differs — and stops it refusing a correct
+         * host for a reason that belongs to the string form.
+         */
+        const plannedDigest = typeof plannedImage === 'string' && plannedImage.includes('@sha256:')
+            ? plannedImage.slice(plannedImage.lastIndexOf('@') + 1)
+            : plannedImage
+        if (actual !== plannedDigest) {
             drift.push(
                 `${product}: plan expects ${plannedImage}, container ${layout.containers[key]} runs ${actual ?? 'nothing'}`,
             );

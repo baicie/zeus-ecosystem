@@ -37,6 +37,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { after, before, describe, it } from 'node:test'
 
 import { buildDeploymentScope } from '../../deployment/deployment-scope.mjs'
@@ -44,8 +45,8 @@ import { readTopology } from '../../deployment/production-topology.mjs'
 import { rollbackDeployment } from '../../deployment/transaction.mjs'
 
 const IMAGE = 'zeus-playground:local'
-const PROJECT = 'zeus-rollback-survivor'
-const LAYOUT_NAME = 'zeus-rollback-survivor-playground'
+const RUN = `${process.pid}-${randomBytes(4).toString('hex')}`
+const LAYOUT_NAME = `zeus-rollback-survivor-${RUN}-playground`
 const PRESERVED = `${LAYOUT_NAME}-r44-rollback-test`
 
 const dockerReady = spawnSync('docker', ['image', 'inspect', IMAGE], { encoding: 'utf8' }).status === 0

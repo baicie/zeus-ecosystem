@@ -23,7 +23,8 @@
  */
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 
@@ -43,6 +44,14 @@ const BASELINE = path.join(ROOT, 'infra/deployment/production/ai/byok-baseline.j
  */
 function persistencePhase(port, profile, phase, gatewayPort) {
   const out = path.join(ROOT, 'temp/deploy/production/ai')
+  const outFile = path.join(out, `browser-persistence-${phase}.json`)
+  /*
+   * Remove the previous run's file first. Without this, a child that crashes
+   * before writing anything would still be read as `ran: true` from stale
+   * evidence — and a stale `read` file would make the restore look passing.
+   */
+  rmSync(outFile, { force: true })
+  mkdirSync(out, { recursive: true })
   /*
    * `tsx` is a dependency of the workbench app, not of this repository root:
    * the child needs the loader from where it is actually installed, which is
@@ -78,7 +87,7 @@ function persistencePhase(port, profile, phase, gatewayPort) {
   const output = `${child.stdout ?? ''}${child.stderr ?? ''}`
   let written
   try {
-    written = JSON.parse(readFileSync(path.join(out, `browser-persistence-${phase}.json`), 'utf8'))
+    written = JSON.parse(readFileSync(outFile, 'utf8'))
   } catch {
     written = undefined
   }
@@ -108,218 +117,372 @@ function trySh(command, args) {
   }
 }
 
+/**
+ * The host and Docker engine this run actually used.
+ *
+ * `linuxAmd64Qualified` is about the *host*, not about what Docker Desktop
+ * emulates. A macOS x64 machine also runs a Linux Docker VM with an x86_64
+ * engine, but that is not the independent Linux AMD64 environment E3 asks
+ * for. Both the host and the engine therefore have to say linux/x64.
+ */
+function environmentOf() {
+  const docker = JSON.parse(sh('docker', ['info', '--format', '{{json .}}']))
+  const host = {
+    platform: process.platform,
+    arch: process.arch,
+    kernel: os.release(),
+  }
+  const engine = {
+    platform: String(docker.OSType ?? 'unknown'),
+    arch: String(docker.Architecture ?? 'unknown'),
+    kernel: String(docker.KernelVersion ?? 'unknown'),
+  }
+  const x64 = ['x64', 'amd64', 'x86_64']
+  return {
+    environment: { ...host, docker: engine },
+    linuxAmd64Qualified:
+      host.platform === 'linux' &&
+      x64.includes(host.arch.toLowerCase()) &&
+      engine.platform.toLowerCase() === 'linux' &&
+      x64.includes(engine.arch.toLowerCase()),
+  }
+}
+
 async function main() {
   const baseline = JSON.parse(readFileSync(BASELINE, 'utf8'))
   const reference = baseline.image.registryReference
-  const tag = 'byok-restore'
-  const container = 'zeus-byok-restore'
-  const compose = path.join(ROOT, 'infra/deployment/production/ai/compose.yml')
+  const composeFile = path.join(ROOT, 'infra/deployment/production/ai/compose.yml')
+  const reportDir = path.join(ROOT, 'temp/deploy/production/ai')
+  mkdirSync(reportDir, { recursive: true })
+  const projectName = `zeus-byok-restore-${process.pid}`
+  const containerName = projectName
+  const port = Number(process.env.ZEUS_BYOK_RESTORE_PORT ?? 18193)
+  const gatewayPort = Number(process.env.ZEUS_BYOK_RESTORE_GATEWAY_PORT ?? 19599)
+  const scratch = mkdtempSync(path.join(tmpdir(), 'byok-restore-'))
+  const profile = mkdtempSync(path.join(tmpdir(), 'byok-persistence-'))
+  const freshProfile = mkdtempSync(path.join(tmpdir(), 'byok-fresh-'))
+  const composeSha256 = `sha256:${createHash('sha256')
+    .update(readFileSync(composeFile))
+    .digest('hex')}`
+  const composeEnvironment = {
+    DOCKER_DEFAULT_PLATFORM: baseline.image.platform,
+    ZEUS_AI_WORKBENCH_IMAGE: reference,
+    ZEUS_AI_WORKBENCH_CONTAINER: containerName,
+    ZEUS_AI_WORKBENCH_PORT: String(port),
+    ZEUS_AI_WORKBENCH_ENV_FILE: '/dev/null',
+    ZEUS_BYOK_CONNECT_SRC: `http://127.0.0.1:${gatewayPort}`,
+  }
+  const compose = args =>
+    sh('docker', ['compose', '--project-name', projectName, '-f', composeFile, ...args], {
+      cwd: scratch,
+      env: { ...process.env, ...composeEnvironment },
+    })
+  const down = () => {
+    try {
+      compose(['down', '--remove-orphans'])
+    } catch {
+      // A project that never came up has nothing to remove.
+    }
+  }
+  const up = () => compose(['up', '-d', '--wait', '--wait-timeout', '120'])
+
+  const broken = []
+  const persistenceResults = {}
+  const containerImages = {}
+  let runtime = {
+    environment: {
+      platform: process.platform,
+      arch: process.arch,
+      kernel: os.release(),
+      docker: { platform: 'unknown', arch: 'unknown', kernel: 'unknown', version: 'unknown' },
+    },
+    linuxAmd64Qualified: false,
+  }
+  let imageId = null
+  let imageIdentity = null
+  let firstContainerId = null
+  let secondContainerId = null
+  let firstDigest = null
+  let secondDigest = null
 
   console.log(`baseline:  ${reference}`)
   console.log(`platform:  ${baseline.image.platform}`)
 
-  /*
-   * The digest must still be pullable. A baseline whose image the registry has
-   * dropped is a record of something that cannot be restored — which is the
-   * failure this whole task exists to prevent, so it is checked first.
-   *
-   * `--platform` is not optional. Without it `docker pull` asks for the host's
-   * platform, and a single-platform `linux/amd64` image answers
-   * `no matching manifest for linux/arm64/v8` — which the first version then
-   * reported as "the baseline is not restorable", about an image that pulls
-   * fine when the platform is named.
-   */
-  trySh('docker', ['rm', '-f', container])
-  const pulled = trySh('docker', ['pull', '--platform', baseline.image.platform, reference])
-  if (pulled === undefined) {
-    const why = trySh('docker', ['image', 'inspect', reference, '--format', '{{.Id}}'])
-    console.error(
-      `FAIL: ${reference} cannot be pulled for ${baseline.image.platform}; the baseline is not restorable` +
-        (why ? '' : ' (and it is not present locally either)'),
+  const assertRunningImage = (containerId, label) => {
+    const actual = sh('docker', ['inspect', containerId, '--format', '{{.Image}}'])
+    containerImages[label] = actual
+    if (imageId === null || actual !== imageId) {
+      broken.push(`${label} container runs ${actual}, expected image ${imageId ?? '(unknown)'}`)
+    }
+  }
+
+  try {
+    try {
+      runtime = environmentOf()
+    } catch (error) {
+      broken.push(`docker info failed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    console.log(
+      `host:      ${runtime.environment.platform}/${runtime.environment.arch} ` +
+        `docker=${runtime.environment.docker.platform}/${runtime.environment.docker.arch}`,
     )
-    process.exitCode = 1
-    return
-  }
-  console.log('pull:      ok')
+    console.log(
+      `qualified: ${runtime.linuxAmd64Qualified ? 'linux/amd64' : 'no — E3 can only be QUALIFIED on linux/amd64'}`,
+    )
 
-  const imageId = sh('docker', ['image', 'inspect', reference, '--format', '{{.Id}}'])
-  if (!imageId.includes(baseline.image.configDigest.replace('sha256:', ''))) {
-    console.error(`FAIL: the pulled image is ${imageId}, the baseline records ${baseline.image.configDigest}`)
-    process.exitCode = 1
-    return
-  }
-  console.log('identity:  matches the baseline')
-
-  /*
-   * Start it the way the compose does, minus the things a restore rehearsal
-   * must not borrow: no production port, no production data directory, no
-   * production secrets.
-   *
-   * ## The platform is the baseline's, not the machine's
-   *
-   * The recorded image is `linux/amd64` and this rehearsal may run on an arm64
-   * host. Without `--platform`, `docker run` either refuses with "no matching
-   * manifest" or — worse, when the image was pulled under emulation — starts an
-   * image the daemon selected rather than the one the baseline names. Naming it
-   * is what makes the run about the recorded bytes.
-   */
-  const port = 18193
-  /*
-   * The fixture gateway's port, decided here because the container's CSP has to
-   * name it before the gateway exists.
-   *
-   * `ZEUS_BYOK_CONNECT_SRC` is rendered into the nginx config at container
-   * start, so a gateway on an ephemeral port would always be blocked — the
-   * page would say "the operator must add it to connect-src", which is correct
-   * behaviour and useless as a check. The rehearsal picks one port and both
-   * sides use it.
-   */
-  const gatewayPort = 19599
-  const scratch = mkdtempSync(path.join(tmpdir(), 'byok-restore-'))
-
-  const run = () =>
-    sh('docker', [
-      'run', '-d', '--name', container,
-      '--platform', baseline.image.platform,
-      '-p', `127.0.0.1:${port}:80`,
-      '--read-only',
-      '--tmpfs', '/var/cache/nginx',
-      '--tmpfs', '/var/run',
-      '--tmpfs', '/tmp',
-      '--tmpfs', '/etc/nginx/conf.d',
-      '-e', `ZEUS_BYOK_CONNECT_SRC=http://127.0.0.1:${gatewayPort}`,
-      reference,
-    ])
-
-  const pause = ms => new Promise(resolve => setTimeout(resolve, ms))
-  const waitHealthy = async () => {
-    for (let attempt = 0; attempt < 30; attempt += 1) {
-      const health = trySh('docker', ['inspect', container, '--format', '{{.State.Health.Status}}'])
-      if (health === 'healthy') return true
-      await pause(2000)
-    }
-    return false
-  }
-
-  run()
-  if (!(await waitHealthy())) {
-    console.error('FAIL: the baseline image did not become healthy')
-    console.error(trySh('docker', ['logs', container]) ?? '')
-    trySh('docker', ['rm', '-f', container])
-    process.exitCode = 1
-    return
-  }
-  console.log('start:     healthy')
-
-  const firstHtml = sh('curl', ['-s', '--max-time', '8', `http://127.0.0.1:${port}/`])
-  const firstDigest = `sha256:${createHash('sha256').update(firstHtml).digest('hex')}`
-  console.log(`served:    ${firstDigest.slice(0, 19)}… (${firstHtml.length} bytes)`)
-
-  const broken = []
-  /*
-   * What "the page loaded" means for this product.
-   *
-   * The first version asserted `wb-shell`, the demo build's mount point. The
-   * production BYOK unit mounts into `<div id="app">` and loads
-   * `/assets/index-*.js`, so that assertion failed against a page that had
-   * rendered correctly — a check written for a different build.
-   */
-  if (!/<div id="app">/.test(firstHtml)) broken.push('the shell mount point did not render')
-  if (!/\/assets\/index-[^"]+\.js/.test(firstHtml)) broken.push('the entry script was not referenced')
-  if (/ai-host/.test(firstHtml)) broken.push('the page still references /ai-host/')
-
-  /*
-   * ## The write half, on the first container
-   *
-   * A real browser opens the page, creates a vault, saves a provider and sends
-   * one message through a fixture gateway. What it leaves behind is the thing a
-   * restore must preserve: IndexedDB keyed by this origin.
-   */
-  const profile = mkdtempSync(path.join(tmpdir(), 'byok-persistence-'))
-  const persistenceResults = {}
-  if (broken.length === 0) {
-    persistenceResults.write = persistencePhase(port, profile, 'write', gatewayPort)
-    if (persistenceResults.write.ran && !persistenceResults.write.passed) {
-      broken.push(...(persistenceResults.write.problems ?? ['the page could not be set up']))
-    }
-  }
-
-  /*
-   * Destroy and recreate from the same digest.
-   *
-   * ## Comparing the two responses proves less than it looks
-   *
-   * The container is stateless: the same image serves the same bytes, so two
-   * identical responses are the *expected* result whether or not a restore
-   * works. What this check can catch is a bad image, not a bad restore.
-   *
-   * The restore property itself lives in the browser, and the `read` phase
-   * below is what measures it: the same profile, after the container was
-   * replaced, still has the vault and the thread.
-   */
-  sh('docker', ['rm', '-f', container])
-  console.log('destroyed')
-  run()
-  if (!(await waitHealthy())) {
-    console.error('FAIL: recreate did not become healthy')
-    trySh('docker', ['rm', '-f', container])
-    process.exitCode = 1
-    return
-  }
-  const secondHtml = sh('curl', ['-s', '--max-time', '8', `http://127.0.0.1:${port}/`])
-  const secondDigest = `sha256:${createHash('sha256').update(secondHtml).digest('hex')}`
-  console.log(`recreated: healthy, ${secondDigest.slice(0, 19)}…`)
-  if (secondDigest !== firstDigest) broken.push(`the two serves differ: ${firstDigest} vs ${secondDigest}`)
-
-  /*
-   * The read half, on the recreated container.
-   *
-   * Same browser profile, same origin, a container that did not exist a moment
-   * ago. What it asserts is that the vault opens with the passphrase typed
-   * before the restore and that the thread is still on the page — which is the
-   * whole content of "a restore loses nothing the reader can see".
-   */
-  if (broken.length === 0) {
-    persistenceResults.read = persistencePhase(port, profile, 'read', gatewayPort)
-    if (persistenceResults.read.ran && !persistenceResults.read.passed) {
-      broken.push(...(persistenceResults.read.problems ?? ['the browser kept nothing']))
-    }
-  }
-  rmSync(profile, { recursive: true, force: true })
-
-  trySh('docker', ['rm', '-f', container])
-
-  const report = {
-    schema: 'zeus.ecosystem.byok-restore/v1',
-    at: new Date().toISOString(),
-    kind: 'CURRENT_VERSION_RESTORE',
-    notA: 'cross-version rehearsal',
-    reference,
-    imageId,
-    platform: baseline.image.platform,
-    served: { first: firstDigest, second: secondDigest },
+    down()
     /*
-     * A separate answer from `served`, because they answer different questions.
-     * `served` is "the recorded bytes still produce this product"; this is
-     * "destroying and recreating the container loses nothing a reader can see".
-     * The container is destroyed between `write` and `read`.
+     * The digest must still be pullable. A baseline whose image the registry
+     * has dropped is a record of something that cannot be restored.
+     *
+     * `--platform` is required: without it `docker pull` asks for the host's
+     * platform, and a `linux/amd64` image answers `no matching manifest for
+     * linux/arm64/v8`.
      */
-    browserPersistence: {
-      ran: Boolean(persistenceResults.write?.ran && persistenceResults.read?.ran),
-      write: persistenceResults.write ?? { ran: false },
-      read: persistenceResults.read ?? { ran: false },
-    },
-    passed: broken.length === 0,
-    problems: broken,
-  }
-  writeFileSync(path.join(ROOT, 'temp/deploy/production/ai/restore.json'), `${JSON.stringify(report, null, 2)}\n`)
+    const pulled = trySh('docker', ['pull', '--platform', baseline.image.platform, reference])
+    if (pulled === undefined) {
+      broken.push(`${reference} cannot be pulled for ${baseline.image.platform}`)
+    } else {
+      imageId = sh('docker', ['image', 'inspect', reference, '--format', '{{.Id}}'])
+      let repoDigests = []
+      try {
+        repoDigests = JSON.parse(
+          sh('docker', ['image', 'inspect', reference, '--format', '{{json .RepoDigests}}']),
+        )
+      } catch {
+        repoDigests = []
+      }
+      /*
+       * Docker's local image id differs by image store: some daemons report the
+       * index digest, others the platform config digest. Accept either recorded
+       * identity, and prefer the pulled repo digest as the positive proof that
+       * the reference resolved to the baseline's manifest.
+       */
+      const recordedDigests = new Set([
+        baseline.image.manifestDigest,
+        baseline.image.platformManifestDigest,
+        baseline.image.configDigest,
+      ])
+      const byRepoDigest = repoDigests.some(
+        digest =>
+          typeof digest === 'string' &&
+          digest.endsWith(`@${baseline.image.manifestDigest}`),
+      )
+      if (!byRepoDigest && !recordedDigests.has(imageId)) {
+        broken.push(
+          `pulled image ${imageId} does not match the baseline manifest ${baseline.image.manifestDigest}`,
+        )
+      } else {
+        imageIdentity = byRepoDigest ? baseline.image.manifestDigest : imageId
+        console.log(`identity:  matches the baseline (${imageIdentity})`)
+      }
+    }
 
-  if (broken.length > 0) {
-    console.error(`FAIL: ${broken.join('; ')}`)
-    process.exitCode = 1
-    return
+    /*
+     * The production compose is the mechanism.
+     *
+     * The old `docker run` reproduced the image's flags, not the deployment.
+     * This template adds the read-only filesystem, tmpfs set, healthcheck, CSP
+     * environment and container naming. `DOCKER_DEFAULT_PLATFORM` is the
+     * compose-side equivalent of `docker run --platform`: the baseline is
+     * `linux/amd64`, and a macOS arm64 host must still run those bytes.
+     */
+    if (broken.length === 0) {
+      try {
+        up()
+      } catch (error) {
+        broken.push(`compose up failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
+    if (broken.length === 0) {
+      firstContainerId = compose(['ps', '-q', 'ai-workbench']).split('\n')[0]?.trim() || null
+      if (!firstContainerId) {
+        broken.push('compose up did not create the ai-workbench container')
+      } else {
+        assertRunningImage(firstContainerId, 'first')
+        const firstHtml = trySh('curl', ['-s', '--max-time', '8', `http://127.0.0.1:${port}/`]) ?? ''
+        if (!firstHtml) {
+          broken.push('the first container did not serve a document')
+        } else {
+          firstDigest = `sha256:${createHash('sha256').update(firstHtml).digest('hex')}`
+          console.log(`served:    ${firstDigest.slice(0, 19)}… (${firstHtml.length} bytes)`)
+          /*
+           * What "the page loaded" means for this product: the production BYOK
+           * unit mounts into `<div id="app">` and loads `/assets/index-*.js`.
+           * The old `wb-shell` assertion belonged to the demo build.
+           */
+          if (!/<div id="app">/.test(firstHtml)) broken.push('the shell mount point did not render')
+          if (!/\/assets\/index-[^"]+\.js/.test(firstHtml)) {
+            broken.push('the entry script was not referenced')
+          }
+          if (/ai-host/.test(firstHtml)) broken.push('the page still references /ai-host/')
+        }
+      }
+    }
+
+    /*
+     * The write half, on the first container: a real Chromium profile creates
+     * a vault, saves a provider and sends one message through the fixture
+     * gateway. That browser state is what a restore has to preserve.
+     */
+    if (broken.length === 0) {
+      persistenceResults.write = persistencePhase(port, profile, 'write', gatewayPort)
+      if (!persistenceResults.write.ran || !persistenceResults.write.passed) {
+        broken.push(...(persistenceResults.write.problems ?? ['the page could not be set up']))
+      }
+    }
+
+    /*
+     * Destroy and recreate from the same digest. Comparing the two responses
+     * proves the image serves the same product, not that the browser kept its
+     * data; the `read` phase below is the restore test.
+     */
+    if (persistenceResults.write?.passed) {
+      console.log('destroyed')
+      down()
+      try {
+        up()
+        secondContainerId = compose(['ps', '-q', 'ai-workbench']).split('\n')[0]?.trim() || null
+        if (!secondContainerId) {
+          broken.push('compose up did not recreate the ai-workbench container')
+        } else {
+          if (secondContainerId === firstContainerId) {
+            broken.push('the recreated container has the same id as the first; it was not replaced')
+          }
+          assertRunningImage(secondContainerId, 'second')
+          const secondHtml =
+            trySh('curl', ['-s', '--max-time', '8', `http://127.0.0.1:${port}/`]) ?? ''
+          if (!secondHtml) {
+            broken.push('the recreated container did not serve a document')
+          } else {
+            secondDigest = `sha256:${createHash('sha256').update(secondHtml).digest('hex')}`
+            console.log(`recreated: healthy, ${secondDigest.slice(0, 19)}…`)
+            if (secondDigest !== firstDigest) {
+              broken.push(`the two serves differ: ${firstDigest} vs ${secondDigest}`)
+            }
+          }
+        }
+      } catch (error) {
+        broken.push(
+          `compose recreate failed: ${error instanceof Error ? error.message : String(error)}`,
+        )
+      }
+    }
+
+    /*
+     * The read half, on the recreated container: same browser profile, same
+     * origin. `checked` must show vault, thread and providerProfile all true.
+     */
+    if (secondContainerId && persistenceResults.write?.passed) {
+      persistenceResults.read = persistencePhase(port, profile, 'read', gatewayPort)
+      if (!persistenceResults.read.ran || !persistenceResults.read.passed) {
+        broken.push(...(persistenceResults.read.problems ?? ['the browser kept nothing']))
+      }
+    }
+
+    /*
+     * The negative control. A brand-new profile visits the same live origin
+     * after the recreate. It must see no vault, no thread and no provider
+     * profile; if it sees any of them, the read assertions are not measuring
+     * restoration at all.
+     */
+    if (secondContainerId) {
+      persistenceResults.fresh = persistencePhase(port, freshProfile, 'fresh', gatewayPort)
+      if (!persistenceResults.fresh.ran || !persistenceResults.fresh.passed) {
+        broken.push(...(persistenceResults.fresh.problems ?? ['the fresh profile did not run']))
+      } else {
+        const checked = persistenceResults.fresh.detail?.checked
+        const allAbsent =
+          checked !== undefined &&
+          Object.values(checked).every(value => value === false)
+        if (!allAbsent) {
+          broken.push(
+            `the fresh profile was not empty: ${JSON.stringify(persistenceResults.fresh.detail)}`,
+          )
+        }
+      }
+    } else {
+      persistenceResults.fresh = { ran: false }
+    }
+  } catch (error) {
+    broken.push(`restore failed: ${error instanceof Error ? error.message : String(error)}`)
+  } finally {
+    down()
+    rmSync(profile, { recursive: true, force: true })
+    rmSync(freshProfile, { recursive: true, force: true })
+    rmSync(scratch, { recursive: true, force: true })
+
+    const passed = broken.length === 0
+    const e3Status =
+      runtime.linuxAmd64Qualified && passed ? 'QUALIFIED' : 'ENVIRONMENT_BLOCKED'
+    const e3BlockedReason =
+      e3Status === 'QUALIFIED'
+        ? null
+        : runtime.linuxAmd64Qualified
+          ? 'the local restore mechanism did not pass'
+          : `E3 requires a linux/amd64 host and Docker engine; this run was ${runtime.environment.platform}/${runtime.environment.arch} against docker ${runtime.environment.docker.platform}/${runtime.environment.docker.arch}`
+
+    const report = {
+      schema: 'zeus.ecosystem.byok-restore/v1',
+      at: new Date().toISOString(),
+      kind: 'CURRENT_VERSION_RESTORE',
+      notA: 'cross-version rehearsal',
+      mechanism: 'production-compose',
+      reference,
+      imageId,
+      imageIdentity,
+      platform: baseline.image.platform,
+      environment: runtime.environment,
+      linuxAmd64Qualified: runtime.linuxAmd64Qualified,
+      e3Status,
+      e3BlockedReason,
+      composeSha256,
+      projectName,
+      containerId: secondContainerId ?? firstContainerId,
+      containers: {
+        first: firstContainerId,
+        second: secondContainerId,
+        images: containerImages,
+      },
+      served: { first: firstDigest, second: secondDigest },
+      /*
+       * A separate answer from `served`, because they answer different
+       * questions. `served` is "the recorded bytes still produce this
+       * product"; this is "destroying and recreating the container loses
+       * nothing a reader can see". The container is destroyed between `write`
+       * and `read`, and `fresh` is the negative control.
+       */
+      browserPersistence: {
+        ran: Boolean(
+          persistenceResults.write?.ran &&
+            persistenceResults.read?.ran &&
+            persistenceResults.fresh?.ran,
+        ),
+        write: persistenceResults.write ?? { ran: false },
+        read: persistenceResults.read ?? { ran: false },
+        fresh: persistenceResults.fresh ?? { ran: false },
+      },
+      freshProfile: persistenceResults.fresh ?? { ran: false },
+      /*
+       * `passed` is only the local mechanism. `e3Status` is the separate
+       * statement about whether this environment can qualify E3 at all.
+       */
+      passed,
+      problems: broken,
+    }
+    writeFileSync(path.join(reportDir, 'restore.json'), `${JSON.stringify(report, null, 2)}\n`)
+
+    if (!passed) console.error(`FAIL: ${broken.join('; ')}`)
+    else {
+      console.log(
+        'PASS: the production compose restores the baseline digest and keeps the browser data',
+      )
+      if (e3Status !== 'QUALIFIED') console.log(`E3: ${e3Status} — ${e3BlockedReason}`)
+    }
   }
-  console.log('PASS: the baseline restores from its digest, serves the same bytes, and keeps the browser data')
+
+  if (broken.length > 0) process.exitCode = 1
 }
 
 main().catch(error => {

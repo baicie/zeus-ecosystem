@@ -62,6 +62,10 @@ interface CaseResult {
   browser: string
   status: 'passed' | 'failed'
   checks: Array<{ name: string; ok: boolean; detail?: string }>
+  storageLeakCheck?: {
+    checked: string[]
+    leaked: string[]
+  }
   error?: string
 }
 
@@ -139,38 +143,82 @@ async function runBrowser(
     await page.getByTestId('settings-back').click()
 
     /* ------------------------------------------- no plaintext in storage */
-    const leaked = await page.evaluate(async () => {
-      const found: string[] = []
-      const needle = 'mock-key-0123456789'
-      for (const name of ['zeus-byok-vault', 'zeus-byok-profiles']) {
-        const db = await new Promise<IDBDatabase>((resolve, reject) => {
-          const request = indexedDB.open(name)
-          request.onsuccess = () => resolve(request.result)
-          request.onerror = () => reject(request.error)
-        })
-        for (const store of Array.from(db.objectStoreNames)) {
-          const rows = await new Promise<unknown[]>((resolve, reject) => {
-            const tx = db.transaction(store, 'readonly')
-            const request = tx.objectStore(store).getAll()
+    /*
+     * The key must not appear in *any* browser store, including a cookie.
+     *
+     * The earlier check opened only the two databases it knew about. That
+     * misses a future store, a stray conversation database, or a key copied
+     * into a cookie by a regression. Enumerate what the browser actually has,
+     * scan every object store, then scan localStorage, sessionStorage and
+     * `document.cookie`. The report names the stores checked, never their
+     * contents.
+     */
+    const storageScan = await page.evaluate(async (needle: string) => {
+      const checked = new Set<string>()
+      const leaked: string[] = []
+      const known = ['zeus-byok-vault', 'zeus-byok-profiles', 'zeus-byok-chat']
+      const enumerated =
+        typeof indexedDB.databases === 'function'
+          ? (await indexedDB.databases())
+              .map(database => database.name)
+              .filter((name): name is string => typeof name === 'string')
+          : []
+      const names = [...new Set([...known, ...enumerated])].sort()
+
+      for (const name of names) {
+        let database: IDBDatabase
+        try {
+          database = await new Promise<IDBDatabase>((resolve, reject) => {
+            const request = indexedDB.open(name)
             request.onsuccess = () => resolve(request.result)
             request.onerror = () => reject(request.error)
           })
-          const text = JSON.stringify(rows)
-          if (text.includes(needle)) found.push(`${name}/${store}`)
+        } catch {
+          continue
         }
-        db.close()
+        try {
+          for (const store of Array.from(database.objectStoreNames).sort()) {
+            const label = `IndexedDB:${name}/${store}`
+            checked.add(label)
+            const rows = await new Promise<unknown[]>((resolve, reject) => {
+              const tx = database.transaction(store, 'readonly')
+              const request = tx.objectStore(store).getAll()
+              request.onsuccess = () => resolve(request.result)
+              request.onerror = () => reject(request.error)
+            })
+            if (JSON.stringify(rows).includes(needle)) leaked.push(label)
+          }
+        } finally {
+          database.close()
+        }
       }
-      const localStorageText = JSON.stringify({ ...localStorage })
-      if (localStorageText.includes(needle)) found.push('localStorage')
-      const sessionText = JSON.stringify({ ...sessionStorage })
-      if (sessionText.includes(needle)) found.push('sessionStorage')
-      return found
-    })
+
+      checked.add('localStorage')
+      if (JSON.stringify({ ...localStorage }).includes(needle)) {
+        leaked.push('localStorage')
+      }
+
+      checked.add('sessionStorage')
+      if (JSON.stringify({ ...sessionStorage }).includes(needle)) {
+        leaked.push('sessionStorage')
+      }
+
+      checked.add('document.cookie')
+      if (document.cookie.includes(needle)) leaked.push('document.cookie')
+
+      return { checked: [...checked], leaked }
+    }, GATEWAY_KEY)
+    const storageLeakCheck = {
+      checked: storageScan.checked,
+      leaked: storageScan.leaked,
+    }
     record(
       checks,
-      'API key is absent from every browser store',
-      leaked.length === 0,
-      leaked.join(', '),
+      'API key is absent from every browser store, including cookies',
+      storageLeakCheck.leaked.length === 0,
+      `checked: ${storageLeakCheck.checked.join(', ')}; leaked: ${
+        storageLeakCheck.leaked.join(', ') || 'none'
+      }`,
     )
 
     /* ------------------------------------------------------------ chat */
@@ -407,7 +455,12 @@ async function runBrowser(
       pageErrors.length === 0,
       pageErrors.slice(0, 3).join(' | '),
     )
-    return { browser: engine, status: 'passed', checks }
+    return {
+      browser: engine,
+      status: 'passed',
+      checks,
+      storageLeakCheck,
+    }
   } catch (error) {
     return {
       browser: engine,

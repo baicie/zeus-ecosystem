@@ -28,6 +28,7 @@ import {
   checkProductSet,
   productsForUnit,
 } from '../../release/publish-preflight.mjs'
+import { releaseScope, requiredEvidenceForUnit } from '../../release/product-release-identity.mjs'
 
 const root = process.cwd()
 
@@ -75,5 +76,33 @@ describe('productsForUnit', () => {
 
   it('refuses a unit that does not exist, and names the ones that do', () => {
     assert.throws(() => productsForUnit(root, 'ai-host'), /is not a deployment unit; known/)
+  })
+
+  it('turns the AI unit into a candidate that names only the workbench', () => {
+    /*
+     * The publication test asks the same question as the publish plan: a
+     * candidate for `--unit ai` must not pull in Playground, Admin or ai-host
+     * just because they share a repository and a lockfile.
+     */
+    assert.deepEqual(releaseScope(root, productsForUnit(root, 'ai')), {
+      deploymentUnits: ['ai'],
+      requiredProducts: ['ai-workbench'],
+    })
+  })
+
+  it('keeps ai-host publishable as an independent reference artefact', () => {
+    assert.deepEqual(releaseScope(root, ['ai-host']), {
+      deploymentUnits: [],
+      requiredProducts: ['ai-host'],
+    })
+  })
+
+  it('derives the AI unit evidence without the host-backed unit', () => {
+    const ids = requiredEvidenceForUnit('ai', { root }).map(requirement => requirement.id)
+
+    assert.ok(ids.includes('browser'))
+    assert.ok(ids.includes('isolation'))
+    assert.ok(ids.includes('image-delivery'))
+    assert.ok(!ids.includes('protocol'))
   })
 })

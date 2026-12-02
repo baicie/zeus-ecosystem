@@ -14,7 +14,8 @@
   "image": {
     "registryReference": "ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
     "manifestDigest": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
-    "configDigest": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
+    "platformManifestDigest": "sha256:eb2f7e297db0150e3f37079d027b03dc6d09d018ca8c493a46694e34b56eb165",
+    "configDigest": "sha256:8dd9c0cd820f92f2dd39ae43b7a785445ceaddba045e37f46e6d742746818727",
     "platform": "linux/amd64",
     "buildRevision": "b7fd3a40412c76dd0723c3edf2e82a190a42f9e1",
     "coreVersion": "0.2.0-rc.8",
@@ -23,13 +24,15 @@
     "uiCommit": "56ae16497e242dc93e09cdd25598af5c787fb1da"
   },
   "identityNote": [
-    "manifestDigest and configDigest are equal because this is a single-platform image: the manifest names one config blob and nothing else.",
-    "A multi-platform index would carry different values, and the deployment checks both — see production-image-identity.mjs."
+    "manifestDigest names an OCI image index; the linux/amd64 entry is platformManifestDigest, and configDigest is the config blob that entry names.",
+    "The index also carries an attestation manifest. Docker's local image id on this daemon is the index digest, not the config digest, so neither value may be substituted for the other.",
+    "Three digests are recorded because they answer different questions: pull by manifestDigest, verify the platform entry by platformManifestDigest, and identify the configuration bytes by configDigest."
   ],
   "compose": {
     "project": "zeus-ai-workbench",
     "service": "ai-workbench",
     "template": "infra/deployment/production/ai/compose.yml",
+    "sha256": "sha256:2cf7adf0988b69476c703d53a40cf53b5cf3ef3dced8620db4879d76c31ca648",
     "ports": "127.0.0.1:8083->80",
     "readOnly": true,
     "tmpfs": [
@@ -44,7 +47,12 @@
     "persistence": "browser-storage",
     "serverSideData": "none",
     "upstream": "the reader's BYOK gateway, never a server-held token",
-    "connectSrc": "ZEUS_BYOK_CONNECT_SRC, default connect-src 'self'"
+    "connectSrc": "ZEUS_BYOK_CONNECT_SRC is empty in production; nginx emits connect-src 'self'",
+    "byokReadiness": {
+      "status": "BLOCKED",
+      "why": "No external gateway origin is allowed by the production CSP. The page can load and the vault works, but a browser request to a reader-configured gateway is blocked until an operator supplies an approved origin and redeploys the AI unit.",
+      "measuredAt": "2026-12-02T16:50:00Z"
+    }
   },
   "pullVerified": {
     "at": "2026-12-02T09:15:50Z",

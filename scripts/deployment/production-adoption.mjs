@@ -43,6 +43,10 @@ export function adoptionRecord({
   candidateId,
   evidenceSha256,
   ecosystemCommit,
+  configDigests = undefined,
+  journal = undefined,
+  acceptance = undefined,
+  observed = undefined,
   deployedAt = new Date().toISOString(),
   mode = 'legacy-adoption',
   revertedTo = undefined,
@@ -62,6 +66,24 @@ export function adoptionRecord({
   if (!/^sha256:[0-9a-f]{64}$/.test(String(candidateId))) problems.push('candidateId must be sha256:<64 hex>')
   if (!/^sha256:[0-9a-f]{64}$/.test(String(evidenceSha256))) problems.push('evidenceSha256 must be sha256:<64 hex>')
   if (!/^[0-9a-f]{40}$/.test(String(ecosystemCommit))) problems.push('ecosystemCommit must be a full sha')
+  for (const [product, digest] of Object.entries(configDigests ?? {})) {
+    if (!/^sha256:[0-9a-f]{64}$/.test(String(digest))) {
+      problems.push(`${product}: ${JSON.stringify(digest)} is not a config digest`)
+    }
+  }
+  if (journal !== undefined) {
+    if (typeof journal.deployId !== 'string' || journal.deployId === '') problems.push('journal.deployId is required')
+    if (journal.phase !== 'COMMITTED') problems.push(`journal.phase must be COMMITTED, got ${JSON.stringify(journal.phase)}`)
+    if (!/^sha256:[0-9a-f]{64}$/.test(String(journal.sha256))) problems.push('journal.sha256 must be sha256:<64 hex>')
+  }
+  if (acceptance !== undefined) {
+    if (acceptance.decision !== 'ONLINE_ACCEPTED') {
+      problems.push(`acceptance.decision must be ONLINE_ACCEPTED, got ${JSON.stringify(acceptance.decision)}`)
+    }
+    if (!/^sha256:[0-9a-f]{64}$/.test(String(acceptance.sha256))) {
+      problems.push('acceptance.sha256 must be sha256:<64 hex>')
+    }
+  }
 
   if (problems.length > 0) return { ok: false, problems }
 
@@ -76,6 +98,10 @@ export function adoptionRecord({
       candidateId,
       evidenceSha256,
       ecosystemCommit,
+      ...(configDigests ? { configDigests: Object.fromEntries(Object.entries(configDigests).sort(([left], [right]) => (left < right ? -1 : 1))) } : {}),
+      ...(journal ? { journal } : {}),
+      ...(acceptance ? { acceptance } : {}),
+      ...(observed ? { observed } : {}),
       deployedAt,
       ...(revertedTo ? { revertedTo } : {}),
     },

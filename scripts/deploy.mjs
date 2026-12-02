@@ -75,6 +75,7 @@ import {
   isTerminalPhase,
   listJournals,
   readBackupsManifest,
+  readJournal,
   readPreviousState,
   sha256FileOrUndefined,
   transactionDirectory,
@@ -83,6 +84,7 @@ import {
   checkBundleAgainst,
   checkReport,
   buildBundle,
+  requiredEvidenceForUnit,
 } from './deployment/release-evidence.mjs'
 import {
   PLAN_SCHEMA,
@@ -107,6 +109,11 @@ import {
   runDeploymentTransaction,
 } from './deployment/transaction.mjs'
 import {
+  assertPreviousStateInScope,
+  assertScopeDocument,
+  scopedLayout,
+} from './deployment/deployment-scope.mjs'
+import {
   buildProduct,
   readImageBuildInfo,
   staticTarget,
@@ -118,8 +125,10 @@ import {
   validatePlan,
 } from './release/deployment-plan.mjs'
 import { candidateIdentity } from './release/release-candidate.mjs'
+import { productsForDeploymentUnit } from './release/product-release-identity.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
-import { adoptionRecord, writeAdoption } from './deployment/production-adoption.mjs'
+import { adoptionRecord, readAdoption, writeAdoption } from './deployment/production-adoption.mjs'
+import { adoptionState, mayDeploy } from './deployment/adoption-state.mjs'
 import { sourceVerdict } from './release/product-source.mjs'
 import { checkPlanUnit, readTopology, validateTopology } from './deployment/production-topology.mjs'
 import {
@@ -138,22 +147,12 @@ const PRODUCT_ORDER = ['playground', 'admin', 'ai-host', 'ai-workbench']
 /**
  * The products a full-stack simulation runs.
  *
- * `full-stack` is the local integration shape and the only shape a simulation
- * deploys: `host-validation/compose.yml` declares all four services, and an
- * integration run that started only some of them would not be exercising the
- * file it exists to exercise.
+ * `full-stack` is the local integration shape: `host-validation/compose.yml`
+ * declares all four services, and an integration run that started only some
+ * of them would not be exercising the file it exists to exercise. A unit
+ * simulation derives its set from `infra/contracts/products.json` instead.
  */
 const SIMULATE_PRODUCTS = ['playground', 'admin', 'ai-host', 'ai-workbench']
-
-/**
- * The products a deployment manifest names, in the acceptance's own terms.
- *
- * The Playground image serves two manifest products — the trusted host and the
- * untrusted sandbox share one build — which is why this list is not the same
- * as `PRODUCT_ORDER`. Both lists are needed and neither derives from the
- * other: one is what has to be built, the other is what has to be accepted.
- */
-const MANIFEST_PRODUCTS = ['webc-studio', 'native-lab', 'admin', 'ai-workbench']
 
 const STAGES = [
   'plan',
@@ -877,8 +876,16 @@ async function stageSimulate(values) {
    * scope construction below a statement instead of an assumption.
    */
   const productionUnit = values.unit ?? 'full-stack'
+  if (!['full-stack', 'playground', 'admin', 'ai'].includes(productionUnit)) {
+    return fail(
+      `unknown simulation unit ${JSON.stringify(productionUnit)}; expected full-stack, playground, admin or ai`,
+    )
+  }
   const topology = readTopology(root)
-  const plannedProducts = SIMULATE_PRODUCTS
+  const plannedProducts =
+    productionUnit === 'full-stack'
+      ? SIMULATE_PRODUCTS
+      : productsForDeploymentUnit(root, productionUnit)
   const images = resolveImages({
     tags: {
       playground: values.playground ?? `zeus-playground:${values.tag ?? 'local'}`,
@@ -886,6 +893,7 @@ async function stageSimulate(values) {
       'ai-host': values['ai-host'] ?? `zeus-ai-host:${values.tag ?? 'local'}`,
       'ai-workbench': values['ai-workbench'] ?? `zeus-ai-workbench:${values.tag ?? 'local'}`,
     },
+    only: plannedProducts,
   })
   const platform = assertOnePlatform(images)
 
@@ -974,6 +982,28 @@ async function stageSimulate(values) {
   }
 
   const tenant = values.tenant ?? 'simulate-local'
+  const projectName = values.project ?? `zeus-simulate-${tenant}`
+  /*
+   * A local unit simulation runs under its own compose project, not the
+   * production project the topology names. The scope is derived from the
+   * topology, so the copy it sees must name the project this run creates —
+   * otherwise the guard refuses every compose operation as FOREIGN_PROJECT.
+   * Only the project name changes; services, products and ports stay the
+   * topology's.
+   */
+  const simulationTopology =
+    productionUnit === 'full-stack'
+      ? topology
+      : {
+          ...topology,
+          units: {
+            ...topology.units,
+            [productionUnit]: {
+              ...topology.units[productionUnit],
+              composeProject: projectName,
+            },
+          },
+        }
   const layout = createLocalLayout({
     coreCommit: pair.coreCommit,
     uiCommit: pair.uiCommit,
@@ -1038,53 +1068,65 @@ async function stageSimulate(values) {
   const envFile = join(out, 'runtime.env')
   const layoutFile = join(out, 'layout.json')
   const manifestFile = join(out, 'deployment.local.json')
-  writeFileSync(composeFile, renderLocalCompose(layout))
+  writeFileSync(
+    composeFile,
+    productionUnit === 'full-stack'
+      ? renderLocalCompose(layout)
+      : renderLocalUnitCompose(productionUnit, layout, projectName),
+  )
   write(layoutFile, layout)
+  const manifestProducts = plannedProducts.flatMap(product => PRODUCT_TO_MANIFEST[product] ?? [])
+  const manifestEntry = product => {
+    if (product === 'webc-studio' || product === 'native-lab') {
+      const url = layout.products[product]
+      return {
+      product,
+      url,
+      healthUrl: `${url}healthz`,
+      coreCommit: pair.coreCommit,
+      uiCommit: pair.uiCommit,
+      imageDigest: images.playground.imageDigest,
+      deploymentUnit: 'playground',
+      persistence: 'browser-storage',
+      }
+    }
+    if (product === 'admin') {
+      return {
+      product: 'admin',
+      url: layout.products.admin,
+      healthUrl: `${layout.products.admin}healthz`,
+      coreCommit: pair.coreCommit,
+      uiCommit: pair.uiCommit,
+      imageDigest: images.admin.imageDigest,
+      deploymentUnit: 'admin',
+      persistence: 'sqlite',
+      }
+    }
+    return {
+      product: 'ai-workbench',
+      url: layout.products['ai-workbench'],
+      /*
+       * The full-stack shape runs the Host behind the workbench, and its
+       * health URL names that proxy. The BYOK unit does not: its own
+       * `/healthz` is the only health surface it has.
+       */
+      healthUrl:
+        productionUnit === 'full-stack'
+          ? `${layout.products['ai-workbench']}ai-host/health`
+          : `${layout.products['ai-workbench']}healthz`,
+      coreCommit: pair.coreCommit,
+      uiCommit: pair.uiCommit,
+      imageDigest: images['ai-workbench'].imageDigest,
+      deploymentUnit: 'ai',
+      persistence: 'browser-storage',
+    }
+  }
   write(manifestFile, {
     schema: 'zeus.deployment-manifest/v2',
     coreCommit: pair.coreCommit,
     uiCommit: pair.uiCommit,
     allowedHosts: ['127.0.0.1'],
-    products: [
-      {
-        productId: 'playground',
-        url: layout.products['native-lab'],
-        healthUrl: `${layout.products['native-lab']}healthz`,
-        coreCommit: pair.coreCommit,
-        uiCommit: pair.uiCommit,
-        imageDigest: images.playground.imageDigest,
-        deploymentUnit: 'playground',
-        persistence: 'browser-storage',
-      },
-      {
-        productId: 'admin',
-        url: layout.products.admin,
-        healthUrl: `${layout.products.admin}healthz`,
-        coreCommit: pair.coreCommit,
-        uiCommit: pair.uiCommit,
-        imageDigest: images.admin.imageDigest,
-        deploymentUnit: 'admin',
-        persistence: 'sqlite',
-      },
-      {
-        productId: 'ai-workbench',
-        url: layout.products['ai-workbench'],
-        /*
-         * The health URL still names the Host, because this manifest is the
-         * `full-stack` shape's: that compose file declares the service, and
-         * the local integration run drives it. A production AI deployment
-         * builds its manifest from `createOnlineManifest` with the unit's own
-         * products, where no Host exists.
-         */
-        healthUrl: `${layout.products['ai-workbench']}ai-host/health`,
-        coreCommit: pair.coreCommit,
-        uiCommit: pair.uiCommit,
-        imageDigest: images['ai-workbench'].imageDigest,
-        deploymentUnit: 'ai',
-        /* The workbench keeps its state in the reader's browser, not a database. */
-        persistence: 'browser-storage',
-      },
-    ],
+    products: manifestProducts.map(manifestEntry),
   })
 
   /*
@@ -1113,7 +1155,7 @@ async function stageSimulate(values) {
      * provenance record for something the manifest cannot name would be an
      * entry no verifier reads.
      */
-    products: MANIFEST_PRODUCTS.map(product => {
+    products: manifestProducts.map(product => {
       const source = product === 'ai-workbench' ? 'ai-workbench' : product === 'admin' ? 'admin' : 'playground'
       const image = images[source]
       if (!image.buildInfo) {
@@ -1159,7 +1201,7 @@ async function stageSimulate(values) {
      * guess, and the accident is what guessing looks like.
      */
     deploymentUnit: productionUnit,
-    topology,
+    topology: simulationTopology,
     products: plannedProducts,
     /* The manifest products this unit serves; `ai-host` serves none of its own. */
     /* One image can serve several manifest products; the Playground serves two. */
@@ -1168,8 +1210,16 @@ async function stageSimulate(values) {
     composeFile,
     layoutFile,
     envFile,
-    stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
-    projectName: values.project ?? `zeus-simulate-${tenant}`,
+    /*
+     * A simulation's journal belongs to the simulation.
+     *
+     * The old default was `~/.zeus/deploy-state`, which is also where a local
+     * drill would look for an interrupted production-shaped transaction. A
+     * run-scoped directory beside the artifact keeps recovery honest and
+     * prevents one simulation from seeing another's journal.
+     */
+    stateDir: resolve(values['state-dir'] ?? join(dirname(out), `state-${tenant}`)),
+    projectName,
     artifactDir: out,
     acceptEmail: values.email ?? 'acceptance@example.test',
     acceptPassword: values.password ?? 'simulate-acceptance-password',
@@ -1268,6 +1318,50 @@ function renderLocalCompose(layout) {
       /^(\s*-\s*'?\$\{ZEUS_AI_WORKBENCH_BIND:-127\.0\.0\.1\}:\$\{ZEUS_AI_WORKBENCH_PORT:-8083\}:80'?)$/m,
       `      - '127.0.0.1:${layout.ports.workbench}:80'`,
     )
+}
+
+/**
+ * One unit's compose, for a unit simulation.
+ *
+ * The full-stack simulation runs `host-validation/compose.yml` because that
+ * file is the four-service shape it exists to exercise. A unit simulation is
+ * a different claim: the Playground, Admin or BYOK workbench can be deployed
+ * without the other two projects on the host.
+ *
+ * The Playground and Admin service blocks are read from the same
+ * host-validation template, so their local contracts stay one copy. The AI
+ * unit is taken from the production template instead: the host-validation
+ * workbench declares `depends_on: ai-host` and requires an upstream token,
+ * which is the Host-backed product, not the BYOK unit being simulated.
+ */
+function renderLocalUnitCompose(unit, layout, projectName) {
+  const header = `# Generated by deploy:simulate — unit ${unit}\nname: ${projectName}\n\nservices:\n`
+
+  if (unit === 'ai') {
+    return readFileSync(
+      join(root, 'infra/deployment/production/ai/compose.yml'),
+      'utf8',
+    )
+  }
+
+  const template = readFileSync(
+    join(root, 'infra/deployment/host-validation/compose.yml'),
+    'utf8',
+  )
+  const service = unit === 'playground' ? 'playground' : 'admin'
+  const lines = template.split('\n')
+  const start = lines.findIndex(line => line === `  ${service}:`)
+  if (start === -1) {
+    throw new Error(`host-validation/compose.yml has no ${service} service`)
+  }
+  let end = lines.length
+  for (let index = start + 1; index < lines.length; index += 1) {
+    if (/^  [A-Za-z0-9][A-Za-z0-9_-]*:\s*$/.test(lines[index])) {
+      end = index
+      break
+    }
+  }
+  return `${header}${lines.slice(start, end).join('\n').trimEnd()}\n`
 }
 
 // ---------------------------------------------------------------------------
@@ -1434,7 +1528,7 @@ async function stageInventory(values) {
     images,
   })
 
-  const sources = [
+  const legacySources = [
     { id: 'unit-tests', kind: 'engineering', path: 'temp/release/unit-tests.json' },
     { id: 'browser-gates', kind: 'product', path: 'temp/release-candidate.json', field: 'browser-gates' },
     { id: 'cross-version', kind: 'product', path: 'temp/release-candidate.json', field: 'cross-version' },
@@ -1453,6 +1547,15 @@ async function stageInventory(values) {
     { id: 'data-compatibility', kind: 'product', path: 'temp/release-candidate.json', field: 'data-compatibility' },
     { id: 'image-delivery', kind: 'delivery', path: 'temp/release/image-delivery.json' },
   ]
+  const unitRequirements = deploymentUnit
+    ? requiredEvidenceForUnit(deploymentUnit, { mode: productMode ?? 'byok' })
+    : undefined
+  const sources = unitRequirements
+    ? unitRequirements.map(entry => ({
+        ...entry,
+        ...(UNIT_EVIDENCE_SOURCES[deploymentUnit]?.[entry.id] ?? {}),
+      }))
+    : legacySources
 
   /*
    * The inventory reports whichever visual record this tree has.
@@ -1626,7 +1729,66 @@ function nextStepFor(id) {
     'visual-review': 'generate pnpm visual:review and have a person write temp/visual-review/approval.json',
     'data-compatibility': 'pnpm check:candidate — it aggregates the three rehearsals per unit; all three must pass',
     'image-delivery': 'publish the four images: bash scripts/release/publish-images.sh --confirm <sha>',
+    browser: 'run the unit browser gate for this commit',
+    sandbox: 'run the Playground sandbox CSP gate',
+    performance: 'run the Playground performance gate',
+    'browser-storage': 'run the Playground storage rollback gate',
+    rbac: 'run the Admin permissions gate',
+    sqlite: 'sample Admin PRAGMA integrity_check in the observation report',
+    vault: 'run the AI BYOK gate against the fixture gateway',
+    'byok-fixture': 'run the AI BYOK fixture gate',
+    'current-version-restore': 'run the restore rehearsal on Linux AMD64',
+    isolation: 'run the 18-case isolation matrix and write docs/acceptance/deployment-isolation.json',
+    recovery: 'run node scripts/release/recovery-checkpoints.mjs',
+    protocol: 'run the AI Host protocol gate',
+    workspace: 'produce an AI Host workspace check',
+    'host-backed-integration': 'produce an AI Host integration check',
   }[id] ?? 'produce this evidence'
+}
+
+/**
+ * Where a unit-scoped evidence id finds its report.
+ *
+ * The legacy full-stack list below names a different vocabulary. A unit bundle
+ * names the evidence that unit actually produces, so the reader is a map from
+ * that contract to the report this repository already writes. An id with no
+ * entry stays absent and makes the bundle incomplete; it does not borrow
+ * another unit's report.
+ */
+const UNIT_EVIDENCE_SOURCES = {
+  playground: {
+    browser: { path: 'apps/playground/temp/playground-image/report.json' },
+    sandbox: { path: 'apps/playground/temp/playground-sandbox-csp/report.json' },
+    performance: { path: 'apps/playground/temp/playground-performance/report.json' },
+    'browser-storage': { path: 'apps/playground/temp/playground-upgrade/report.json' },
+    'cross-version': { path: 'apps/playground/temp/playground-upgrade/report.json' },
+    isolation: { path: 'docs/acceptance/deployment-isolation.json' },
+    recovery: { path: 'temp/deploy/recovery-checkpoints.json' },
+    'image-delivery': { path: 'temp/release/image-delivery.json' },
+  },
+  admin: {
+    browser: { path: 'apps/admin/temp/admin-browser/report.json' },
+    rbac: { path: 'apps/admin/temp/admin-permissions/report.json' },
+    sqlite: { path: 'temp/deploy/production/observation.json' },
+    'cross-version': { path: 'temp/release-candidate.json', field: 'cross-version' },
+    isolation: { path: 'docs/acceptance/deployment-isolation.json' },
+    recovery: { path: 'temp/deploy/recovery-checkpoints.json' },
+    'image-delivery': { path: 'temp/release/image-delivery.json' },
+  },
+  ai: {
+    browser: { path: 'apps/ai-workbench/temp/ai-workbench-p0/report.json' },
+    vault: { path: 'apps/ai-workbench/temp/ai-workbench-byok/report.json' },
+    'byok-fixture': { path: 'apps/ai-workbench/temp/ai-workbench-byok/report.json' },
+    'browser-storage': { path: 'temp/deploy/production/ai/restore.json' },
+    'current-version-restore': { path: 'temp/deploy/production/ai/restore.json' },
+    'cross-version': { path: 'temp/release-candidate.json', field: 'cross-version' },
+    isolation: { path: 'docs/acceptance/deployment-isolation.json' },
+    recovery: { path: 'temp/deploy/recovery-checkpoints.json' },
+    'image-delivery': { path: 'temp/release/image-delivery.json' },
+  },
+  'ai-host': {
+    protocol: { path: 'apps/ai-host/temp/ai-host-protocol/report.json' },
+  },
 }
 
 async function stageEvidence(values) {
@@ -1635,6 +1797,19 @@ async function stageEvidence(values) {
   const pair = pairIdentity()
   const ecosystemCommit = values['ecosystem-commit'] ?? git('rev-parse', 'HEAD')
   const lockfileSha256 = readLockfileDigest()
+  const deploymentUnit = values.unit && values.unit !== 'full-stack' ? values.unit : undefined
+  const productMode = deploymentUnit === 'ai' ? (values.mode ?? 'byok') : undefined
+  /*
+   * A unit-scoped bundle names the products that unit actually publishes.
+   *
+   * The loops below used to read all four build records regardless of
+   * `--unit`, so an AI-only bundle carried Playground and Admin images it
+   * would never deploy — and failed when those unrelated build records were
+   * absent. The product set is a deployment contract, not a directory scan.
+   */
+  const releaseProducts = deploymentUnit
+    ? productsForDeploymentUnit(root, deploymentUnit)
+    : [...PRODUCT_ORDER]
   /*
    * The images come from the delivery records, which the build writes. No
    * images means no delivery candidate, and `buildBundle` refuses it rather
@@ -1666,16 +1841,24 @@ async function stageEvidence(values) {
   )
 
   const localIdentities = {}
-  for (const product of PRODUCT_ORDER) {
+  for (const product of releaseProducts) {
     const record = readJson(join(root, 'temp', 'deploy', 'local', `image-${product}.json`))
     if (record?.imageId) localIdentities[product] = record.imageId
   }
 
   const images = {}
-  for (const product of PRODUCT_ORDER) {
+  for (const product of releaseProducts) {
     const pinned = published.get(product)
     if (pinned) images[product] = pinned
     else if (localIdentities[product]) images[product] = localIdentities[product]
+  }
+
+  const missingImages = releaseProducts.filter(product => !images[product])
+  if (missingImages.length > 0) {
+    return fail(
+      `no image identity is recorded for ${missingImages.join(', ')}; ` +
+        `the ${deploymentUnit ?? 'full-stack'} candidate cannot name an artefact it does not have`,
+    )
   }
 
   /*
@@ -1777,6 +1960,10 @@ async function stageEvidence(values) {
   const evidence = []
   const absent = []
   for (const source of sources) {
+    if (!source.path) {
+      absent.push(source.id)
+      continue
+    }
     const file = source.path === 'AUTO:visual' ? join(root, visualSource.path) : source.glob ? findNewest(`${root}/${source.path}`) : join(root, source.path)
     if (!file || !existsSync(file)) {
       absent.push(source.id)
@@ -1845,13 +2032,21 @@ async function stageEvidence(values) {
    * PASS while any of them stands.
    */
   const reportProblems = evidence.flatMap(entry =>
-    checkReport({ id: entry.id, path: entry.path, root, entry }).map(problem => `${entry.id}: ${problem}`),
+    checkReport({
+      id: entry.id,
+      path: entry.path,
+      root,
+      entry,
+      context: { releaseProducts },
+    }).map(problem => `${entry.id}: ${problem}`),
   )
 
   const bundle = buildBundle({
     root,
     identity,
     evidence,
+    deploymentUnit,
+    productMode,
     verdict:
       absent.length === 0 &&
       reportProblems.length === 0 &&
@@ -1970,7 +2165,16 @@ function reportVerdict(report, source) {
     return dimension?.verdict ?? 'MISSING'
   }
   if (report.passed === true) return 'PASS'
-  if (report.decision === 'PASS' || report.decision === 'MATCH' || report.decision === 'COMPLETE') return 'PASS'
+  if (
+    report.decision === 'PASS' ||
+    report.decision === 'PASSED' ||
+    report.decision === 'MATCH' ||
+    report.decision === 'COMPLETE' ||
+    report.decision === 'ONLINE_ACCEPTED' ||
+    report.decision === 'LOCAL_VALIDATED'
+  ) {
+    return 'PASS'
+  }
   if (report.verdict === 'PASS' || report.verdict === 'MATCH' || report.verdict === 'COMPLETE') return 'PASS'
   /*
    * The delivery report states its outcome as `conclusion`, and the two values
@@ -2580,50 +2784,85 @@ async function stageProduction(values) {
     console.log(`  nginx:       ${contract} (${why})`)
   }
 
-  let previousSnapshot
-  if (productionUnit !== 'full-stack' && topology.units[productionUnit]?.legacyAdoption === true) {
-    const unit = topology.units[productionUnit]
-    const stateDirectory = resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state'))
-    const snapshotDirectory = join(stateDirectory, 'previous', productionUnit)
+  const stateDirectory = resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state'))
+  /*
+   * Admission and snapshot are one locked read of the host.
+   *
+   * They used to run here, before the transaction took the deployment lock:
+   * another process could change a container between the adoption check and
+   * the first stop. The callback runs inside `runDeploymentTransaction`, after
+   * the lock and after the unfinished-journal refusal, and returns the snapshot
+   * the transaction should use.
+   */
+  let adoptionDecision
+  const prepareDeployment = productionUnit === 'full-stack'
+    ? undefined
+    : ({ deployId }) => {
+        const unit = topology.units[productionUnit]
+        const containers = inspectProductionContainers({ unit, products: plannedProducts })
+        const running = Object.fromEntries(
+          containers
+            .filter(container => container.present !== false && typeof container.configDigest === 'string')
+            .map(container => [container.serviceId, container.configDigest]),
+        )
+        const adoption = readAdoption({ root, unit: productionUnit })
+        const journals = listJournals(stateDirectory).filter(journal => journal.deploymentUnit === productionUnit)
+        const state = adoptionState({
+          unit: productionUnit,
+          adoption,
+          journals,
+          running,
+        })
 
-    console.log(`capturing the previous ${productionUnit} topology…`)
-    const captured = captureSnapshot({
-      unit: productionUnit,
-      topologyUnit: unit,
-      /* The snapshot records the prefixed form, like every other digest here. */
-      layoutSha256: `sha256:${String(values['layout-sha256']).replace(/^sha256:/, '')}`,
-      containers: inspectProductionContainers({ unit, products: plannedProducts }),
-    })
+        console.log(`  adoption:   ${state.state} — ${state.why}`)
+        if (!mayDeploy(state)) {
+          throw new Error(
+            `the ${productionUnit} unit is ${state.state}; refusing to deploy against it: ${state.why}`,
+          )
+        }
+        adoptionDecision = state
 
-    if (!captured.ok) {
-      return fail(`cannot adopt ${productionUnit}: ${captured.problems.join('; ')}`)
-    }
+        /*
+         * A legacy project's compose file is not the template this repository
+         * deploys. Snapshot it before replacing it; an adopted unit already has
+         * a journal-bound previous-state record for its images.
+         */
+        if (state.state !== 'LEGACY') return {}
 
-    const written = writeSnapshot({ snapshot: captured.snapshot, directory: snapshotDirectory })
+        console.log(`capturing the previous ${productionUnit} topology…`)
+        const captured = captureSnapshot({
+          unit: productionUnit,
+          topologyUnit: unit,
+          /* The snapshot records the prefixed form, like every other digest here. */
+          layoutSha256: `sha256:${String(values['layout-sha256']).replace(/^sha256:/, '')}`,
+          containers,
+        })
 
-    /*
-     * The check reads what was *written*, not what was captured.
-     *
-     * `captureSnapshot` produces a record with the compose content in it;
-     * `writeSnapshot` decides where the copy lives and puts the path into the
-     * record it writes. Validating the pre-write object asked about a
-     * `composeSnapshotPath` that did not exist yet, so every adoption refused
-     * with "the compose snapshot at undefined is missing" — a deployment
-     * stopped by its own ordering rather than by anything about the host.
-     */
-    const persisted = JSON.parse(readFileSync(written.recordPath, 'utf8'))
-    const replayable = snapshotIsReplayable({ snapshot: persisted })
+        if (!captured.ok) {
+          throw new Error(`cannot adopt ${productionUnit}: ${captured.problems.join('; ')}`)
+        }
 
-    if (!replayable.replayable) {
-      return fail(
-        `the snapshot of ${productionUnit} cannot be replayed, so this deployment has no rollback: ` +
-          replayable.problems.join('; '),
-      )
-    }
+        /*
+         * The snapshot is per transaction. The old fixed
+         * `previous/<unit>/previous-deployment.json` was overwritten by the
+         * next deployment, taking the only replayable copy of the topology the
+         * earlier journal still named with it.
+         */
+        const snapshotDirectory = join(stateDirectory, 'previous', productionUnit, deployId)
+        const written = writeSnapshot({ snapshot: captured.snapshot, directory: snapshotDirectory })
+        const persisted = JSON.parse(readFileSync(written.recordPath, 'utf8'))
+        const replayable = snapshotIsReplayable({ snapshot: persisted })
 
-    previousSnapshot = persisted
-    console.log(`  snapshot: ${written.recordPath}`)
-  }
+        if (!replayable.replayable) {
+          throw new Error(
+            `the snapshot of ${productionUnit} cannot be replayed, so this deployment has no rollback: ` +
+              replayable.problems.join('; '),
+          )
+        }
+
+        console.log(`  snapshot: ${written.recordPath}`)
+        return { previousSnapshot: persisted }
+      }
 
   const provenanceFile = writeProductionProvenance({
     out,
@@ -2633,7 +2872,20 @@ async function stageProduction(values) {
   })
 
   const report = await runDeploymentTransaction(
-    productionTransactionOptions({ values, out, pair, images, productionUnit, topology, plannedProducts, composeFile, composeFiles, approvedPlan, previousSnapshot, provenanceFile }),
+    productionTransactionOptions({
+      values,
+      out,
+      pair,
+      images,
+      productionUnit,
+      topology,
+      plannedProducts,
+      composeFile,
+      composeFiles,
+      approvedPlan,
+      prepareDeployment,
+      provenanceFile,
+    }),
   )
 
   write(join(out, 'transaction.json'), report)
@@ -2652,44 +2904,135 @@ async function stageProduction(values) {
    * what it ran before, which is a different history and is not an adoption.
    */
   if (productionUnit !== 'full-stack' && report.status === 'PASS') {
-    const digests = Object.fromEntries(
+    /*
+     * The adoption is a measurement of what is running, not a copy of the plan.
+     *
+     * It used to take the planned digests. Those can be right while the record
+     * is still unexplainable: all three production records from 2026-12-02 carry
+     * the plan's candidate while their journals carry the transaction's. So the
+     * record now reads the containers again, binds the per-transaction
+     * acceptance copy and the COMMITTED journal, and records the config digest
+     * behind each manifest.
+     */
+    const containers = inspectProductionContainers({ unit: topology.units[productionUnit], products: plannedProducts })
+    const running = Object.fromEntries(
+      containers
+        .filter(container => container.present !== false && typeof container.configDigest === 'string')
+        .map(container => [container.serviceId, container.configDigest]),
+    )
+    const configDigests = Object.fromEntries(
       plannedProducts
-        .map(product => [product, images[product]?.imageDigest])
+        .map(product => [
+          product,
+          publishedConfigDigest(images[product]?.image, images[product]?.platform),
+        ])
         .filter(([, digest]) => typeof digest === 'string'),
     )
-    const built = adoptionRecord({
-      unit: productionUnit,
-      composeProject: topology.units[productionUnit].composeProject,
-      products: digests,
-      /*
-       * The candidate the transaction ran, not the plan's.
-       *
-       * The journal derives its candidate from what the run resolved; the plan
-       * carries `candidateIdentity`'s, and the two are different numbers. The
-       * adoption names what production is running, so it must agree with the
-       * journal it came from — otherwise no reader can match the record to the
-       * transaction that produced it.
-       */
-      candidateId: report.candidateId ?? approvedPlan.candidateId,
-      evidenceSha256: sha256OfFile(evidenceFile),
-      ecosystemCommit: approvedPlan.ecosystemCommit,
-    })
-    if (built.ok) {
-      writeAdoption({ root, record: built.record })
-      console.log(`  adopted:    ${productionUnit} at ${Object.values(digests).join(', ')}`)
+    const journal = readJournal(stateDirectory, report.deployId)
+    const acceptanceFile = report.acceptance?.transactionFile
+    const acceptance =
+      typeof acceptanceFile === 'string' && existsSync(acceptanceFile)
+        ? { decision: report.acceptance.decision, sha256: sha256OfFile(acceptanceFile) }
+        : undefined
+    const composeProject = containers.find(container => typeof container.composeProject === 'string')?.composeProject
+
+    const missing = []
+    if (Object.keys(running).length !== plannedProducts.length) missing.push('running container digests')
+    if (Object.keys(configDigests).length !== plannedProducts.length) missing.push('registry config digests')
+    if (journal?.phase !== 'COMMITTED') missing.push('COMMITTED journal')
+    if (!acceptance) missing.push('per-transaction acceptance record')
+    if (!composeProject) missing.push('running compose project')
+
+    if (missing.length > 0) {
+      console.error(`  adoption:   not recorded — could not read ${missing.join(', ')}`)
+      process.exitCode = 1
     }
     else {
-      /*
-       * A record that cannot be built is reported, not skipped: a deployment
-       * that did not write its adoption leaves the next release reading this
-       * unit as untouched.
-       */
-      console.error(`  adoption:   not recorded — ${built.problems.join('; ')}`)
+      const built = adoptionRecord({
+        unit: productionUnit,
+        composeProject,
+        products: running,
+        configDigests,
+        journal: {
+          deployId: report.deployId,
+          phase: journal.phase,
+          sha256: sha256OfFile(join(transactionDirectory(stateDirectory, report.deployId), 'journal.json')),
+        },
+        acceptance,
+        observed: {
+          at: new Date().toISOString(),
+          containers: containers.map(container => ({
+            serviceId: container.serviceId,
+            containerId: container.containerId,
+            containerName: container.containerName,
+            imageId: container.configDigest,
+            composeProject: container.composeProject,
+            startedAt: container.startedAt,
+          })),
+        },
+        /*
+         * The candidate the transaction ran, not the plan's.
+         *
+         * The journal derives its candidate from what the run resolved; the plan
+         * carries `candidateIdentity`'s, and the two are different numbers. The
+         * adoption names what production is running, so it must agree with the
+         * journal it came from — otherwise no reader can match the record to the
+         * transaction that produced it.
+         */
+        candidateId: report.candidateId ?? approvedPlan.candidateId,
+        evidenceSha256: sha256OfFile(evidenceFile),
+        ecosystemCommit: approvedPlan.ecosystemCommit,
+        mode: adoptionDecision?.state === 'ADOPTED' ? 'continuous-deployment' : 'legacy-adoption',
+      })
+      if (built.ok) {
+        writeAdoption({ root, record: built.record })
+        console.log(`  adopted:    ${productionUnit} at ${Object.values(running).join(', ')}`)
+      }
+      else {
+        /*
+         * A record that cannot be built is reported, not skipped: a deployment
+         * that did not write its adoption leaves the next release reading this
+         * unit as untouched.
+         */
+        console.error(`  adoption:   not recorded — ${built.problems.join('; ')}`)
+        process.exitCode = 1
+      }
     }
   }
 
   if (report.status !== 'PASS' && report.status !== 'ALREADY_DEPLOYED') process.exitCode = 1
   return report
+}
+
+/**
+ * The config digest behind a published manifest, for the platform this unit runs.
+ *
+ * A container reports the image index digest on this daemon, not the config
+ * blob. Resolving the index is the only way to record both without calling one
+ * of them the other. Returns `undefined` when the registry cannot answer; the
+ * caller then refuses to write an adoption that claims a digest it did not read.
+ */
+function publishedConfigDigest(reference, platform) {
+  if (typeof reference !== 'string' || reference === '') return undefined
+  try {
+    const raw = JSON.parse(
+      execFileSync('docker', ['manifest', 'inspect', '--verbose', reference], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }),
+    )
+    const entries = Array.isArray(raw) ? raw : [raw]
+    const entry = entries.find(candidate => {
+      const value = candidate?.Descriptor?.platform ?? candidate?.platform
+      return value && `${value.os}/${value.architecture}` === platform
+    }) ?? (entries.length === 1 ? entries[0] : undefined)
+    const digest =
+      entry?.OCIManifest?.config?.digest ??
+      entry?.SchemaV2Manifest?.config?.digest
+    return /^sha256:[0-9a-f]{64}$/.test(String(digest)) ? digest : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /**
@@ -2719,12 +3062,14 @@ function productionTransactionOptions({
   composeFile,
   composeFiles,
   approvedPlan,
-  previousSnapshot,
+  prepareDeployment,
   provenanceFile,
   acceptance,
   failureInjection,
+  allowIsolationCheckpoints,
 }) {
   return {
+    ...(allowIsolationCheckpoints === true ? { allowIsolationCheckpoints: true } : {}),
     /*
      * Absent for production, which is the point: the browser acceptance is
      * how a production deployment proves the products work, and a flag that
@@ -2773,7 +3118,7 @@ function productionTransactionOptions({
     composeFiles,
     layoutFile: resolve(values.layout),
     expectedCurrentImages: approvedPlan.expectedCurrentImages,
-    ...(previousSnapshot ? { previousSnapshot } : {}),
+    ...(prepareDeployment ? { prepareDeployment } : {}),
     /* The transaction validates the prefixed form, like every digest it reads. */
     layoutSha256: `sha256:${String(values['layout-sha256']).replace(/^sha256:/, '')}`,
     envFile: resolve(values['env-file']),
@@ -2941,7 +3286,6 @@ async function stageIsolation(values) {
       composeFile,
       composeFiles,
       approvedPlan,
-      previousSnapshot: undefined,
       provenanceFile,
       acceptance: 'skip-for-isolation',
       /*
@@ -2951,6 +3295,13 @@ async function stageIsolation(values) {
        * `production` stage does not pass this and still refuses `--fail-at`.
        */
       failureInjection: values['fail-at'] ?? 'none',
+      /*
+       * The isolation stage is the only caller allowed to park a non-local
+       * transaction at a test checkpoint, so the matrix can send a real
+       * SIGKILL and then exercise `deploy:recover`. `stageProduction` never
+       * passes this flag.
+       */
+      allowIsolationCheckpoints: true,
     }),
   )
 
@@ -3081,7 +3432,7 @@ async function recoverFromJournal({ journal, stateDir, values }) {
   }
 
   const mutating = isMutatingPhase(journal.phase)
-  if (problems.length > 0) {
+  const writeBlocked = () => {
     const blocked = {
       schema: 'zeus.ecosystem.deploy-recovery/v1',
       checkedAt: new Date().toISOString(),
@@ -3094,10 +3445,62 @@ async function recoverFromJournal({ journal, stateDir, values }) {
     write(join(out, 'recovery.json'), blocked)
     return fail(`cannot recover ${journal.deployId}: ${problems.join('; ')}`)
   }
+  if (problems.length > 0) return writeBlocked()
 
   const previous = readPreviousState(previousFile)
   const backups = existsSync(backupsFile) ? readBackupsManifest(backupsFile) : undefined
   const layout = readLayout(resolve(layoutFile))
+
+  /*
+   * ## A recovery owns what its journal says it owned
+   *
+   * The layout describes the whole host — three units, four containers — and
+   * using it directly is how a Playground recovery walked the Admin and AI
+   * containers, judged them FOREIGN_PROJECT, and asked compose to recreate
+   * them. The transaction froze a scope before it moved anything; recovery
+   * reads that scope back, verifies its digest against the journal, and hands
+   * only the scoped layout to the rollback.
+   *
+   * A journal without a scope is refused rather than inferred from
+   * `deploymentUnit`: the accident's journal recorded the wrong unit, and an
+   * inferred scope repeats the mistake one process later.
+   */
+  let scope
+  if (journal.scope) {
+    scope = journal.scope
+  } else if (journal.scopePath && existsSync(journal.scopePath)) {
+    try {
+      scope = JSON.parse(readFileSync(journal.scopePath, 'utf8'))
+    } catch (error) {
+      problems.push(`the journal's scope at ${journal.scopePath} is not readable: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (!scope) {
+    problems.push(
+      `the journal records no deployment scope; recovery cannot know which services ` +
+        `${journal.deploymentUnit ?? 'this transaction'} owned`,
+    )
+  } else {
+    try {
+      assertScopeDocument(scope, {
+        expectedSha256: journal.scopeSha256,
+        expectedUnit: journal.deploymentUnit,
+      })
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  let scoped
+  if (scope) {
+    try {
+      scoped = scopedLayout(layout, scope)
+      assertPreviousStateInScope(scope, previous)
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error))
+    }
+  }
+  if (problems.length > 0) return writeBlocked()
 
   /*
    * A phase that precedes the first mutation has nothing to undo.
@@ -3133,7 +3536,7 @@ async function recoverFromJournal({ journal, stateDir, values }) {
      * The dry run answers "what would this do", from real state: which
      * containers exist, running which image, against which previous set.
      */
-    const actual = inspectDeploymentContainers(layout)
+    const actual = inspectDeploymentContainers(scoped)
     const planned = {
       schema: 'zeus.ecosystem.deploy-recovery/v1',
       checkedAt: new Date().toISOString(),
@@ -3171,7 +3574,7 @@ async function recoverFromJournal({ journal, stateDir, values }) {
         buildInfos: previous.buildInfos,
         renamed: previous.renamed ?? [],
       },
-      layout,
+      scoped,
       backups ?? {},
       {
         mode: journal.mode,
@@ -3191,6 +3594,7 @@ async function recoverFromJournal({ journal, stateDir, values }) {
         projectName: journal.projectName,
       },
       resolve(values['env-file'] ?? join(stateDir, 'runtime.env')),
+      { scope, layout: scoped, deployId: journal.deployId },
     )
   } catch (error) {
     failure = error

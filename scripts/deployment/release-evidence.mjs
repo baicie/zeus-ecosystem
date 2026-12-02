@@ -32,6 +32,7 @@ import path from 'node:path'
 import { candidateIdentity } from '../release/release-candidate.mjs'
 import { APPROVAL_PRODUCTS, validateApproval } from '../release/design-approval.mjs'
 import { ACCEPTANCE_SCHEMA, validateAcceptance } from '../release/visual-acceptance.mjs'
+import { deploymentIsolationPasses } from './isolation-evidence.mjs'
 
 export const BUNDLE_SCHEMA = 'zeus.release-evidence/v1'
 
@@ -65,6 +66,101 @@ export const REQUIRED_EVIDENCE = [
   { id: 'image-delivery', kind: 'delivery' },
 ]
 
+/**
+ * The evidence each deployment unit needs, from the brief.
+ *
+ * `REQUIRED_EVIDENCE` above is the legacy full-stack bundle: it asks for the
+ * engineering and rehearsal evidence a four-service deployment collected. A
+ * unit release is a different question — the AI unit has no Admin RBAC and the
+ * Playground has no Vault — and asking every unit for the full-stack list is
+ * how a unit-scoped release becomes impossible without pretending missing
+ * evidence passed.
+ *
+ * The AI unit has two product modes. `byok` is the production unit: reader
+ * keys, fixture gateway, browser storage. `host` is the reference Host-backed
+ * product, which is not a deployment unit and must not be offered as
+ * production BYOK evidence.
+ */
+export const EVIDENCE_FOR_UNIT = Object.freeze({
+  playground: Object.freeze([
+    { id: 'browser', kind: 'product' },
+    { id: 'sandbox', kind: 'product' },
+    { id: 'performance', kind: 'product' },
+    { id: 'browser-storage', kind: 'product' },
+    { id: 'cross-version', kind: 'product' },
+    { id: 'isolation', kind: 'deployment' },
+    { id: 'recovery', kind: 'deployment' },
+    { id: 'image-delivery', kind: 'delivery' },
+  ]),
+  admin: Object.freeze([
+    { id: 'browser', kind: 'product' },
+    { id: 'rbac', kind: 'product' },
+    { id: 'sqlite', kind: 'product' },
+    { id: 'cross-version', kind: 'product' },
+    { id: 'isolation', kind: 'deployment' },
+    { id: 'recovery', kind: 'deployment' },
+    { id: 'image-delivery', kind: 'delivery' },
+  ]),
+  ai: Object.freeze([
+    { id: 'browser', kind: 'product' },
+    { id: 'vault', kind: 'product' },
+    { id: 'byok-fixture', kind: 'product' },
+    { id: 'browser-storage', kind: 'product' },
+    { id: 'current-version-restore', kind: 'product' },
+    { id: 'isolation', kind: 'deployment' },
+    { id: 'recovery', kind: 'deployment' },
+    { id: 'image-delivery', kind: 'delivery' },
+  ]),
+  'ai-host': Object.freeze([
+    { id: 'protocol', kind: 'product' },
+    { id: 'sqlite', kind: 'product' },
+    { id: 'workspace', kind: 'product' },
+    { id: 'host-backed-integration', kind: 'product' },
+  ]),
+})
+
+const AI_HOST_EVIDENCE = Object.freeze([
+  { id: 'protocol', kind: 'product' },
+  { id: 'sqlite', kind: 'product' },
+  { id: 'workspace', kind: 'product' },
+  { id: 'host-backed-integration', kind: 'product' },
+])
+
+/**
+ * The required evidence for one unit and product mode.
+ *
+ * Unknown units and modes throw rather than returning an empty list: an empty
+ * requirement accepts every bundle, which is the failure mode a contract is
+ * supposed to prevent.
+ */
+export function requiredEvidenceForUnit(unit, { mode = 'byok' } = {}) {
+  if (unit === 'ai' && mode === 'host') return AI_HOST_EVIDENCE.map(entry => ({ ...entry }))
+  if (unit === 'ai' && mode !== 'byok') {
+    throw new Error(`unknown AI product mode ${JSON.stringify(mode)}; known: byok, host`)
+  }
+  const requirements = EVIDENCE_FOR_UNIT[unit]
+  if (!requirements) {
+    throw new Error(
+      `no evidence contract for ${JSON.stringify(unit)}; known: ${Object.keys(EVIDENCE_FOR_UNIT).join(', ')}`,
+    )
+  }
+  return requirements.map(entry => ({ ...entry }))
+}
+
+/**
+ * Which list a bundle is judged against.
+ *
+ * A bundle that names a deployment unit is unit-scoped; one that does not is
+ * the legacy full-stack bundle. Guessing from the evidence present would let a
+ * bundle choose its own requirements.
+ */
+export function requiredEvidenceForBundle(bundle) {
+  if (bundle?.deploymentUnit) {
+    return requiredEvidenceForUnit(bundle.deploymentUnit, { mode: bundle.productMode ?? 'byok' })
+  }
+  return REQUIRED_EVIDENCE
+}
+
 export function sha256OfFile(file) {
   return `sha256:${createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`
 }
@@ -84,6 +180,22 @@ export function validateBundle(bundle) {
   }
   if (typeof bundle.candidateId !== 'string' || !SHA256.test(bundle.candidateId)) {
     errors.push('candidateId must be sha256:<64 hex>, as candidateIdentity produces')
+  }
+  if (bundle.deploymentUnit !== undefined) {
+    if (!Object.hasOwn(EVIDENCE_FOR_UNIT, bundle.deploymentUnit)) {
+      errors.push(
+        `deploymentUnit must be one of ${Object.keys(EVIDENCE_FOR_UNIT).join(', ')}, ` +
+          `got ${JSON.stringify(bundle.deploymentUnit)}`,
+      )
+    }
+  }
+  if (bundle.productMode !== undefined) {
+    if (!['byok', 'host'].includes(bundle.productMode)) {
+      errors.push(`productMode must be byok or host, got ${JSON.stringify(bundle.productMode)}`)
+    }
+    if (bundle.productMode === 'host' && bundle.deploymentUnit !== 'ai') {
+      errors.push('productMode host is only meaningful for the ai unit')
+    }
   }
 
   const identity = bundle.identity
@@ -614,7 +726,117 @@ const REPORT_PREDICATES = {
     if (report?.conclusion !== 'PUSHED') problems.push(`the delivery report's conclusion is ${JSON.stringify(report?.conclusion)}`)
     return problems
   },
+
+  /*
+   * The unit-scoped ids.
+   *
+   * These are deliberately conservative readers. A gate report may be a
+   * browser run (`passed`), an acceptance decision (`decision: PASSED`), or a
+   * document with a `checks` array; the predicate accepts the shapes this
+   * repository actually writes and refuses an empty one, because "no checks"
+   * is not a pass.
+   */
+  browser: ({ report }) => genericGateProblems(report, 'browser'),
+  sandbox: ({ report }) => genericGateProblems(report, 'sandbox'),
+  performance: ({ report }) => {
+    const problems = genericGateProblems(report, 'performance')
+    const budgets = report?.budgets ?? report?.budget
+    if (budgets !== undefined && (!budgets || Object.keys(budgets).length === 0)) {
+      problems.push('the performance report records no budgets')
+    }
+    return problems
+  },
+  rbac: ({ report }) => genericGateProblems(report, 'rbac'),
+  vault: ({ report, required }) => genericGateProblems(report, required),
+  'byok-fixture': ({ report, required }) => genericGateProblems(report, required),
+  protocol: ({ report }) => genericGateProblems(report, 'protocol'),
+  workspace: ({ report }) => genericGateProblems(report, 'workspace'),
+  'host-backed-integration': ({ report }) => genericGateProblems(report, 'host-backed integration'),
+
+  /*
+   * Playground's storage rollback is a named gate inside its upgrade report,
+   * not the report's top-level verdict. Reading the top-level `passed` would
+   * claim the compiler and image rollbacks proved storage too.
+   */
+  'browser-storage': ({ report }) => {
+    const gate = report?.gates?.STORAGE_ROLLBACK
+    if (!gate || typeof gate.passed !== 'boolean') {
+      return ['the playground upgrade report has no STORAGE_ROLLBACK gate']
+    }
+    return gate.passed === true ? [] : ['STORAGE_ROLLBACK did not pass']
+  },
+
+  /*
+   * Admin SQLite integrity is recorded by the observation sampler, which reads
+   * `PRAGMA integrity_check` from the live database. A sample that says
+   * anything other than `ok` is not evidence, and a report with no sample is
+   * not a pass.
+   */
+  sqlite: ({ report }) => {
+    const samples = Array.isArray(report?.samples) ? report.samples : []
+    if (samples.length === 0) return ['the observation report has no samples']
+    const bad = samples.filter(sample => sample?.adminIntegrity !== 'ok')
+    if (bad.length > 0) {
+      return [`${bad.length} observation sample(s) recorded Admin integrity ${JSON.stringify(bad[0]?.adminIntegrity)}`]
+    }
+    return []
+  },
+
+  isolation: ({ report }) => {
+    const { passed, problems } = deploymentIsolationPasses(report)
+    return passed ? [] : problems
+  },
+
+  'current-version-restore': ({ report }) => {
+    const problems = []
+    if (report?.passed !== true) problems.push('the restore report did not pass')
+    if (report?.browserPersistence?.ran !== true) {
+      problems.push('the restore report did not run the browser persistence check')
+    }
+    /*
+     * A pass on the author's laptop is not the Linux AMD64 restore Task E
+     * requires. The report carries the qualification explicitly, so this
+     * predicate cannot accept the local mechanism run by accident.
+     */
+    /*
+     * The restore script writes this at the top level, beside `environment`.
+     * Reading it from inside `environment` made a legitimately qualified
+     * report fail the gate — the field existed, one level away from where the
+     * predicate looked.
+     */
+    if (report?.linuxAmd64Qualified !== true) {
+      problems.push('the restore did not run on Linux AMD64')
+    }
+    if (report?.e3Status !== 'QUALIFIED') {
+      problems.push(`the restore reports e3Status=${JSON.stringify(report?.e3Status)}`)
+    }
+    return problems
+  },
 }
+
+/**
+ * The common shape of a passing gate report.
+ *
+ * `checks` is the only field that can make a `passed: true` report fail here:
+ * a report that says it passed while one named check failed is internally
+ * inconsistent, and the contradiction is the finding.
+ */
+function genericGateProblems(report, label) {
+  if (!report || typeof report !== 'object') return [`the ${label} report is not an object`]
+  const checks = Array.isArray(report.checks) ? report.checks : undefined
+  const failed = checks?.filter(check => check?.passed === false) ?? []
+  if (failed.length > 0) {
+    return [`${failed.length} ${label} check(s) did not pass`]
+  }
+  if (report.passed === true || report.verdict === 'PASS' || report.decision === 'PASSED') {
+    return []
+  }
+  if (checks && checks.length > 0 && checks.every(check => check?.passed === true)) return []
+  return [`the ${label} report records no pass`]
+}
+
+/* The recovery evidence is the same document, under the unit-scoped id. */
+REPORT_PREDICATES.recovery = REPORT_PREDICATES['crash-recovery']
 
 /**
  * Re-reads a report and compares what it says with what the bundle claims.
@@ -780,7 +1002,8 @@ export function checkBundleAgainst({ bundle, plan, root, contract }) {
    * other is "fix what it found".
    */
   const byId = new Map((bundle?.evidence ?? []).map(entry => [entry.id, entry]))
-  for (const required of REQUIRED_EVIDENCE) {
+  const requiredEvidence = requiredEvidenceForBundle(bundle)
+  for (const required of requiredEvidence) {
     const entry = byId.get(required.id)
     if (!entry) {
       problems.push(`the bundle has no ${required.id} evidence (${required.kind})`)
@@ -846,7 +1069,7 @@ export function checkBundleAgainst({ bundle, plan, root, contract }) {
    * well-formed bundle with an unexpected PASS in it is worth a look rather
    * than silence.
    */
-  const requiredIds = new Set(REQUIRED_EVIDENCE.map(required => required.id))
+  const requiredIds = new Set(requiredEvidence.map(required => required.id))
   for (const entry of bundle?.evidence ?? []) {
     if (requiredIds.has(entry?.id)) continue
     problems.push(`the bundle carries an evidence id the contract does not name: ${JSON.stringify(entry?.id)}`)
@@ -864,7 +1087,7 @@ export function checkBundleAgainst({ bundle, plan, root, contract }) {
  * development candidate, and the brief is explicit that it cannot stand in for
  * a delivery candidate.
  */
-export function buildBundle({ root, identity, evidence, verdict }) {
+export function buildBundle({ root, identity, evidence, verdict, deploymentUnit, productMode }) {
   if (!identity?.lockfileSha256) {
     throw new Error(
       'refusing to build a delivery bundle without a lockfile digest; ' +
@@ -898,6 +1121,8 @@ export function buildBundle({ root, identity, evidence, verdict }) {
 
   const bundle = {
     schema: BUNDLE_SCHEMA,
+    ...(deploymentUnit ? { deploymentUnit } : {}),
+    ...(productMode ? { productMode } : {}),
     candidateId: identity.candidateId,
     identity: {
       ecosystemCommit: identity.ecosystemCommit,

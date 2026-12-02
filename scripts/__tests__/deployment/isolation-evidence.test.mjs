@@ -115,6 +115,30 @@ describe('the ways a report can be useless while looking complete', () => {
     assert.equal(result.passed, false)
     assert.ok(result.problems.some(problem => problem.includes('no successful-deployment case')))
   })
+
+  test('a missing Docker event record is not zero events', () => {
+    const cases = UNITS.flatMap(cleanCase)
+    delete cases[0].foreignContainerEvents
+    const result = deploymentIsolationPasses(report(cases))
+    assert.equal(result.passed, false)
+    assert.ok(result.problems.some(problem => problem.includes('no foreign container event record')))
+  })
+
+  test('a missing data mutation record is not zero mutations', () => {
+    const cases = UNITS.flatMap(cleanCase)
+    delete cases[0].foreignDataMutations
+    const result = deploymentIsolationPasses(report(cases))
+    assert.equal(result.passed, false)
+    assert.ok(result.problems.some(problem => problem.includes('no foreign data mutation record')))
+  })
+
+  test('a duplicated scenario is refused', () => {
+    const cases = UNITS.flatMap(cleanCase)
+    cases.push({ ...cases[0] })
+    const result = deploymentIsolationPasses(report(cases))
+    assert.equal(result.passed, false)
+    assert.ok(result.problems.some(problem => problem.includes('appears more than once')))
+  })
 })
 
 describe('the report the release candidate carries', () => {

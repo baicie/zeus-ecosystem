@@ -56,6 +56,7 @@ const PASSPHRASE = 'restore rehearsal passphrase'
  */
 const GATEWAY_KEY = 'mock-key-0123456789'
 const THREAD_MARKER = 'persistence rehearsal message'
+const PROFILE_NAME = 'Persistence fixture'
 
 /**
  * The provider the page is pointed at.
@@ -115,7 +116,7 @@ async function write(page: Page) {
 
     await page.getByTestId('provider-add').click()
     await page.getByTestId('provider-form').waitFor({ timeout: 10_000 })
-    await page.getByTestId('provider-field-name').fill('Persistence fixture')
+    await page.getByTestId('provider-field-name').fill(PROFILE_NAME)
     await page.getByTestId('provider-field-baseUrl').fill(gateway.origin)
     await page.getByTestId('provider-field-apiKey').fill(GATEWAY_KEY)
     await page.getByTestId('provider-field-model').fill('mock-echo')
@@ -139,6 +140,15 @@ async function write(page: Page) {
   }
 }
 
+/**
+ * Reads the state a restore must preserve.
+ *
+ * `vault`, `thread` and `providerProfile` are the three independent facts.
+ * They are returned as booleans under `checked` so the caller can assert that
+ * the *read* found all three and the *fresh* profile found none. Returning a
+ * status string alone made a missing provider profile look like a pass in the
+ * previous version.
+ */
 async function read(page: Page) {
   await page.goto(ORIGIN!)
   await page.getByTestId('model-picker').click()
@@ -162,6 +172,7 @@ async function read(page: Page) {
     .getByTestId('vault-state')
     .getAttribute('data-status')
     .catch(() => null)
+  let vault = state === 'unlocked'
   if (state === 'locked') {
     await page.getByTestId('vault-unlock').click()
     await page.getByTestId('vault-field-passphrase').waitFor({ timeout: 10_000 })
@@ -174,33 +185,125 @@ async function read(page: Page) {
       null,
       { timeout: 15_000 },
     )
+    vault = true
   }
-  await page.getByTestId('settings-back').click()
 
-  const seen = await page
+  /*
+   * The provider list is rendered from IndexedDB and is independent of the
+   * vault being unlocked. Wait for the asynchronous load, then assert the
+   * profile saved before the restart is really there.
+   */
+  const providerProfile = await page
     .waitForFunction(
-      (marker: string) => {
-      const view = document.querySelector('[data-testid="byok-thread"]')
-      return view?.textContent?.includes(marker) === true
-    },
-    THREAD_MARKER,
-    { timeout: 15_000 },
-  ).then(() => true).catch(() => false)
-
-  /* The provider profile is the other half of what the browser kept. */
-  await page.getByTestId('open-settings').click()
-  const profiles = await page
-    .getByTestId('provider-status')
+      (name: string) =>
+        document
+          .querySelector('[data-testid="provider-list"]')
+          ?.textContent?.includes(name) === true,
+      PROFILE_NAME,
+      { timeout: 15_000 },
+    )
+    .then(() => true)
+    .catch(() => false)
+  const providerList = await page
+    .getByTestId('provider-list')
     .textContent()
     .catch(() => null)
   await page.getByTestId('settings-back').click()
 
-  return { ok: seen, vaultStateAtLoad: state, profiles }
+  const thread = await page
+    .waitForFunction(
+      (marker: string) => {
+        const view = document.querySelector('[data-testid="byok-thread"]')
+        return view?.textContent?.includes(marker) === true
+      },
+      THREAD_MARKER,
+      { timeout: 15_000 },
+    )
+    .then(() => true)
+    .catch(() => false)
+
+  const checked = { vault, thread, providerProfile }
+  return {
+    ok: checked.vault && checked.thread && checked.providerProfile,
+    checked,
+    expected: 'preserved',
+    vaultStateAtLoad: state,
+    providerList,
+    profileName: PROFILE_NAME,
+  }
+}
+
+/**
+ * A profile that never visited this origin before is the negative control.
+ *
+ * If the read assertions pass on a fresh profile too, they are not measuring
+ * restoration at all. This probe must see an empty vault, no saved provider
+ * and no rehearsal thread.
+ */
+async function fresh(page: Page) {
+  await page.goto(ORIGIN!)
+  await page.getByTestId('model-picker').click()
+  await page.getByTestId('mode-byok').click()
+  await page.getByTestId('byok-chat').waitFor()
+
+  await page.getByTestId('open-settings').click()
+  await page.getByTestId('settings-page').waitFor()
+  const state = await page
+    .getByTestId('vault-state')
+    .getAttribute('data-status')
+    .catch(() => null)
+  /*
+   * `provider-list` is rendered after IndexedDB finishes loading. Reading it
+   * immediately after the settings page paints would make an empty list mean
+   * "not loaded yet" rather than "no provider", which is exactly the weak
+   * negative this probe exists to rule out.
+   */
+  await page
+    .getByTestId('provider-list')
+    .waitFor({ timeout: 15_000 })
+    .catch(() => null)
+  const providerList = await page
+    .getByTestId('provider-list')
+    .textContent()
+    .catch(() => null)
+  await page.getByTestId('settings-back').click()
+  await page
+    .getByTestId('byok-thread')
+    .waitFor({ timeout: 15_000 })
+    .catch(() => null)
+  const threadText = await page
+    .getByTestId('byok-thread')
+    .textContent()
+    .catch(() => null)
+
+  const checked = {
+    /*
+     * Only `locked` and `unlocked` mean a vault exists. A missing attribute
+     * (`null`) means the state never loaded; treating that as "vault present"
+     * would turn a page that failed to render into a passed negative control.
+     */
+    vault: state === 'locked' || state === 'unlocked',
+    thread: threadText?.includes(THREAD_MARKER) === true,
+    providerProfile: providerList?.includes(PROFILE_NAME) === true,
+  }
+  const conclusive = state !== null && providerList !== null && threadText !== null
+  return {
+    ok: conclusive && !checked.vault && !checked.thread && !checked.providerProfile,
+    checked,
+    conclusive,
+    expected: 'absent',
+    vaultStateAtLoad: state,
+    providerList,
+    profileName: PROFILE_NAME,
+  }
 }
 
 async function main() {
   if (!ORIGIN) return fail('ZEUS_BYOK_PERSISTENCE_ORIGIN is not set')
   if (!PROFILE) return fail('ZEUS_BYOK_PERSISTENCE_PROFILE is not set')
+  if (!['write', 'read', 'fresh'].includes(PHASE)) {
+    return fail(`ZEUS_BYOK_PERSISTENCE_PHASE is ${PHASE}; expected write, read or fresh`)
+  }
   mkdirSync(path.dirname(path.join(OUT, 'x')), { recursive: true })
   if (PHASE === 'write') rmSync(PROFILE, { recursive: true, force: true })
   mkdirSync(PROFILE, { recursive: true })
@@ -208,12 +311,19 @@ async function main() {
   const context = await chromium.launchPersistentContext(PROFILE, { headless: true })
   const page = await context.newPage()
   try {
-    const outcome = PHASE === 'write' ? await write(page) : await read(page)
+    const outcome =
+      PHASE === 'write'
+        ? await write(page)
+        : PHASE === 'read'
+          ? await read(page)
+          : await fresh(page)
     writeFileSync(
       path.join(OUT, `browser-persistence-${PHASE}.json`),
       `${JSON.stringify({ at: new Date().toISOString(), origin: ORIGIN, phase: PHASE, ...outcome }, null, 2)}\n`,
     )
-    if (!outcome.ok) return fail(`the ${PHASE} phase did not reach its marker`, JSON.stringify(outcome))
+    if (!outcome.ok) {
+      return fail(`the ${PHASE} phase did not meet its expectation`, JSON.stringify(outcome))
+    }
     console.log(`${PHASE.toUpperCase()}_PASS ${ORIGIN}`)
   } finally {
     await context.close()

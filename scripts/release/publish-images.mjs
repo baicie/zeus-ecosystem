@@ -38,6 +38,11 @@ import { fileURLToPath } from 'node:url'
 
 import { RELEASE_PRODUCTS, preflightRelease, productsForUnit } from './publish-preflight.mjs'
 import {
+  buildReleaseCandidateIdentity,
+  candidateReportProblems,
+  productIdentityProblemsAgainstEvidence,
+} from './product-release-identity.mjs'
+import {
   archiveConfig,
   archiveRepository,
   primaryConfig,
@@ -82,6 +87,89 @@ function writeReport(report) {
 
 function sha256File(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+/**
+ * The product identities a publication may claim.
+ *
+ * Each one is read from the delivery evidence preflight already accepted. A
+ * missing or inconsistent identity refuses the publication before a report is
+ * written: the report would otherwise name a candidate whose image it cannot
+ * describe.
+ */
+export function collectProductIdentities({ preflight, products, lockfileSha256 }) {
+  const identities = new Map()
+  const problems = []
+
+  for (const productId of products) {
+    const accepted = preflight.products.find(entry => entry.product === productId)
+    if (!accepted) {
+      problems.push(`preflight produced no entry for ${productId}`)
+      continue
+    }
+
+    const identity = accepted.evidence?.productReleaseIdentity
+    if (!identity) {
+      problems.push(`the delivery evidence for ${productId} carries no productReleaseIdentity`)
+      continue
+    }
+
+    problems.push(
+      ...productIdentityProblemsAgainstEvidence(identity, {
+        productId,
+        appCommit: accepted.evidence?.appCommit,
+        lockfileSha256,
+        platform: accepted.platform,
+        imageId: accepted.imageId,
+        pair: preflight.pair,
+      }).map(problem => `${productId}: ${problem}`),
+    )
+
+    identities.set(productId, identity)
+  }
+
+  if (problems.length > 0) throw new Error(problems.join('; '))
+  return identities
+}
+
+/**
+ * Attaches the digests the delivery rows actually recorded.
+ *
+ * A local build has no manifest digest, so the product identity starts with
+ * null. Once a row is written — a dry-run reuse or a real push/reuse — the
+ * identity takes that row's digest. If two targets disagree, or the evidence
+ * already named a different digest, the candidate is not one image and is
+ * refused.
+ */
+export function identityWithReportEntries(identity, entries) {
+  const problems = []
+  const manifests = [...new Set(entries.map(entry => entry?.manifestDigest).filter(value => value != null))]
+  const configs = [...new Set(entries.map(entry => entry?.configDigest).filter(value => value != null))]
+
+  if (manifests.length > 1) problems.push('the delivery targets disagree about the manifest digest')
+  if (configs.length > 1) problems.push('the delivery targets disagree about the config digest')
+  if (identity.manifestDigest != null && manifests[0] != null && identity.manifestDigest !== manifests[0]) {
+    problems.push(`the evidence manifestDigest ${identity.manifestDigest} disagrees with the delivery ${manifests[0]}`)
+  }
+  if (identity.configDigest != null && configs[0] != null && identity.configDigest !== configs[0]) {
+    problems.push(`the evidence configDigest ${identity.configDigest} disagrees with the delivery ${configs[0]}`)
+  }
+  if (problems.length > 0) throw new Error(problems.join('; '))
+
+  return {
+    ...identity,
+    manifestDigest: manifests[0] ?? identity.manifestDigest ?? null,
+    configDigest: configs[0] ?? identity.configDigest ?? null,
+  }
+}
+
+function candidateForReport({ commit, publishProducts, identities }) {
+  return buildReleaseCandidateIdentity({
+    root,
+    requestedProducts: publishProducts,
+    products: publishProducts.map(productId => identities.get(productId)).filter(Boolean),
+    toolingCommit: commit,
+  })
 }
 
 /**
@@ -458,9 +546,29 @@ async function main() {
     return 2
   }
 
-  console.log('preflight: four products match this commit, lockfile and acceptance evidence')
+  console.log(
+    `preflight: ${publishProducts.length} product(s) match this commit, lockfile and acceptance evidence`,
+  )
 
-  /* ---- 2. what the registry says, for all four, before pushing any ------ */
+  /*
+   * The candidate cannot be assembled from a plan alone: each product's
+   * source identity comes from the delivery evidence preflight just accepted.
+   * Refusing here keeps a report from being written about images whose
+   * identity the build never recorded.
+   */
+  let productIdentities
+  try {
+    productIdentities = collectProductIdentities({
+      preflight,
+      products: publishProducts,
+      lockfileSha256,
+    })
+  } catch (error) {
+    console.error(`REFUSED: ${error instanceof Error ? error.message : String(error)}`)
+    return 2
+  }
+
+  /* ---- 2. what the registry says, for every product, before pushing any -- */
   /*
    * Every product on every configured target, before the first push.
    *
@@ -528,6 +636,44 @@ async function main() {
   }
 
   if (dryRun) {
+    const entries = plans.map(plan => ({
+      product: plan.product,
+      target: plan.target,
+      reference: plan.repository,
+      tag: plan.tag,
+      sourceCommit: commit,
+      lockfileSha256,
+      status: plan.action === 'PUSH' ? 'NOT_STARTED' : 'REUSED',
+      manifestDigest: plan.state.manifestDigest ?? null,
+      configDigest: preflight.products.find(entry => entry.product === plan.product)?.imageId,
+      platform: preflight.products.find(entry => entry.product === plan.product)?.platform,
+      supportedPlatforms: preflight.products.find(entry => entry.product === plan.product)?.supportedPlatforms,
+      pulledByDigest: false,
+      registryState: plan.state.status,
+      action: plan.action,
+    }))
+
+    let candidateIdentity
+    try {
+      const identities = new Map(productIdentities)
+      for (const productId of publishProducts) {
+        identities.set(
+          productId,
+          identityWithReportEntries(
+            identities.get(productId),
+            entries.filter(entry => entry.product === productId),
+          ),
+        )
+      }
+
+      candidateIdentity = candidateForReport({ commit, publishProducts, identities })
+      const problems = candidateReportProblems({ candidateIdentity, entries })
+      if (problems.length > 0) throw new Error(problems.join('; '))
+    } catch (error) {
+      console.error(`REFUSED: ${error instanceof Error ? error.message : String(error)}`)
+      return 2
+    }
+
     const report = {
       schema: 'zeus.ecosystem.image-delivery/v1',
       sourceCommit: commit,
@@ -535,23 +681,9 @@ async function main() {
       confirmedAt: new Date().toISOString(),
       dryRun: true,
       conclusion: 'DRY_RUN',
+      candidateIdentity,
       registries,
-      products: plans.map(plan => ({
-        product: plan.product,
-        target: plan.target,
-        reference: plan.repository,
-        tag: plan.tag,
-        sourceCommit: commit,
-        lockfileSha256,
-        status: plan.action === 'PUSH' ? 'NOT_STARTED' : 'REUSED',
-        manifestDigest: plan.state.manifestDigest ?? null,
-        configDigest: preflight.products.find(entry => entry.product === plan.product)?.imageId,
-        platform: preflight.products.find(entry => entry.product === plan.product)?.platform,
-        supportedPlatforms: preflight.products.find(entry => entry.product === plan.product)?.supportedPlatforms,
-        pulledByDigest: false,
-        registryState: plan.state.status,
-        action: plan.action,
-      })),
+      products: entries,
     }
     writeReport(report)
     console.log('')
@@ -568,6 +700,13 @@ async function main() {
     dryRun: false,
     registries,
     products: [],
+  }
+  const identities = new Map(productIdentities)
+  try {
+    report.candidateIdentity = candidateForReport({ commit, publishProducts, identities })
+  } catch (error) {
+    console.error(`REFUSED: ${error instanceof Error ? error.message : String(error)}`)
+    return 2
   }
 
   for (const plan of plans) {
@@ -633,7 +772,7 @@ async function main() {
       break
     }
 
-    report.products.push({
+    const delivered = {
       ...entry,
       status: plan.action === 'REUSE' ? 'REUSED' : 'PUSHED',
       manifestDigest: verification.manifestDigest,
@@ -641,7 +780,28 @@ async function main() {
       platform: verification.platform,
       pulledByDigest: verification.pulledByDigest,
       registryStateBefore: plan.state.status,
-    })
+    }
+
+    try {
+      identities.set(
+        plan.product,
+        identityWithReportEntries(identities.get(plan.product), [delivered]),
+      )
+      report.candidateIdentity = candidateForReport({ commit, publishProducts, identities })
+    } catch (error) {
+      report.products.push({
+        ...entry,
+        status: 'FAILED',
+        manifestDigest: verification.manifestDigest,
+        configDigest: verification.configDigest,
+        detail: `candidate identity: ${error instanceof Error ? error.message : String(error)}`,
+      })
+      writeReport({ ...report, conclusion: 'INCOMPLETE' })
+      console.error(`FAILED  ${plan.tag} — candidate identity: ${error instanceof Error ? error.message : String(error)}`)
+      break
+    }
+
+    report.products.push(delivered)
     writeReport({ ...report, conclusion: 'INCOMPLETE' })
     console.log(
       `${plan.action === 'REUSE' ? 'REUSED' : 'PUSHED'}  ${verification.reference}  (${verification.platform}, config ${String(verification.configDigest).slice(7, 19)})`,
@@ -666,7 +826,32 @@ async function main() {
     report.products.length === expected &&
     report.products.every(entry => entry.status === 'PUSHED' || entry.status === 'REUSED')
 
-  const final = { ...report, conclusion: complete ? 'PUSHED' : 'INCOMPLETE' }
+  let candidateIdentity
+  if (complete) {
+    try {
+      candidateIdentity = candidateForReport({ commit, publishProducts, identities })
+      const problems = candidateReportProblems({ candidateIdentity, entries: report.products })
+      for (const product of candidateIdentity.products) {
+        if (typeof product.manifestDigest !== 'string') {
+          problems.push(`${product.productId} has no manifest digest in the completed candidate`)
+        }
+        if (typeof product.configDigest !== 'string') {
+          problems.push(`${product.productId} has no config digest in the completed candidate`)
+        }
+      }
+      if (problems.length > 0) throw new Error(problems.join('; '))
+    } catch (error) {
+      console.error(`REFUSED: ${error instanceof Error ? error.message : String(error)}`)
+      writeReport({ ...report, conclusion: 'INCOMPLETE' })
+      return 1
+    }
+  }
+
+  const final = {
+    ...report,
+    ...(candidateIdentity ? { candidateIdentity } : {}),
+    conclusion: complete ? 'PUSHED' : 'INCOMPLETE',
+  }
   writeReport(final)
 
   console.log('')

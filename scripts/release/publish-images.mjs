@@ -36,7 +36,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { RELEASE_PRODUCTS, preflightRelease } from './publish-preflight.mjs'
+import { RELEASE_PRODUCTS, preflightRelease, productsForUnit } from './publish-preflight.mjs'
 import {
   archiveConfig,
   archiveRepository,
@@ -378,6 +378,35 @@ async function main() {
   const confirm = value('--confirm')
   const dryRun = args.includes('--dry-run')
 
+  /*
+   * ## The publication names its own set
+   *
+   * These products are released by deployment unit, and the units have
+   * independent release histories: the AI unit's products are not the
+   * Playground's, and neither is published on the other's schedule.
+   *
+   * `--unit ai` publishes what that unit runs; `--all` publishes every product
+   * the contract declares; a product list names them explicitly. The set is
+   * resolved once and used everywhere below — the preflight, the registry
+   * plan, the report and the final count all read it, so a publication cannot
+   * cover one set and report another.
+   */
+  let publishProducts
+  try {
+    const unit = value('--unit')
+    const explicit = args.includes('--products') ? value('--products') : undefined
+    if (unit && explicit) {
+      throw new Error('--unit and --products name the same thing; pass one')
+    }
+    if (unit) publishProducts = productsForUnit(root, unit)
+    else if (explicit) publishProducts = explicit.split(',').map(name => name.trim()).filter(Boolean)
+    else publishProducts = RELEASE_PRODUCTS
+  }
+  catch (error) {
+    console.error(`REFUSED: ${error instanceof Error ? error.message : String(error)}`)
+    return 2
+  }
+
   if (!confirm) {
     console.error('REFUSED: publishing needs --confirm <candidate-sha>: a push is a publication, not a build step')
     return 2
@@ -416,7 +445,7 @@ async function main() {
     root,
     commit,
     lockfileSha256,
-    products: RELEASE_PRODUCTS,
+    products: publishProducts,
     dirtyPaths: dirty,
   })
 
@@ -475,7 +504,7 @@ async function main() {
   const tagSuffix = commit.slice(0, 12)
   const plans = []
   for (const target of targets) {
-    for (const product of RELEASE_PRODUCTS) {
+    for (const product of publishProducts) {
       plans.push(await planProduct({ product, commit, tagSuffix, target }))
     }
   }
@@ -627,7 +656,12 @@ async function main() {
    * a report saying PUSHED while half the addresses 404 is the kind of
    * partial success that gets discovered during an incident.
    */
-  const expected = RELEASE_PRODUCTS.length * targets.length
+  /*
+   * Every product this publication named, at every target it publishes to.
+   * Reading the contract's full list here made a single-unit publication
+   * report INCOMPLETE however completely it succeeded.
+   */
+  const expected = publishProducts.length * targets.length
   const complete =
     report.products.length === expected &&
     report.products.every(entry => entry.status === 'PUSHED' || entry.status === 'REUSED')

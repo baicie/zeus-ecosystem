@@ -27,11 +27,66 @@ export const ISOLATION_REPORT_SCHEMA = 'zeus.ecosystem.deployment-isolation/v1'
 export const ISOLATION_DIMENSION = 'DEPLOYMENT_ISOLATION'
 export const TOPOLOGY_DIMENSION = 'PRODUCTION_TOPOLOGY_COMPATIBILITY'
 
-/** The scenarios a unit must show before its evidence counts. */
+/**
+ * The scenarios a unit must show before its evidence counts.
+ *
+ * ## Why one scenario was not evidence
+ *
+ * This listed `successful-deployment` alone. A successful deployment proves the
+ * happy path stays inside its unit; it proves nothing about the path that hurt
+ * production on 2026-12-01, which was the *rollback* — a failure that renamed
+ * and removed containers it did not own.
+ *
+ * The five failure scenarios are the ones the deployment engine has a distinct
+ * branch for:
+ *
+ *   candidate-startup-failure     compose up succeeds, the container exits
+ *   after-health-failure          the candidate is healthy, acceptance fails
+ *                                 (the production path on 2026-12-02)
+ *   sigkill-after-previous-stop   killed between stopping the previous stack
+ *                                 and starting the candidate
+ *   sigkill-before-acceptance-commit  killed at the last moment before commit
+ *   sigkill-during-recovery       killed while recovering
+ *
+ * The three `sigkill` cases are the ones that exercise the journal-led
+ * `deploy:recover` instead of an in-process rollback, which is the only way to
+ * find a recovery that cannot move a container it renamed.
+ */
 export const REQUIRED_SCENARIOS = Object.freeze({
-  playground: ['successful-deployment'],
-  admin: ['successful-deployment'],
-  ai: ['successful-deployment'],
+  playground: [
+    'successful-deployment',
+    'candidate-startup-failure',
+    'after-health-failure',
+    'sigkill-after-previous-stop',
+    'sigkill-before-acceptance-commit',
+    'sigkill-during-recovery',
+  ],
+  admin: [
+    'successful-deployment',
+    'candidate-startup-failure',
+    'after-health-failure',
+    'sigkill-after-previous-stop',
+    'sigkill-before-acceptance-commit',
+    'sigkill-during-recovery',
+  ],
+  ai: [
+    'successful-deployment',
+    'candidate-startup-failure',
+    'after-health-failure',
+    'sigkill-after-previous-stop',
+    'sigkill-before-acceptance-commit',
+    'sigkill-during-recovery',
+  ],
+})
+
+/** Every scenario the matrix knows how to run, and what it injects. */
+export const SCENARIOS = Object.freeze({
+  'successful-deployment': { injection: 'none' },
+  'candidate-startup-failure': { injection: 'bad-image' },
+  'after-health-failure': { injection: 'after-health' },
+  'sigkill-after-previous-stop': { injection: 'sigkill', at: 'after-previous-stop' },
+  'sigkill-before-acceptance-commit': { injection: 'sigkill', at: 'before-acceptance-commit' },
+  'sigkill-during-recovery': { injection: 'sigkill', at: 'during-recovery' },
 })
 
 /**

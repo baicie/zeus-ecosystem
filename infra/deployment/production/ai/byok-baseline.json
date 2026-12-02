@@ -1,0 +1,52 @@
+{
+  "schema": "zeus.ecosystem.ai-byok-baseline/v1",
+  "unit": "ai",
+  "products": ["ai-workbench"],
+  "mode": "byok-only",
+  "measuredAt": "2026-12-02T17:45:00Z",
+  "measuredFrom": {
+    "host": "82.156.234.84",
+    "container": "zeus-ai-workbench",
+    "containerId": "55bfb6459a280982c3eb85e2e83e8fb9e303bc437890ea30dda7470b066e25f3"
+  },
+  "image": {
+    "registryReference": "ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
+    "manifestDigest": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
+    "configDigest": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
+    "platform": "linux/amd64",
+    "buildRevision": "b7fd3a40412c76dd0723c3edf2e82a190a42f9e1",
+    "coreVersion": "0.2.0-rc.8",
+    "uiVersion": "0.2.0-rc.8",
+    "coreCommit": "c508b035b0bad86d0a587755c36778937608a1ee",
+    "uiCommit": "56ae16497e242dc93e09cdd25598af5c787fb1da"
+  },
+  "identityNote": [
+    "manifestDigest and configDigest are equal because this is a single-platform image: the manifest names one config blob and nothing else.",
+    "A multi-platform index would carry different values, and the deployment checks both — see production-image-identity.mjs."
+  ],
+  "compose": {
+    "project": "zeus-ai-workbench",
+    "service": "ai-workbench",
+    "template": "infra/deployment/production/ai/compose.yml",
+    "ports": "127.0.0.1:8083->80",
+    "readOnly": true,
+    "tmpfs": ["/var/cache/nginx", "/var/run", "/tmp", "/etc/nginx/conf.d"],
+    "network": "zeus-ai-workbench_default"
+  },
+  "runtime": {
+    "persistence": "browser-storage",
+    "serverSideData": "none",
+    "upstream": "the reader's BYOK gateway, never a server-held token",
+    "connectSrc": "ZEUS_BYOK_CONNECT_SRC, default connect-src 'self'"
+  },
+  "pullVerified": {
+    "at": "2026-12-02T09:15:50Z",
+    "how": "docker pull ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c… on the production host, which is how the container that runs now was started"
+  },
+  "restores": {
+    "CURRENT_VERSION_RESTORE": "PENDING",
+    "BYOK_CROSS_VERSION": "NOT_RUN",
+    "historicalHostBacked": "separate asset, see ai-host-baseline.json"
+  },
+  "supersedes": "There is no earlier BYOK baseline. The image the unit ran before it was adopted needed zeus_ai_upstream_token, which BYOK removed, so it cannot start under this compose — see docs/incidents/2026-12-02-adoption-complete.md §5."
+}

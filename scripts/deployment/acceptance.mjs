@@ -765,68 +765,74 @@ async function runProductSmoke(page, entry, context) {
      * fixture; this check is about the deployment.
      */
     /*
-     * ## The composer is the BYOK one now
+     * ## Which workbench this is, decided before asserting on it
      *
-     * This waited for `zw-ai-composer textarea` — the element the Host-backed
-     * build rendered. The BYOK build has no Host and renders
-     * `[data-testid="byok-input"]` instead, so the selector waited forty-five
-     * seconds for a tag the deployed page had stopped rendering and reported the
-     * product as broken.
+     * Two shapes exist and they are deliberately different products:
      *
-     * The test id is what the component promises; the tag name was an
-     * implementation detail of a build that no longer ships.
+     *   Host-backed (full-stack integration)  offers the Agent mode and reads
+     *                                         `/ai-host/`; its composer is
+     *                                         `zw-ai-composer`
+     *   BYOK-only (the production unit)       offers no Agent mode at all and
+     *                                         renders `[data-testid="byok-input"]`
+     *
+     * The checks below used to assume the second and were run against both, so
+     * the integration waited forty-five seconds for a test id that build does
+     * not render, and the production unit would have failed the mirror image.
+     *
+     * The menu is read first because it is what distinguishes them: it exists
+     * in both, and `mode-host` is the fact that differs.
      */
-    await page
-        .locator('[data-testid="byok-input"]')
-        .waitFor({ state: 'visible', timeout: 45_000 });
-
     const hostModeOffered = await page.evaluate(`(() => {
       const menu = document.querySelector('[data-testid="model-menu"]')
       if (!menu) return null
       return menu.querySelector('[data-testid="mode-host"]') !== null
-    })()`);
+    })()`)
     if (hostModeOffered === null) {
-        throw new Error('the workbench did not render its model menu');
+        throw new Error('the workbench did not render its model menu')
     }
+
     if (hostModeOffered) {
-        throw new Error(
-            'the workbench offers the Agent mode, but this unit runs no Host; ' +
-                'the mode was removed on purpose and a build that still shows it is a build that 404s',
-        );
+        /*
+         * The integration shape runs a real Host: the composer it renders is
+         * the Host one, and the deployment it belongs to declares the service
+         * that answers it. Asserting that here is what keeps the integration
+         * from silently becoming a BYOK deployment of a Host-backed product.
+         */
+        await page
+            .locator('zw-ai-composer textarea')
+            .waitFor({ state: 'visible', timeout: 45_000 })
+        return
     }
+
+    /*
+     * The production shape. No Host is deployed, so a build that offered the
+     * mode would send a reader to an endpoint nginx answers 404 for.
+     */
+    await page
+        .locator('[data-testid="byok-input"]')
+        .waitFor({ state: 'visible', timeout: 45_000 })
 
     /*
      * ## BYOK is already the mode; the menu item may not be visible
      *
-     * This waited for `mode-byok` to be visible and clicked it. When the Host
-     * was removed the picker stopped offering a choice: BYOK is the only mode,
-     * so it is pre-selected and the menu item renders `aria-checked="true"` —
-     * present in the DOM, hidden on screen, because a menu that offers one
-     * option nobody can switch away from is not a menu.
-     *
-     * Waiting for visible on it timed out against a workbench that was in
-     * exactly the state this check exists to confirm.
-     *
-     * What matters is that BYOK is the selected mode and its composer is on
-     * screen. The Host mode's absence is asserted above, so a build that
-     * offered it would already have failed.
+     * With the Host gone the picker stopped offering a choice: BYOK is
+     * pre-selected and its menu item renders `aria-checked="true"` — in the
+     * DOM, hidden on screen, because a menu with one option nobody can switch
+     * away from is not a menu.
      */
-    const byokMode = page.locator('[data-testid="mode-byok"]');
-    const byokChecked = await byokMode.getAttribute('aria-checked');
-    if (byokChecked === 'true') {
-        /* Already selected — nothing to switch. */
-    }
-    else if (await byokMode.isVisible()) {
-        await byokMode.click();
-    }
-    else {
-        throw new Error('the workbench offers BYOK as neither the selected mode nor a visible choice');
+    const byokMode = page.locator('[data-testid="mode-byok"]')
+    const byokChecked = await byokMode.getAttribute('aria-checked')
+    if (byokChecked !== 'true') {
+        if (!(await byokMode.isVisible())) {
+            throw new Error('the workbench offers BYOK as neither the selected mode nor a visible choice')
+        }
+        await byokMode.click()
     }
 
-    const providerPanel = page.locator('[data-testid="byok-composer"]');
-    await providerPanel.waitFor({ state: 'visible', timeout: 20_000 });
-    if (await providerPanel.count() === 0) {
-        throw new Error('the BYOK provider panel did not open');
+    const providerPanel = page.locator('[data-testid="byok-composer"]')
+    await providerPanel.waitFor({ state: 'visible', timeout: 20_000 })
+    if ((await providerPanel.count()) === 0) {
+        throw new Error('the BYOK provider panel did not open')
     }
 }
 

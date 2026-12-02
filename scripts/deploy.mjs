@@ -136,6 +136,16 @@ const root = resolve(import.meta.dirname, '..')
 const PRODUCT_ORDER = ['playground', 'admin', 'ai-host', 'ai-workbench']
 
 /**
+ * The products a full-stack simulation runs.
+ *
+ * `full-stack` is the local integration shape and the only shape a simulation
+ * deploys: `host-validation/compose.yml` declares all four services, and an
+ * integration run that started only some of them would not be exercising the
+ * file it exists to exercise.
+ */
+const SIMULATE_PRODUCTS = ['playground', 'admin', 'ai-host', 'ai-workbench']
+
+/**
  * The products a deployment manifest names, in the acceptance's own terms.
  *
  * The Playground image serves two manifest products — the trusted host and the
@@ -852,6 +862,23 @@ async function stageSimulate(values) {
   const out = resolve(values.out ?? defaultOutput('simulate'))
   mkdirSync(out, { recursive: true })
   const pair = pairIdentity()
+  /*
+   * ## A simulation deploys the full-stack shape, and says so
+   *
+   * The transaction reads three values to build its immutable scope: the
+   * deployment unit, the measured topology and the products the plan publishes.
+   * The production stage resolves all three from the approved plan; this stage
+   * never did. It read them anyway, so `deploy:simulate` died with
+   * `productionUnit is not defined` before it resolved an image — the command
+   * existed in `package.json` and had not run since the scope work landed.
+   *
+   * A simulation is the full stack by definition: four products, one compose
+   * file, a project it creates itself. Naming that here is what makes the
+   * scope construction below a statement instead of an assumption.
+   */
+  const productionUnit = values.unit ?? 'full-stack'
+  const topology = readTopology(root)
+  const plannedProducts = SIMULATE_PRODUCTS
   const images = resolveImages({
     tags: {
       playground: values.playground ?? `zeus-playground:${values.tag ?? 'local'}`,
@@ -1262,6 +1289,36 @@ async function stageLocal(values) {
 
   for (const productId of PRODUCT_ORDER) {
     console.log(`building ${productId}…`)
+    /*
+     * ## The local integration builds the same workbench production runs
+     *
+     * The AI unit is BYOK-only in production, and its nginx template answers
+     * `/ai-host/` with 404 on purpose. Building the integration with
+     * `ZEUS_AI_HOST_MODE=on` produced a page that requests that path and a proxy
+     * that refuses it, so the integration reported the workbench as failing on a
+     * request only its own build makes.
+     *
+     * A Host-backed build is a different product — it is what the Host protocol
+     * tests drive, from a fixture, and it is not the shape this compose runs.
+     * The integration therefore builds what production runs.
+     */
+    /*
+     * ## The local stack's own origins, when the caller names none
+     *
+     * The Playground image compiles its sandbox origin into the bundle, and the
+     * Dockerfile refuses to build without one — correctly, because a default
+     * is wrong behind any proxy. The local integration is the one place where
+     * the origin is known: `host-validation/compose.yml` publishes the host on
+     * 8080 and the sandbox on 8081, on loopback.
+     *
+     * An explicit value still wins, so a caller can point the integration at a
+     * different pair of ports.
+     */
+    if (productId === 'playground') {
+      process.env.VITE_ZEUS_SANDBOX_URL ??= 'http://127.0.0.1:8081/sandbox.html'
+      process.env.VITE_ZEUS_SANDBOX_ORIGIN ??= 'http://127.0.0.1:8081'
+      process.env.VITE_ZEUS_PLAYGROUND_HOST_ORIGINS ??= 'http://127.0.0.1:8080'
+    }
     const result = await buildProduct({
       root,
       productId,
@@ -2604,7 +2661,16 @@ async function stageProduction(values) {
       unit: productionUnit,
       composeProject: topology.units[productionUnit].composeProject,
       products: digests,
-      candidateId: approvedPlan.candidateId,
+      /*
+       * The candidate the transaction ran, not the plan's.
+       *
+       * The journal derives its candidate from what the run resolved; the plan
+       * carries `candidateIdentity`'s, and the two are different numbers. The
+       * adoption names what production is running, so it must agree with the
+       * journal it came from — otherwise no reader can match the record to the
+       * transaction that produced it.
+       */
+      candidateId: report.candidateId ?? approvedPlan.candidateId,
       evidenceSha256: sha256OfFile(evidenceFile),
       ecosystemCommit: approvedPlan.ecosystemCommit,
     })

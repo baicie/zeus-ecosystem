@@ -440,6 +440,19 @@ export async function buildProduct(options) {
     tag = 'local',
     push = false,
     skipHealth = false,
+    /*
+     * ## Arguments this build needs and the contract does not require
+     *
+     * `buildArgs` in `products.json` is a required list: every entry must be
+     * set, because a missing Playground sandbox origin produces an image whose
+     * preview cannot load. Not every build input is like that.
+     *
+     * `ZEUS_AI_HOST_MODE` is the other kind. `off` is a valid and deliberate
+     * value — it is the production unit — and the Dockerfile defaults to it.
+     * Only the full-stack integration needs `on`, and requiring every caller to
+     * set it would make a production build depend on an integration detail.
+     */
+    extraBuildArgs = {},
   } = options
 
   const declaration = readProducts(root)
@@ -491,6 +504,18 @@ export async function buildProduct(options) {
     resolvedBuildArgs[name] = value
     return ['--build-arg', `${name}=${value}`]
   })
+  /*
+   * The optional arguments, recorded the same way.
+   *
+   * A value that is not set is not passed: the Dockerfile's default is the
+   * contract for those, and passing an empty string would override it with
+   * nothing.
+   */
+  for (const [name, value] of Object.entries(extraBuildArgs)) {
+    if (value === undefined || value === null || value === '') continue
+    resolvedBuildArgs[name] = String(value)
+    buildArgs.push('--build-arg', `${name}=${value}`)
+  }
 
   /*
    * The target platform, or the build host's own.

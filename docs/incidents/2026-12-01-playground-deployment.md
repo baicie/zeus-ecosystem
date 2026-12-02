@@ -9,7 +9,8 @@ that window
 fixed — see [`2026-12-02-playground-adoption-attempts.md`](./2026-12-02-playground-adoption-attempts.md),
 which found two of the fixes incomplete: the rollback could not remove a
 container it had renamed, and the snapshot replay restarted the candidate
-· **production adoption not started**
+· production adoption **completed 2026-12-02** — see
+[`2026-12-02-adoption-complete.md`](./2026-12-02-adoption-complete.md)
 
 ---
 

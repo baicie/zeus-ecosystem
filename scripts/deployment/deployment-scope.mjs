@@ -169,7 +169,7 @@ function canonicalJson(value) {
  * is wrong in three ways should say so in one message, because the operator is
  * about to change the plan, not the host.
  */
-export function buildDeploymentScope({ unit, topology, layout, products }) {
+export function buildDeploymentScope({ unit, topology, layout, products, projectName }) {
   const problems = []
 
   if (typeof unit !== 'string' || unit.length === 0) {
@@ -186,7 +186,21 @@ export function buildDeploymentScope({ unit, topology, layout, products }) {
            * compose has always used.
            */
           products: ['playground', 'admin', 'ai-host', 'ai-workbench'],
-          composeProject: 'zeus-host-validation',
+          /*
+           * ## A caller may run the full-stack shape under its own project
+           *
+           * The production units take their project name from the topology,
+           * which describes what is actually running and must not be renamed.
+           * `full-stack` is not a production unit — it is the local integration
+           * shape — and a simulation runs it under a run-scoped project so two
+           * runs, or a run and a leftover, cannot see each other's containers.
+           *
+           * Refusing the name produced a scope that expected
+           * `zeus-host-validation` while the compose had created
+           * `zeus-simulate-…`, so the first cleanup of a simulated deployment
+           * was refused by the guard as a foreign project.
+           */
+          composeProject: projectName ?? 'zeus-host-validation',
           composeFile: 'infra/deployment/host-validation/compose.yml',
           services: ['playground', 'admin', 'ai-host', 'ai-workbench'],
           startOrder: ['playground', 'admin', 'ai-host', 'ai-workbench'],

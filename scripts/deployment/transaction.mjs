@@ -141,6 +141,13 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
             topology: options.topology ?? LOCAL_TOPOLOGY,
             layout,
             products: options.products ?? localScopeProducts(options),
+            /*
+             * The project name the caller runs under, for the shapes that may
+             * choose one. A production unit's name comes from the topology and
+             * this is ignored; the full-stack shape accepts it so a simulation
+             * can run under a run-scoped project.
+             */
+            projectName: options.projectName,
         });
         /*
          * A unit with an image it does not publish, or no image for one it
@@ -261,6 +268,21 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
                     .map(([key, digest]) => `${key}=${digest}`),
             ].join('\n'),
         );
+        /*
+         * ## The report carries the candidate this transaction ran
+         *
+         * The journal derives its candidate from what the run resolved — the
+         * core and ui commits, the layout digest, the compose digest and the
+         * image set. An approved plan carries a different value, computed by
+         * `candidateIdentity` from the release pair, the lockfile and the
+         * images, and the two are not the same number.
+         *
+         * The adoption record is a fact about production and must name the
+         * candidate production is running. It read the plan's value, so every
+         * `adopted.json` named a candidate no journal had recorded — a record
+         * that cannot be matched to the transaction that produced it.
+         */
+        reportBase.candidateId = journalState.candidateId;
         /*
          * For a local run there is no layout *file* — `createLocalLayout`
          * builds the topology in memory — so the layout itself is written

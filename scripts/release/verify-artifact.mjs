@@ -46,6 +46,7 @@ export function verifyPublishedArtifact({
   expectedImageId,
   expectedPlatform,
   expectedRevision,
+  productId,
   /*
    * When the caller knows the repository root, the revision check accepts a
    * build from a commit that changed no product build input. Without it the
@@ -151,7 +152,12 @@ export function verifyPublishedArtifact({
      * published.
      */
     const equivalence = root
-      ? sourceVerdict({ root, recorded: String(revision), tree: expectedRevision })
+      ? sourceVerdict({
+          root,
+          recorded: String(revision),
+          tree: expectedRevision,
+          ...(productId ? { product: productId } : {}),
+        })
       : { state: 'STALE' }
 
     if (equivalence.state !== 'EQUIVALENT') {

@@ -168,3 +168,50 @@ describe('pushing one product', () => {
     })
   })
 })
+
+describe('classifying a present tag', () => {
+  const identity = { revision: 'a'.repeat(40), platform: 'linux/amd64' }
+
+  test('reuses only when the registry config digest is the local one', async () => {
+    /*
+     * Revision and platform say the tag names the same source and
+     * architecture, not the same bytes. `verifyPublishedArtifact` compares the
+     * config digest after pulling, so a dry-run REUSE that skipped it could
+     * report success and fail after a real push.
+     */
+    const { classifyPresentTag } = await import('../release/publish-images.mjs')
+    const same = classifyPresentTag({
+      tag: 'ccr.example.com/zeus123/admin:abc123',
+      remoteIdentity: identity,
+      localIdentity: identity,
+      remoteConfigDigest: CONFIG,
+      localConfigDigest: CONFIG,
+    })
+    assert.equal(same.action, 'REUSE')
+
+    const rebuilt = classifyPresentTag({
+      tag: 'ccr.example.com/zeus123/admin:abc123',
+      remoteIdentity: identity,
+      localIdentity: identity,
+      remoteConfigDigest: `sha256:${'c'.repeat(64)}`,
+      localConfigDigest: CONFIG,
+    })
+    assert.equal(rebuilt.action, 'REFUSE')
+    assert.match(rebuilt.why, /config digest/)
+    assert.match(rebuilt.why, /not overwritten/)
+  })
+
+  test('refuses a different revision or platform before considering the digest', async () => {
+    const { classifyPresentTag } = await import('../release/publish-images.mjs')
+    const verdict = classifyPresentTag({
+      tag: 'ccr.example.com/zeus123/admin:abc123',
+      remoteIdentity: { revision: 'b'.repeat(40), platform: 'linux/amd64' },
+      localIdentity: identity,
+      remoteConfigDigest: CONFIG,
+      localConfigDigest: CONFIG,
+    })
+
+    assert.equal(verdict.action, 'REFUSE')
+    assert.match(verdict.why, /a published tag is not overwritten/)
+  })
+})

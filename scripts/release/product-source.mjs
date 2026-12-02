@@ -81,18 +81,60 @@ export function pathspecs(paths) {
   })
 }
 
-export const BUILD_INPUT_PATHS = [
-  'apps/*/src/',
-  'apps/*/vite.config.ts',
-  'apps/*/vite.config.mjs',
-  'apps/*/package.json',
-  'apps/*/index.html',
-  'apps/*/Dockerfile',
+export const SHARED_BUILD_INPUT_PATHS = [
   'infra/contracts/',
   'pnpm-lock.yaml',
   'pnpm-workspace.yaml',
   'package.json',
+  '.npmrc',
 ]
+
+export const BUILD_INPUT_PATHS = [
+  'apps/*/src/',
+  'apps/*/vite.config.ts',
+  'apps/*/vite.config.mjs',
+  'apps/*/vite.config.js',
+  'apps/*/package.json',
+  'apps/*/index.html',
+  'apps/*/Dockerfile',
+  ...SHARED_BUILD_INPUT_PATHS,
+]
+
+/**
+ * The build inputs one product reads.
+ *
+ * A product release is independent of its siblings: a change under
+ * `apps/ai-workbench` says nothing about the bytes in the Playground image.
+ * The old global path list made every product stale for any sibling edit,
+ * which is the coupling unit-scoped publishing exists to remove.
+ */
+export function productBuildInputPaths(root, productId, { dockerfile } = {}) {
+  if (typeof productId !== 'string' || productId === '') {
+    throw new Error('productId is required to resolve build inputs')
+  }
+
+  const contract = readJson(join(resolve(root), 'infra/contracts/products.json'))
+  const declared = (contract?.products ?? []).find(product => product.productId === productId)
+  const file = dockerfile ?? declared?.dockerfile ?? `apps/${productId}/Dockerfile`
+
+  return [
+    ...new Set([
+      `apps/${productId}/src/`,
+      `apps/${productId}/vite.config.ts`,
+      `apps/${productId}/vite.config.mjs`,
+      `apps/${productId}/vite.config.js`,
+      `apps/${productId}/package.json`,
+      `apps/${productId}/index.html`,
+      file,
+      ...SHARED_BUILD_INPUT_PATHS,
+    ]),
+  ]
+}
+
+/** The git pathspec form of one product's build inputs. */
+export function productInputPathspecs(root, productId) {
+  return pathspecs(productBuildInputPaths(root, productId))
+}
 
 /** Extensions a build can execute. A data file cannot import another module. */
 const MODULE_EXTENSIONS = ['.mjs', '.js', '.cjs', '.ts', '.tsx', '.mts', '.cts']
@@ -192,6 +234,113 @@ export function productBuildClosure(root, appIds) {
   return new Set([...seen].map(file => relative(top, file).split('\\').join('/')))
 }
 
+/**
+ * Every blob in a commit, keyed by repository-relative path.
+ *
+ * The closure at a commit cannot be computed from the working tree: a file
+ * that exists today may not exist in the commit the evidence names, and an
+ * import that was removed since would be read as if it were still a build
+ * input. One tree read makes the digest reproducible from the commit alone.
+ */
+function gitTree(root, commit) {
+  const output = git(root, ['ls-tree', '-r', '-z', commit])
+  const entries = new Map()
+
+  for (const raw of output.split('\0').filter(Boolean)) {
+    const match = /^(\d+) ([a-z]+) ([0-9a-f]{40,64})\t(.+)$/.exec(raw)
+    if (!match) throw new Error(`git returned an unreadable tree entry for ${commit}`)
+    const [, mode, type, object, path] = match
+    entries.set(path, { mode, type, object })
+  }
+
+  return entries
+}
+
+/**
+ * The relative import closure of one product at one commit.
+ *
+ * Same walk as `productBuildClosure`, with the file set read from git instead
+ * of from disk. `tree` is injectable so a caller that already read the commit
+ * does not read it twice.
+ */
+export function productBuildClosureAtCommit(root, productId, commit, tree = gitTree(root, commit)) {
+  const entries = []
+  const appPrefix = `apps/${productId}/src/`
+
+  for (const config of ['vite.config.ts', 'vite.config.mjs', 'vite.config.js']) {
+    const file = `apps/${productId}/${config}`
+    if (tree.has(file)) entries.push(file)
+  }
+  for (const [path, entry] of tree) {
+    if (path.startsWith(appPrefix) && entry.type === 'blob' && MODULE_EXTENSIONS.includes(extname(path))) {
+      entries.push(path)
+    }
+  }
+
+  const seen = new Set()
+  const stack = [...entries]
+  while (stack.length > 0) {
+    const file = stack.pop()
+    const entry = tree.get(file)
+    if (seen.has(file) || !entry || entry.type !== 'blob') continue
+    seen.add(file)
+
+    const source = git(root, ['cat-file', 'blob', entry.object])
+    IMPORT_SPECIFIER.lastIndex = 0
+    let match
+    while ((match = IMPORT_SPECIFIER.exec(source)) !== null) {
+      const specifier = match[1] ?? match[2] ?? match[3]
+      if (!specifier.startsWith('.')) continue
+      const base = join(dirname(file), specifier)
+      const candidates = [
+        base,
+        ...MODULE_EXTENSIONS.map(extension => base + extension),
+        ...MODULE_EXTENSIONS.map(extension => join(base, `index${extension}`)),
+      ]
+      const hit = candidates.find(candidate => tree.get(candidate)?.type === 'blob')
+      if (hit) stack.push(hit)
+    }
+  }
+
+  return seen
+}
+
+/**
+ * The blobs that form one product's build identity at a commit.
+ *
+ * This is the single definition both the STALE verdict and
+ * `sourceInputsSha256` use. It contains the product's own source and config,
+ * its Dockerfile, the shared contracts and resolution files, and every
+ * relative import reachable from its vite config.
+ */
+export function productBuildInputFilesAtCommit({ root, productId, commit, dockerfile }) {
+  const top = resolve(root)
+  const tree = gitTree(top, commit)
+  const wanted = new Set()
+
+  for (const path of productBuildInputPaths(top, productId, { dockerfile })) {
+    if (path.endsWith('/')) {
+      for (const candidate of tree.keys()) {
+        if (candidate.startsWith(path)) wanted.add(candidate)
+      }
+    } else if (tree.has(path)) {
+      wanted.add(path)
+    }
+  }
+
+  for (const path of productBuildClosureAtCommit(top, productId, commit, tree)) {
+    if (tree.get(path)?.type === 'blob') wanted.add(path)
+  }
+
+  if (![...wanted].some(path => path.startsWith(`apps/${productId}/src/`))) {
+    throw new Error(`git has no blobs for product ${productId} at ${commit}`)
+  }
+
+  return [...wanted]
+    .map(path => [path, tree.get(path)])
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+}
+
 function extname(name) {
   const index = name.lastIndexOf('.')
   return index === -1 ? '' : name.slice(index)
@@ -227,7 +376,7 @@ function readJson(file) {
  * `EQUIVALENT` is not a weaker `CURRENT` dressed up: it carries the diff that
  * proves it, so a reader can check the claim instead of trusting it.
  */
-export function sourceVerdict({ root, recorded, tree }) {
+export function sourceVerdict({ root, recorded, tree, product }) {
   if (typeof recorded !== 'string' || !/^[0-9a-f]{40}$/.test(recorded)) {
     return { state: 'UNSTAMPED', why: 'the record names no source commit' }
   }
@@ -238,17 +387,18 @@ export function sourceVerdict({ root, recorded, tree }) {
     return { state: 'CURRENT', recorded, tree, changed: [] }
   }
 
-  const diff = changedBuildInputs({ root, from: recorded, to: tree })
+  const diff = changedBuildInputs({ root, from: recorded, to: tree, product })
   if (diff.state !== 'COMPARED') {
     return { state: 'UNKNOWN', recorded, tree, why: diff.why }
   }
   if (diff.changed.length === 0) {
-    return { state: 'EQUIVALENT', recorded, tree, changed: [] }
+    return { state: 'EQUIVALENT', recorded, tree, ...(product ? { product } : {}), changed: [] }
   }
   return {
     state: 'STALE',
     recorded,
     tree,
+    ...(product ? { product } : {}),
     changed: diff.changed,
     why: `${diff.changed.length} product build input(s) changed between ${recorded.slice(0, 12)} and ${tree.slice(0, 12)}`,
   }
@@ -282,10 +432,11 @@ export function sourceVerdict({ root, recorded, tree }) {
  * changed files happened to be reachable from a config — which is why the bug
  * survived: it looked like the closure was doing its job.
  */
-export function changedBuildInputs({ root, from, to }) {
+export function changedBuildInputs({ root, from, to, product }) {
   let names
   try {
-    names = git(root, ['diff', '--name-only', from, to, '--', ...pathspecs(BUILD_INPUT_PATHS)])
+    const specs = product ? productInputPathspecs(root, product) : pathspecs(BUILD_INPUT_PATHS)
+    names = git(root, ['diff', '--name-only', from, to, '--', ...specs])
   } catch (error) {
     return {
       state: 'UNKNOWN',
@@ -297,10 +448,24 @@ export function changedBuildInputs({ root, from, to }) {
 
   /*
    * A commit outside `apps/` can still be a build input when a config imports
-   * it. The closure is taken at the *tree* being read, which is the right side:
-   * a script that became a build input in `to` is a build input for `to`.
+   * it. For one product the closure is the union of both commits: a file the
+   * old build read and the new build no longer reads still changed the bytes
+   * the image was built from.
    */
-  const { closure } = buildInputs(root)
+  let closure
+  try {
+    closure = product
+      ? new Set([
+          ...productBuildClosureAtCommit(root, product, from),
+          ...productBuildClosureAtCommit(root, product, to),
+        ])
+      : buildInputs(root).closure
+  } catch (error) {
+    return {
+      state: 'UNKNOWN',
+      why: `git could not read the build-input closure between ${String(from).slice(0, 12)} and ${String(to).slice(0, 12)}: ${String(error?.message ?? error).slice(0, 200)}`,
+    }
+  }
   let outside = []
   try {
     outside = git(root, ['diff', '--name-only', from, to]).split('\n').filter(Boolean)
@@ -313,6 +478,46 @@ export function changedBuildInputs({ root, from, to }) {
   }
 
   return { state: 'COMPARED', changed: changed.sort() }
+}
+
+/**
+ * Drops dirty paths that belong to products this publication is not releasing.
+ *
+ * `git status` is repository-wide. A Playground-only release was refused by an
+ * uncommitted change under `apps/ai-workbench`, which is the working-tree
+ * version of the same sibling-coupling defect `sourceVerdict` had. The
+ * selected products' own inputs and the shared contracts/lockfiles are kept;
+ * everything else is another unit's tree.
+ */
+export function filterDirtyPathsForProducts({ root, products, dirtyPaths = [] }) {
+  if (!Array.isArray(dirtyPaths) || dirtyPaths.length === 0) return []
+  if (!Array.isArray(products) || products.length === 0) return [...dirtyPaths]
+
+  const exact = new Set()
+  const prefixes = []
+
+  const add = path => {
+    if (path.endsWith('/')) prefixes.push(path)
+    else exact.add(path)
+  }
+
+  for (const product of products) {
+    for (const path of productBuildInputPaths(root, product)) add(path)
+    for (const path of productBuildClosure(root, [product])) add(path)
+  }
+
+  return dirtyPaths.filter(line => {
+    const raw = String(line)
+    /*
+     * `git status --porcelain` normally begins with two status columns. The
+     * publish script trims the whole output, which removes the leading space
+     * from the first line (`" M apps/x"` becomes `"M apps/x"`). Both shapes
+     * are the same record, so accept one or two status characters.
+     */
+    const match = /^[ MARCUD?!]{1,2} (.+)$/.exec(raw)
+    const path = (match ? match[1] : raw).split(' -> ').pop()
+    return exact.has(path) || prefixes.some(prefix => path.startsWith(prefix))
+  })
 }
 
 /**

@@ -35,7 +35,7 @@
  */
 import { execFileSync } from 'node:child_process'
 
-import { sourceVerdict } from './product-source.mjs'
+import { filterDirtyPathsForProducts, sourceVerdict } from './product-source.mjs'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -118,6 +118,8 @@ export function checkProductSet(requested) {
  * saying so here is better than publishing three of four.
  */
 export function productsForUnit(root, unitId) {
+  if (unitId === 'all') return [...RELEASE_PRODUCTS]
+
   const contract = JSON.parse(readFileSync(join(root, 'infra/contracts/products.json'), 'utf8'))
   const unit = contract.deploymentUnits?.[unitId]
   if (!unit) {
@@ -194,7 +196,12 @@ export function preflightProduct({ root, product, commit, lockfileSha256, tag })
    * every build input is what makes two commits the same product.
    */
   if (evidence.appCommit !== commit) {
-    const equivalence = sourceVerdict({ root, recorded: evidence.appCommit, tree: commit })
+    const equivalence = sourceVerdict({
+      root,
+      recorded: evidence.appCommit,
+      tree: commit,
+      product,
+    })
     if (equivalence.state !== 'EQUIVALENT') {
       problems.push(
         `the evidence was built from ${String(evidence.appCommit).slice(0, 12)}, this tree is ${commit.slice(0, 12)}` +
@@ -253,7 +260,12 @@ export function preflightProduct({ root, product, commit, lockfileSha256, tag })
         'it was built from cannot be published as a candidate',
     )
   } else if (image.revision !== commit) {
-    const equivalence = sourceVerdict({ root, recorded: image.revision, tree: commit })
+    const equivalence = sourceVerdict({
+      root,
+      recorded: image.revision,
+      tree: commit,
+      product,
+    })
     if (equivalence.state !== 'EQUIVALENT') {
       problems.push(
         `${tag} was built from ${image.revision.slice(0, 12)}, this tree is ${commit.slice(0, 12)}; ` +
@@ -310,10 +322,11 @@ export function preflightRelease({ root, commit, lockfileSha256, products = RELE
   const setProblems = checkProductSet(products)
   problems.push(...setProblems)
 
-  if (dirtyPaths.length > 0) {
+  const relevantDirty = filterDirtyPathsForProducts({ root, products, dirtyPaths })
+  if (relevantDirty.length > 0) {
     problems.push(
-      `${dirtyPaths.length} uncommitted change(s) under the build inputs: ${dirtyPaths.slice(0, 5).join(', ')}` +
-        (dirtyPaths.length > 5 ? ', …' : ''),
+      `${relevantDirty.length} uncommitted change(s) under the build inputs: ${relevantDirty.slice(0, 5).join(', ')}` +
+        (relevantDirty.length > 5 ? ', …' : ''),
     )
   }
 
@@ -331,8 +344,11 @@ export function preflightRelease({ root, commit, lockfileSha256, products = RELE
    * this whole task removes.
    */
   for (const product of products) {
-    if (!existsSync(join(root, DOCKERFILES[product]))) {
-      problems.push(`${DOCKERFILES[product]} does not exist; ${product} cannot be rebuilt from this tree`)
+    const dockerfile = DOCKERFILES[product]
+    if (!dockerfile) {
+      problems.push(`${product} has no known Dockerfile; it cannot be rebuilt from this tree`)
+    } else if (!existsSync(join(root, dockerfile))) {
+      problems.push(`${dockerfile} does not exist; ${product} cannot be rebuilt from this tree`)
     }
   }
 
@@ -365,7 +381,7 @@ export function preflightRelease({ root, commit, lockfileSha256, products = RELE
     const evidencedCore = new Set(perProduct.map(entry => entry.evidence?.coreCommit).filter(Boolean))
     const evidencedUi = new Set(perProduct.map(entry => entry.evidence?.uiCommit).filter(Boolean))
     if (evidencedCore.size > 1 || evidencedUi.size > 1) {
-      problems.push('the four delivery records disagree about the Core or UI commit')
+      problems.push('the delivery records disagree about the Core or UI commit')
     }
     for (const [side, evidenced] of [['core', evidencedCore], ['ui', evidencedUi]]) {
       const fromContract = pair[side]?.commit
@@ -375,11 +391,6 @@ export function preflightRelease({ root, commit, lockfileSha256, products = RELE
         )
       }
     }
-  }
-
-  const evidenceCommits = new Set(perProduct.map(entry => entry.evidence?.appCommit).filter(Boolean))
-  if (evidenceCommits.size > 1) {
-    problems.push(`the four delivery records disagree about the source commit: ${[...evidenceCommits].map(c => c.slice(0, 12)).join(', ')}`)
   }
 
   return {

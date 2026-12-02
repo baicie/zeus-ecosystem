@@ -24,7 +24,8 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 
-import { requiredEvidenceForUnit } from '../deployment/release-evidence.mjs'
+import { EVIDENCE_FOR_UNIT, requiredEvidenceForUnit } from '../deployment/release-evidence.mjs'
+import { productBuildInputFilesAtCommit } from './product-source.mjs'
 
 export const PRODUCT_RELEASE_IDENTITY_SCHEMA = 'zeus.ecosystem.product-release-identity/v1'
 export const RELEASE_CANDIDATE_IDENTITY_SCHEMA = 'zeus.ecosystem.release-candidate-identity/v1'
@@ -105,10 +106,11 @@ function releaseIdentity(side, pair) {
 /**
  * The git blobs that decide one product build, sorted by path.
  *
- * The app directory, its Dockerfile, the pair contract, the lockfile and the
- * root package.json are the inputs named by the release brief. The Dockerfile
- * may live inside the app directory; duplicates are collapsed by path so a
- * file cannot contribute twice.
+ * The path list is `product-source.mjs`'s, not a second copy: the product's
+ * source and config, its Dockerfile, the shared contracts and resolution
+ * files, and every relative import reachable from its vite config. If the
+ * STALE verdict and this digest used different lists, an image could be
+ * equivalent to a tree and still carry an identity no rebuild would reproduce.
  */
 export function sourceInputBlobs({ root = process.cwd(), productId, sourceCommit, dockerfile }) {
   const top = resolve(root)
@@ -126,62 +128,7 @@ export function sourceInputBlobs({ root = process.cwd(), productId, sourceCommit
     throw new Error(`git has no commit ${sourceCommit}; sourceInputsSha256 cannot be computed`)
   }
 
-  const paths = [
-    ...new Set([
-      `apps/${productId}`,
-      dockerfile ?? `apps/${productId}/Dockerfile`,
-      'infra/contracts/published-pair.json',
-      'pnpm-lock.yaml',
-      'package.json',
-    ]),
-  ]
-
-  const blobs = new Map()
-  const missing = []
-
-  for (const path of paths) {
-    let output
-    try {
-      output = git(top, ['ls-tree', '-r', '-z', sourceCommit, '--', path])
-    } catch (error) {
-      throw new Error(
-        `git could not read ${path} at ${sourceCommit}: ${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-
-    const entries = output.split('\0').filter(Boolean)
-    if (entries.length === 0) {
-      missing.push(path)
-      continue
-    }
-
-    for (const entry of entries) {
-      const match = /^(\d+) ([a-z]+) ([0-9a-f]{40,64})\t(.+)$/.exec(entry)
-      if (!match) {
-        throw new Error(`git returned an unreadable tree entry for ${path} at ${sourceCommit}`)
-      }
-
-      const [, mode, type, object, objectPath] = match
-      if (type !== 'blob') {
-        throw new Error(`${objectPath} is a ${type}, not a blob; sourceInputsSha256 covers files only`)
-      }
-      if (blobs.has(objectPath) && blobs.get(objectPath).object !== object) {
-        throw new Error(`git returned two different blobs for ${objectPath}`)
-      }
-      blobs.set(objectPath, { mode, type, object })
-    }
-  }
-
-  if (missing.length > 0) {
-    throw new Error(
-      `git has no blobs for ${missing.join(', ')} at ${sourceCommit}; sourceInputsSha256 cannot be computed`,
-    )
-  }
-  if (blobs.size === 0) {
-    throw new Error(`git has no blobs for product ${productId} at ${sourceCommit}`)
-  }
-
-  return [...blobs.entries()].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+  return productBuildInputFilesAtCommit({ root: top, productId, commit: sourceCommit, dockerfile })
 }
 
 /** A reproducible digest over the product's git blobs at `sourceCommit`. */
@@ -390,7 +337,38 @@ export function releaseScope(root, requestedProducts) {
     .map(product => product.productId)
     .filter(productId => required.has(productId))
 
-  return { deploymentUnits, requiredProducts }
+  return {
+    deploymentUnits,
+    requiredProducts,
+    requiredEvidence: requiredEvidenceForScope(top, deploymentUnits, requiredProducts),
+  }
+}
+
+/**
+ * The union of unit evidence plus any explicitly selected product that has
+ * its own evidence contract but is not part of a deployment unit.
+ *
+ * `ai-host` is the reference product with `deploymentUnit: null`. It is
+ * published by name, and `EVIDENCE_FOR_UNIT['ai-host']` names the four
+ * checks its release must carry. Deriving evidence from deployment units
+ * alone dropped all four because the unit list was empty.
+ */
+export function requiredEvidenceForScope(root, deploymentUnits, requiredProducts) {
+  const merged = requiredEvidenceForUnits(deploymentUnits, { root })
+  const seen = new Set(merged.map(requirement => requirement.id))
+  const contract = readJson(join(resolve(root), 'infra/contracts/products.json'))
+  const byId = new Map((contract.products ?? []).map(product => [product.productId, product]))
+
+  for (const productId of requiredProducts) {
+    if (byId.get(productId)?.deploymentUnit != null) continue
+    for (const requirement of EVIDENCE_FOR_UNIT[productId] ?? []) {
+      if (seen.has(requirement.id)) continue
+      seen.add(requirement.id)
+      merged.push({ ...requirement })
+    }
+  }
+
+  return merged
 }
 
 /**
@@ -545,7 +523,8 @@ export function buildReleaseCandidateIdentity(options = {}) {
     toolingCommit,
     topologySha256: providedTopology ?? topologySha256(top, deploymentUnits),
     composeSha256: providedCompose ?? composeSha256(top, deploymentUnits),
-    requiredEvidence: providedEvidence ?? requiredEvidenceForUnits(deploymentUnits, { root: top }),
+    requiredEvidence:
+      providedEvidence ?? requiredEvidenceForScope(top, deploymentUnits, requiredProducts),
   }
 
   const validation = validateReleaseCandidateIdentity(candidate)

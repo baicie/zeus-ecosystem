@@ -196,7 +196,13 @@ next process a story nobody verified.
 
 ---
 
-## 8. Not done
+## 8. Not done — as of 2026-12-01
+
+This section records the state at the time of the incident. The production
+cutover was completed on 2026-12-02; see
+[`2026-12-02-adoption-complete.md`](./2026-12-02-adoption-complete.md). The
+observation period opened then and is tracked in `docs/r26-final-status.md`.
+The failure record above is unchanged.
 
 - **The production cutover has not started.** The Playground, Admin and AI
   units have all been deployed to in an isolated topology and all pass; none has

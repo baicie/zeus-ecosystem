@@ -168,9 +168,25 @@ async function read(page: Page) {
    */
   await page.getByTestId('open-settings').click()
   await page.getByTestId('settings-page').waitFor()
+  /*
+   * `vault.refresh()` is asynchronous: the panel paints `empty` first and
+   * replaces it when IndexedDB answers. Reading the attribute once, right
+   * after the page appears, can therefore see `empty` for a vault that is
+   * about to report `locked` — which made a real, persisted vault look lost.
+   * Wait for the settled state this check is about.
+   */
   const state = await page
-    .getByTestId('vault-state')
-    .getAttribute('data-status')
+    .waitForFunction(
+      () => {
+        const status = document
+          .querySelector('[data-testid="vault-state"]')
+          ?.getAttribute('data-status')
+        return status === 'locked' || status === 'unlocked' ? status : null
+      },
+      null,
+      { timeout: 15_000 },
+    )
+    .then(handle => handle.jsonValue() as Promise<string>)
     .catch(() => null)
   let vault = state === 'unlocked'
   if (state === 'locked') {
@@ -248,9 +264,25 @@ async function fresh(page: Page) {
 
   await page.getByTestId('open-settings').click()
   await page.getByTestId('settings-page').waitFor()
+  /*
+   * The same asynchronous first paint as `read`. A fresh profile must settle
+   * on `empty`; `null` means the state never rendered and is not a conclusion
+   * about the vault's absence.
+   */
   const state = await page
-    .getByTestId('vault-state')
-    .getAttribute('data-status')
+    .waitForFunction(
+      () => {
+        const status = document
+          .querySelector('[data-testid="vault-state"]')
+          ?.getAttribute('data-status')
+        return status === 'locked' || status === 'unlocked' || status === 'empty'
+          ? status
+          : null
+      },
+      null,
+      { timeout: 15_000 },
+    )
+    .then(handle => handle.jsonValue() as Promise<string>)
     .catch(() => null)
   /*
    * `provider-list` is rendered after IndexedDB finishes loading. Reading it

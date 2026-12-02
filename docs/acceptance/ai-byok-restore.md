@@ -104,4 +104,17 @@ Desktop 的模拟执行不算这个独立环境。
 
 不得宣称 E3 已完成，除非有一份恢复报告同时满足：`passed: true`、
 `browserPersistence.ran: true`、`linuxAmd64Qualified: true`、`e3Status: "QUALIFIED"`。
-本次文档与静态测试收尾没有运行 Docker restore，也没有生成这样的报告。
+
+## 2026-12-03 实际运行
+
+`node scripts/deployment/restore-byok-baseline.mjs` 在 macOS arm64 上实际执行：
+
+- production compose 拉起 `linux/amd64` 镜像，页面与镜像身份匹配；
+- 容器销毁并由同一 digest 重建，容器 id 改变；
+- `read` 用同一口令解锁 vault，thread 与 provider profile 均存在；
+- `fresh` 新 profile 三项均为空；
+- 报告 `passed: true`，但 `linuxAmd64Qualified: false`、`e3Status: "ENVIRONMENT_BLOCKED"`。
+
+因此本次证明了恢复机制，不证明 E3。报告见 `temp/deploy/production/ai/restore.json`。
+第一次真实运行曾在 `read` 中把 vault 的异步首帧 `empty` 误读为“vault 丢失”；检查器现在
+等待 `vault-state` 落定为 `locked`/`unlocked` 再判断，产品数据本身仍在 IndexedDB 中。

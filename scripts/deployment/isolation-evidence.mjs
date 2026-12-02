@@ -184,10 +184,35 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
         }
       }
       else {
+        if (match.failureActuallyInjected !== true) {
+          problems.push(`${unit}/${scenario}: the report does not record the failure being injected`)
+        }
         if (match.targetAcceptance !== 'FAILED_AS_INJECTED') {
           problems.push(
             `${unit}/${scenario}: the injected failure did not happen (${JSON.stringify(match.targetAcceptance)})`,
           )
+        }
+        /*
+         * A sigkill scenario whose process was not killed is a `--fail-at`
+         * exception wearing the scenario's name. The matrix records the real
+         * signal and the checkpoint; the evidence has to carry both, or the
+         * claim "recovery was exercised by a separate process" is unsupported.
+         */
+        if (scenario.startsWith('sigkill-')) {
+          if (match.processKilled !== true) {
+            problems.push(`${unit}/${scenario}: the deployment process was not killed`)
+          }
+          if (typeof match.killCheckpoint !== 'string' || match.killCheckpoint === '') {
+            problems.push(`${unit}/${scenario}: no kill checkpoint was recorded`)
+          }
+        }
+        /*
+         * The startup-failure scenario is the image path. A `before-up`
+         * injection stops the previous stack and never creates a candidate, so
+         * it must not be accepted as the candidate starting and failing.
+         */
+        if (scenario === 'candidate-startup-failure' && match.candidateVariant !== 'bad') {
+          problems.push(`${unit}/${scenario}: the candidate was not the unstartable image`)
         }
         /*
          * "The unit came back" has two honest answers, and the transaction's
@@ -237,8 +262,20 @@ export function buildIsolationReport({
     scenario: entry.scenario,
     targetAcceptance: entry.targetAcceptance,
     targetRecovery: entry.targetRecovery ?? 'NOT_APPLICABLE',
+    failureActuallyInjected: entry.failureActuallyInjected === true,
+    processKilled: entry.processKilled === true,
+    ...(entry.killCheckpoint ? { killCheckpoint: entry.killCheckpoint } : {}),
+    ...(entry.candidateVariant ? { candidateVariant: entry.candidateVariant } : {}),
+    /*
+     * The arrays travel with the summary. A count alone cannot distinguish
+     * "no event was observed" from "the event stream was not read", and that
+     * is the substitution Task C8 refuses. The counts below stay for readers;
+     * the arrays are what the validator re-reads.
+     */
+    foreignContainerEvents: [...(entry.foreignContainerEvents ?? [])],
+    foreignDataMutations: [...(entry.foreignDataMutations ?? [])],
     foreignContainerMutations: (entry.foreignContainerEvents ?? []).length,
-    foreignDataMutations: (entry.foreignDataMutations ?? []).length,
+    foreignDataMutationCount: (entry.foreignDataMutations ?? []).length,
     foreignServicesAvailable: entry.foreignServicesAvailable === true,
     /*
      * The same rule the pass/fail check applies, in one expression: a

@@ -32,6 +32,20 @@ RUN corepack enable && corepack prepare "pnpm@${PNPM_VERSION}" --activate
 ARG ZEUS_APP_COMMIT
 ENV ZEUS_APP_COMMIT=${ZEUS_APP_COMMIT}
 
+# ## Which product this image is
+#
+# `vite.config.ts` folds `__ZEUS_AI_HOST_MODE__` from this variable. `on` builds
+# the Host-backed workbench — the shape `host-validation/compose.yml` runs, with
+# an `ai-host` service beside it — and anything else builds the BYOK-only
+# production unit.
+#
+# It was never passed, so every image was BYOK-only, including the ones the
+# full-stack integration started. That integration then reported the workbench
+# as failing on `GET /ai-host/health`, which is the request a Host-backed build
+# makes and a BYOK build must not.
+ARG ZEUS_AI_HOST_MODE=off
+ENV ZEUS_AI_HOST_MODE=${ZEUS_AI_HOST_MODE}
+
 # Manifests first, so a source-only change reuses the install layer.
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json .npmrc ./
 COPY apps/ai-workbench/package.json apps/ai-workbench/package.json

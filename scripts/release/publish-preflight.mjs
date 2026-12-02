@@ -77,9 +77,28 @@ const readJson = file => {
  * order is normalised: a caller may name them in any order, but it must name
  * exactly these.
  */
+/**
+ * The requested set, against the products that exist.
+ *
+ * ## What changed, and what did not
+ *
+ * This required all four products in every publication, and refused any set
+ * that was not exactly them. That is the right rule for a release of the whole
+ * stack and the wrong one for the product architecture this repository has:
+ * three deployment units, each with its own products, each with its own
+ * release history. Publishing the AI unit meant satisfying Playground's release
+ * evidence, which is not a thing the AI unit can do.
+ *
+ * What still holds, because each one prevents a real mistake:
+ *
+ *   * an unknown product — a typo publishes nothing and looks like success
+ *   * a duplicate — the same product twice is two records for one image
+ *   * an empty set — a publication that names nothing is not a publication
+ */
 export function checkProductSet(requested) {
   const problems = []
   if (!Array.isArray(requested)) return ['the product list is not an array']
+  if (requested.length === 0) return ['the product list is empty; a publication must name what it publishes']
 
   const seen = new Set()
   for (const product of requested) {
@@ -88,11 +107,29 @@ export function checkProductSet(requested) {
     if (!RELEASE_PRODUCTS.includes(product)) problems.push(`${JSON.stringify(product)} is not a release product (${RELEASE_PRODUCTS.join(', ')})`)
   }
 
-  for (const product of RELEASE_PRODUCTS) {
-    if (!seen.has(product)) problems.push(`${product} is missing from the publication set`)
-  }
-
   return problems
+}
+
+/**
+ * The products a deployment unit releases.
+ *
+ * Derived from the contract so a new unit does not need a second list. A unit
+ * whose products are not all release products is a configuration error, and
+ * saying so here is better than publishing three of four.
+ */
+export function productsForUnit(root, unitId) {
+  const contract = JSON.parse(readFileSync(join(root, 'infra/contracts/products.json'), 'utf8'))
+  const unit = contract.deploymentUnits?.[unitId]
+  if (!unit) {
+    throw new Error(
+      `${JSON.stringify(unitId)} is not a deployment unit; known: ${Object.keys(contract.deploymentUnits ?? {}).join(', ')}, all`,
+    )
+  }
+  const products = unit.products ?? []
+  if (products.length === 0) {
+    throw new Error(`the ${unitId} unit declares no products`)
+  }
+  return products
 }
 
 /**
@@ -280,13 +317,26 @@ export function preflightRelease({ root, commit, lockfileSha256, products = RELE
     )
   }
 
-  for (const product of RELEASE_PRODUCTS) {
+  /*
+   * ## The set the caller asked for, not the four products
+   *
+   * `products` was a parameter and these two loops read `RELEASE_PRODUCTS`
+   * anyway, so asking to publish one unit still required all four Dockerfiles
+   * and all four delivery records — a single-unit release could not be
+   * prepared, let alone published, from a tree that builds only that unit.
+   *
+   * The independent deployment units are the reason the parameter exists: the
+   * AI unit's products and the Playground's are different sets with different
+   * release histories, and forcing them to share one commit is the coupling
+   * this whole task removes.
+   */
+  for (const product of products) {
     if (!existsSync(join(root, DOCKERFILES[product]))) {
       problems.push(`${DOCKERFILES[product]} does not exist; ${product} cannot be rebuilt from this tree`)
     }
   }
 
-  const perProduct = RELEASE_PRODUCTS.map(product =>
+  const perProduct = products.map(product =>
     preflightProduct({
       root,
       product,

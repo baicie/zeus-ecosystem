@@ -92,12 +92,17 @@ jobs:
           ZEUS_APP_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
+          # The generators write to the path they are given and do not create
+          # its parent; a missing directory is a failure the workflow should
+          # make impossible rather than report.
+          mkdir -p temp/demos
           node scripts/release/admin-demo-snapshot.mjs \
             --out temp/demos/demo-snapshot.json
 
       - name: Record the AI session
         run: |
           set -euo pipefail
+          mkdir -p temp/demos
           NODE_OPTIONS=--experimental-sqlite pnpm --filter @zeus-ecosystem/ai-workbench \
             exec tsx scripts/release/ai-demo-recording.ts \
             --out temp/demos/ai-demo-recording.json \

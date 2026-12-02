@@ -21,7 +21,8 @@
  * demos workflow did before R6) makes the published metadata name a commit that
  * never built this bundle.
  */
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
@@ -221,6 +222,15 @@ try {
     assets,
   }
 
+  /*
+   * The parent directory is this script's to create.
+   *
+   * `--out temp/demos/x.json` on a clean checkout failed with ENOENT, which
+   * reads as "the recording could not be produced" when the recording was
+   * fine and only its directory was missing. A caller should not have to know
+   * that writing a file needs somewhere to write it.
+   */
+  mkdirSync(dirname(values.out), { recursive: true })
   writeFileSync(values.out, `${JSON.stringify(recording, null, 2)}\n`)
   console.info(
     `ai demo recording: ${snapshot.events.length} events, ${Object.keys(assets).length} assets -> ${values.out}`,

@@ -259,13 +259,30 @@ export function isAllowedDeploymentUrl(value, mode, allowedHosts = [], allowedPo
         return false;
     }
 }
-export function decideAcceptance(mode, results) {
+/**
+ * The verdict, from what each product reported.
+ *
+ * ## The expected count is the deployment's, not the stack's
+ *
+ * This compared `results.length` against the four products a full stack runs.
+ * A unit deployment runs one or two, so the Playground's two `ONLINE_PASS`
+ * results were counted as an incomplete set and the whole acceptance came back
+ * `NOT_ACCEPTED` — with `blockers: []`, because nothing had failed. The report
+ * said the products passed and the decision said they had not.
+ *
+ * `expected` is what this deployment declared it runs. Absent keeps the
+ * full-stack behaviour, which is what a local simulation is.
+ */
+export function decideAcceptance(mode, results, expected) {
     if (results.some(result => result.status === 'FAIL')) {
         return 'NOT_ACCEPTED';
     }
     if (results.some(result => result.status === 'BLOCKED'))
         return 'BLOCKED';
-    const passed = results.length === DEPLOYMENT_PRODUCTS.length &&
+    const required = Array.isArray(expected) && expected.length > 0
+        ? DEPLOYMENT_PRODUCTS.filter(product => expected.includes(product))
+        : DEPLOYMENT_PRODUCTS;
+    const passed = results.length === required.length &&
         results.every(result => result.status !== 'NOT_RUN');
     if (!passed)
         return 'NOT_ACCEPTED';
@@ -334,7 +351,7 @@ export async function runDeploymentAcceptance(options) {
             manifest,
         }));
     }
-    const decision = decideAcceptance(options.mode, results);
+    const decision = decideAcceptance(options.mode, results, options.manifestProducts);
     const blockers = results
         .filter(result => result.status === 'FAIL' ||
         result.status === 'BLOCKED' ||

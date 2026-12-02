@@ -5,8 +5,8 @@
 **Outage** the first attempt left Playground down for ~4 minutes; the second left
 it serving an image whose preview could not load
 **Severity** production degradation, one of three public products
-**Status** engine defects fixed and tested · the adoption itself is **not**
-complete
+**Status** superseded — all three units were adopted later the same day; see
+[](./2026-12-02-adoption-complete.md)
 
 ---
 

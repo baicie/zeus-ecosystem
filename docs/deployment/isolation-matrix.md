@@ -68,17 +68,28 @@ Eighteen cases: three units, six scenarios each.
 | Scenario | Injects | What it is for |
 | --- | --- | --- |
 | `successful-deployment` | none | the happy path stays inside its project |
-| `candidate-startup-failure` | `before-up` | the candidate never runs; the previous stack returns |
+| `candidate-startup-failure` | `matrix-bad` image | the candidate is created and exits before health; the previous stack returns |
 | `after-health-failure` | `after-health` | the candidate is healthy and acceptance refuses it — the 2026-12-02 path |
-| `sigkill-after-previous-stop` | `before-up` | killed with the previous stack down |
-| `sigkill-before-acceptance-commit` | `after-acceptance` | killed at the last moment before commit |
-| `sigkill-during-recovery` | `after-backup` | killed with backups made and nothing switched |
+| `sigkill-after-previous-stop` | real SIGKILL at `AFTER_ALL_PREVIOUS_STOPPED` | killed with the previous stack down |
+| `sigkill-before-acceptance-commit` | real SIGKILL at `BEFORE_ACCEPTANCE_COMMIT` | killed at the last moment before commit |
+| `sigkill-during-recovery` | real SIGKILL at `DURING_RECOVERY` | killed after the rollback began and before it repaired containers |
 
-The `sigkill` names describe the *window* the failure leaves the host in. The
-injection is the transaction's own `--fail-at`, which reaches the transaction
-through `stageIsolation` only: the `production` stage refuses it outright, and
-the isolation run uses a topology copy whose project names, state directories,
-data directories and ports all carry the run id.
+The `sigkill` names describe the *window* the failure leaves the host in. Those
+three cases set `ZEUS_TEST_CHECKPOINTS`, wait for the marker the transaction
+writes and send SIGKILL to the deployment process. Recovery is then a separate
+`deploy.mjs recover` invocation reading the journal the dead process left — a
+`--fail-at` exception caught by the transaction's own rollback would not
+exercise that entry point.
+
+`candidate-startup-failure` derives `matrix-bad` from the real candidate:
+the same filesystem and labels, with an entrypoint that exits immediately.
+Compose creates the container, it exits, health never passes, and the
+transaction restores the previous stack.
+
+Checkpoints are accepted through `stageIsolation` only. The production stage
+refuses `ZEUS_TEST_CHECKPOINTS` before it reads it, and the isolation run uses
+a topology copy whose project names, state directories, data directories and
+ports all carry the run id.
 
 ## 3. What a case asserts
 
@@ -106,9 +117,28 @@ A report from an earlier tooling commit is not evidence for this one: the
 release candidate compares `toolingCommit` and `scopePolicySha256` against its
 own.
 
+The release evidence file is written from the matrix, not hand-edited:
+
+```
+node scripts/deployment/write-isolation-evidence.mjs \
+  --matrix temp/deploy/isolation-r26-final/isolation-matrix.json
+```
+
+It refuses a diagnostic selection, a non-passing run, a missing unit/scenario
+or a report whose cases do not re-derive as 18 PASS rows.
+
 ## 5. What has actually been run
 
-2026-12-02: the matrix was extended to the eighteen cases and refused to start
-because the only images available were two tags for the same build. Baseline
-images were then built from `b7fd3a4` so the comparison is real; the run that
-uses them is the next step, and its report is the evidence.
+2026-12-02: the matrix was extended to eighteen cases. A first complete run
+was 2 PASS / 16 FAIL; all four defects it exposed were fixed, and a re-run was
+started.
+
+2026-12-03: `ZEUS_MATRIX_RUN=r26final3` passed 18/18 on tooling commit
+`da7ddbc30c51` — a macOS arm64 Docker engine against `linux/arm64` baseline and
+candidate images. All three SIGKILL cases recorded `processKilled: true` at
+their named checkpoint and were recovered by a separate `deploy:recover`
+process. Every failure case recorded `failureActuallyInjected: true`; the three
+startup-failure cases used `candidateVariant: "bad"`. In all 18 cases
+`foreignContainerEvents` and `foreignDataMutations` were empty and every
+foreign unit kept answering. The report records the host platform; it does not
+claim the run was on Linux AMD64.

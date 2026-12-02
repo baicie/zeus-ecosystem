@@ -1,6 +1,6 @@
 # R26.Final 结项状态
 
-**截至** 2026-12-03 05:05 CST（2026-12-02 21:05 UTC）
+**截至** 2026-12-03 05:40 CST（2026-12-02 21:40 UTC）
 **结论** **未完成，不能标记结项。**
 
 工程整改、十八场景隔离、AI BYOK 跨版本、AI 当前版本 E3、单元级发布代码、
@@ -60,9 +60,10 @@ Workspace 存在、事故前写入时间早于事故，只能降低疑虑，不�
 
 ### 观察期（I）
 
-- 起点：`2026-12-02T08:04:36Z`（三单元实际 COMMITTED/StartedAt 最早者）
-- 已观察：约 13.0h / 48h（第 7 个样本，`2026-12-02T20:50:01Z`）
-- 最早完成：`2026-12-04T08:04:36Z`
+- 起点：playground `2026-12-02T08:04:36Z`、admin `2026-12-02T08:30:40Z`、
+  ai `2026-12-02T09:15:50Z`（各自实际 StartedAt）
+- 已观察：全单元最小值约 12.4h / 48h（第 9 个样本，`2026-12-02T21:40:57Z`）
+- 最早完成：`2026-12-04T09:15:50Z`（最晚单元满 48h）
 - 样本：三端点 HTTP 200，Admin DB `ok`，零重启，无异常
 
 `OBSERVATION_COMPLETE=IN_PROGRESS`。不能用文档时间或当前健康状态代替观察期。
@@ -209,17 +210,17 @@ schema `zeus.ecosystem.ai-rehearsal/v1`，`passed=true`：
 
 | 状态 | 判定 | 依据 |
 | --- | --- | --- |
-| ENGINEERING_COMPLETE | PASS | 656/656 tests，exit 0，EQUIVALENT |
+| ENGINEERING_COMPLETE | PASS | 659/659 tests，exit 0 |
 | PRODUCT_ACCEPTED | PASS | browser-gates、visual、cross-version、persistence-contract 全 PASS |
 | DEPLOYMENT_ISOLATION_PASS | PASS | 18/18 cases，tooling `79b67e0` |
 | DEPLOYMENT_REHEARSED | PASS | simulate PASS，LOCAL_VALIDATED |
 | DELIVERY_READY | INCOMPLETE | release-evidence bundle STALE；无生产 registry 发布 |
 | PRODUCTION_ACCEPTED | FAIL | 三份 adopted candidateId 与 Journal 漂移 |
-| OBSERVATION_COMPLETE | IN_PROGRESS | 13.0h / 48h |
+| OBSERVATION_COMPLETE | IN_PROGRESS | 12.4h / 48h（全单元最小值） |
 | LEGACY_REMOVED | BLOCKED | J4 保留条件未满足 |
 
-工程测试报告：`temp/release/unit-tests.json`，`sourceCommit=050e345`，656 passed、
-0 failed、0 skipped。产品候选：`temp/release-candidate.json`，仅有
+工程测试报告：`temp/release/unit-tests.json`，659 passed、0 failed、0 skipped，
+报告在最终代码 HEAD 上重跑。产品候选：`temp/release-candidate.json`，仅有
 `image-delivery` 与 `production-authorization` 两项未 PASS。
 
 ## 8. CI 与证据
@@ -233,19 +234,19 @@ AI Apps。`BYOK Restore E3` 在 `0b99364` 上 success（run `46966250025`）。
 - `docs/acceptance/deployment-isolation.json`：18/18，tooling `79b67e0`
 - `docs/acceptance/r26-final-lifecycle.json`：八态，当前 HEAD
 - `docs/acceptance/r26-final-release-rehearsal.json`：隔离 registry 发布演练
-- `temp/release/unit-tests.json`：656/656，`sourceCommit=050e345`
+- `temp/release/unit-tests.json`：659/659
 - `temp/r26-final-production-recheck.json`：生产只读复核
 - `temp/deploy/production/ai/restore.json`：E3 `QUALIFIED`
 - `temp/rehearsal/byok-cross-version-2026-12-02T20-34-31-909Z-18481.json`：
   BYOK 跨版本
 - `temp/deploy/isolation-r26-final6/isolation-matrix.json`：最终矩阵原始报告
-- `temp/deploy/production/observation.json`：7 个观察样本
+- `temp/deploy/production/observation.json`：9 个观察样本
 
 ## 9. 剩余阻断与结论
 
 | 阻断 | 为什么现在不能关闭 |
 | --- | --- |
-| 观察期 | 已观察 13.0h / 48h，最早 2026-12-04T08:04:36Z 才满 |
+| 观察期 | 全单元最小 12.4h / 48h，最早 2026-12-04T09:15:50Z 才满 |
 | A2 接管记录 | candidateId 漂移、两份 evidence 缺失、无 journal 绑定；不得伪造或静默改写 |
 | 生产 BYOK | CSP 无外部 Gateway origin；无商业 Provider 凭据，LIVE_BLOCKED |
 | 生产发布 | 无生产 primary registry 配置/授权，DELIVERY_READY 未完成 |

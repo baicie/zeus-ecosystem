@@ -46,11 +46,23 @@ export const TOPOLOGY_DIMENSION = 'PRODUCTION_TOPOLOGY_COMPATIBILITY'
  *   sigkill-after-previous-stop   killed between stopping the previous stack
  *                                 and starting the candidate
  *   sigkill-before-acceptance-commit  killed at the last moment before commit
- *   sigkill-during-recovery       killed while recovering
+ *   sigkill-during-recovery       killed inside the rollback
  *
  * The three `sigkill` cases are the ones that exercise the journal-led
  * `deploy:recover` instead of an in-process rollback, which is the only way to
  * find a recovery that cannot move a container it renamed.
+ *
+ * ## What the matrix can and cannot do about `sigkill-during-recovery`
+ *
+ * `DURING_RECOVERY` is a checkpoint, and checkpoints are refused outside a
+ * local deployment. The matrix runs the online transaction — the unit boundary
+ * it measures belongs to a production deployment — so it cannot park there.
+ * It injects `after-health` instead: a candidate that was healthy and failed
+ * acceptance, which puts the transaction on the same rollback path the kill
+ * would have interrupted. What that does not cover is the kill landing
+ * *between* two repair steps; that ordering is measured by
+ * `scripts/release/recovery-checkpoints.mjs` in local mode, and the evidence
+ * says which is which rather than claiming the online run covered both.
  */
 export const REQUIRED_SCENARIOS = Object.freeze({
   playground: [
@@ -78,6 +90,17 @@ export const REQUIRED_SCENARIOS = Object.freeze({
     'sigkill-during-recovery',
   ],
 })
+
+/**
+ * The recovery verdicts a failure scenario may end in and still count.
+ *
+ * `ROLLED_BACK` is the obvious one. `NOTHING_TO_ROLL_BACK` is the transaction's
+ * `FAILED` status, written when the failure landed before SWITCHING: no
+ * container was stopped, so the previous stack is untouched and there is
+ * nothing to restore. Both mean "the unit is as it was"; the difference is
+ * whether it had to be restored.
+ */
+export const RECOVERED_OUTCOMES = Object.freeze(['ROLLED_BACK', 'NOTHING_TO_ROLL_BACK'])
 
 /** Every scenario the matrix knows how to run, and what it injects. */
 export const SCENARIOS = Object.freeze({
@@ -151,8 +174,21 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
             `${unit}/${scenario}: the injected failure did not happen (${JSON.stringify(match.targetAcceptance)})`,
           )
         }
-        if (match.targetRecovery !== 'ROLLED_BACK') {
-          problems.push(`${unit}/${scenario}: the unit did not roll back (${JSON.stringify(match.targetRecovery)})`)
+        /*
+         * "The unit came back" has two honest answers, and the transaction's
+         * own status says which. `ROLLED_BACK` is a rollback that ran and
+         * restored the previous set; `NOTHING_TO_ROLL_BACK` is a failure that
+         * landed before the first container was stopped, reported as `FAILED`
+         * because there was nothing to undo. Demanding `ROLLED_BACK` for the
+         * latter fails a scenario for not undoing something it never did.
+         *
+         * Anything else — `ROLLBACK_FAILED`, `NOT_REACHED`, `UNKNOWN` — is a
+         * unit that may not be answering, and it fails.
+         */
+        if (!RECOVERED_OUTCOMES.includes(match.targetRecovery)) {
+          problems.push(
+            `${unit}/${scenario}: the unit did not come back (${JSON.stringify(match.targetRecovery)})`,
+          )
         }
       }
     }
@@ -192,12 +228,14 @@ export function buildIsolationReport({
     /*
      * The same rule the pass/fail check applies, in one expression: a
      * successful deployment passes acceptance, a failure scenario shows the
-     * injection and the rollback, and neither may touch a foreign resource.
+     * injection and comes back (rolled back, or never touched), and neither may
+     * touch a foreign resource.
      */
     verdict:
       (entry.scenario === 'successful-deployment'
         ? entry.targetAcceptance === 'PASS'
-        : entry.targetAcceptance === 'FAILED_AS_INJECTED' && entry.targetRecovery === 'ROLLED_BACK') &&
+        : entry.targetAcceptance === 'FAILED_AS_INJECTED' &&
+          RECOVERED_OUTCOMES.includes(entry.targetRecovery)) &&
       (entry.foreignContainerEvents ?? []).length === 0 &&
       (entry.foreignDataMutations ?? []).length === 0 &&
       entry.foreignServicesAvailable === true

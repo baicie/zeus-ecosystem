@@ -5,7 +5,8 @@
 **报告** `temp/deploy/production/ai/restore.json`
 **静态契约** `scripts/__tests__/deployment/byok-restore-contract.test.mjs`
 
-本页描述恢复门禁的边界。它不构成一次 E3 通过记录。
+本页描述恢复门禁的边界。2026-12-03 已在独立 Linux AMD64 CI 主机上取得
+`CURRENT_VERSION_RESTORE=QUALIFIED`；macOS 本地运行仍只证明恢复机制。
 
 ## 同版本恢复，不是跨版本
 
@@ -15,8 +16,9 @@
 - `kind: "CURRENT_VERSION_RESTORE"`
 - `notA: "cross-version rehearsal"`
 
-因此它不是跨版本升级演练。仓库里只有一个 BYOK 镜像；把同一版本运行两次不能证明
-`BYOK_CROSS_VERSION`。后者的状态仍是 `NOT_RUN`，除非另有明确的跨版本报告。
+因此它不是跨版本升级演练。把同一版本运行两次不能证明 `BYOK_CROSS_VERSION`；
+后者由独立的 `7d439e7 → 当前候选 → 7d439e7` 真实浏览器报告证明为 `PASS`，
+本页仍只描述同版本恢复。
 
 ## 隔离的 production compose 实例
 
@@ -89,7 +91,7 @@ ok: checked.vault && checked.thread && checked.providerProfile
 此外还有 `browserPersistence`，其中 `read` 的 `ok` 必须同时满足上述三项；`passed` 只代表
 本地恢复机制通过，不等同于 E3 通过。
 
-## 当前 macOS arm64 与 E3
+## 两个环境：本地机制与 E3 资格
 
 当前开发机是 macOS arm64。即使 Docker Desktop 能运行 `linux/amd64` 容器，
 `process.platform` 仍是 `darwin`、`process.arch` 仍是 `arm64`，不满足
@@ -100,14 +102,20 @@ e3Status: "ENVIRONMENT_BLOCKED"
 ```
 
 真实的 E3 必须在独立的 Linux AMD64 host 和 Linux AMD64 Docker engine 上运行。Docker
-Desktop 的模拟执行不算这个独立环境。
+Desktop 的模拟执行不算这个独立环境，因此本地报告不能单独满足 E3。
 
-不得宣称 E3 已完成，除非有一份恢复报告同时满足：`passed: true`、
+E3 只有在同一份恢复报告同时满足以下四项时才成立：`passed: true`、
 `browserPersistence.ran: true`、`linuxAmd64Qualified: true`、`e3Status: "QUALIFIED"`。
+
+`BYOK Restore E3` 工作流在 GitHub 托管的 `ubuntu-24.04`（linux/x64，Docker
+linux/x86_64）上运行了同一脚本。它拉取生产 digest、用 production compose 启动隔离
+project、销毁容器、按同一 digest 重建，并用同一 Chromium profile 验证 vault、thread
+与 provider profile；全新 profile 的三项均为空。该报告满足上述四项，因此
+`CURRENT_VERSION_RESTORE` 记为 `QUALIFIED`。
 
 ## 2026-12-03 实际运行
 
-`node scripts/deployment/restore-byok-baseline.mjs` 在 macOS arm64 上实际执行：
+本地 `node scripts/deployment/restore-byok-baseline.mjs` 在 macOS arm64 上实际执行：
 
 - production compose 拉起 `linux/amd64` 镜像，页面与镜像身份匹配；
 - 容器销毁并由同一 digest 重建，容器 id 改变；
@@ -115,6 +123,17 @@ Desktop 的模拟执行不算这个独立环境。
 - `fresh` 新 profile 三项均为空；
 - 报告 `passed: true`，但 `linuxAmd64Qualified: false`、`e3Status: "ENVIRONMENT_BLOCKED"`。
 
-因此本次证明了恢复机制，不证明 E3。报告见 `temp/deploy/production/ai/restore.json`。
+因此本地运行证明了恢复机制，不证明 E3。
+
+GitHub Actions `BYOK Restore E3`（run
+[46966250025](https://github.com/baicie/zeus-ecosystem/actions/runs/46966250025)）在
+独立 Linux AMD64 主机上重复了同一真实流程：
+
+- `environment.platform=linux`、`environment.arch=x64`、Docker `linux/x86_64`；
+- `imageIdentity=sha256:5a3ba00c…`，两个容器 id 不同，且都运行该镜像；
+- `browserPersistence.write/read/fresh` 全部 `passed: true`；
+- `e3Status: "QUALIFIED"`、`problems: []`。
+
+仓库中的 `temp/deploy/production/ai/restore.json` 是这次 E3 运行的报告。
 第一次真实运行曾在 `read` 中把 vault 的异步首帧 `empty` 误读为“vault 丢失”；检查器现在
 等待 `vault-state` 落定为 `locked`/`unlocked` 再判断，产品数据本身仍在 IndexedDB 中。

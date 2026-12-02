@@ -62,24 +62,36 @@
     "how": "docker pull ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c… on the production host, which is how the container that runs now was started"
   },
   "restores": {
-    "CURRENT_VERSION_RESTORE": "MECHANISM_PASS_E3_ENVIRONMENT_BLOCKED",
-    "BYOK_CROSS_VERSION": "NOT_RUN",
+    "CURRENT_VERSION_RESTORE": "QUALIFIED",
+    "BYOK_CROSS_VERSION": "PASS",
     "historicalHostBacked": "separate asset, see ai-host-baseline.json",
     "currentVersionRestoreEvidence": {
-      "at": "2026-12-02T17:58:55.479Z",
+      "at": "2026-12-02T20:44:26.612Z",
       "report": "temp/deploy/production/ai/restore.json",
       "mechanism": "production-compose",
       "what": "pulled the recorded digest for linux/amd64, started it with the production compose in an isolated project, served it, destroyed the container, recreated it from the same digest and served it again",
-      "e3Status": "ENVIRONMENT_BLOCKED",
-      "linuxAmd64Qualified": false,
-      "environment": "darwin/arm64 host, linux/aarch64 Docker engine, linux/amd64 image",
-      "whyNotQualified": "E3 requires an independent linux/amd64 host and Docker engine. Docker Desktop emulation is a real restore result for the mechanism, not an E3 qualification.",
+      "e3Status": "QUALIFIED",
+      "linuxAmd64Qualified": true,
+      "environment": "linux/x64 host, linux/x86_64 Docker engine, linux/amd64 image",
+      "where": "GitHub-hosted ubuntu-24.04 runner, independent of the production host",
+      "workflowRun": "https://github.com/baicie/zeus-ecosystem/actions/runs/46966250025",
       "browserPersistence": {
         "ran": true,
         "how": "a real Chromium profile created a vault, saved a provider and sent a message on the first container; after the container was destroyed and recreated, the same profile unlocked the same vault with the same passphrase and still had the thread and provider profile",
         "freshControl": "a brand-new profile saw no vault, no thread and no provider profile",
         "why": "the container is stateless, so two identical responses prove the image, not the restore; the data a restore must preserve is in the browser"
       }
+    },
+    "crossVersionEvidence": {
+      "at": "2026-12-02T20:34:31.909Z",
+      "report": "temp/rehearsal/byok-cross-version-2026-12-02T20-34-31-909Z-18481.json",
+      "baseline": "ccr.ccs.tencentyun.com/zeus123/ai-workbench:7d439e7",
+      "baselineImageId": "sha256:03d099df90be1d14dda53690e5ff2d30498562055a6628c9f181042b58cd8816",
+      "candidate": "zeus-ai-workbench:local",
+      "candidateImageId": "sha256:00a1383ea13676fd26704a777943c856c6a9aafcbb9e6556e5f1c5c55d47c8bd",
+      "candidateProductFiles": "identical to the running production b7fd3a4/5a3ba00c product files, excluding build-info.json",
+      "what": "the old published image wrote the vault, provider and conversation; the candidate read it, appended a message and created a second conversation; the old image then read both candidate-written conversations on the same origin",
+      "data": "vault, provider profile, conversation and messages persisted across the version boundary in both directions"
     }
   },
   "supersedes": "There is no earlier BYOK baseline. The image the unit ran before it was adopted needed zeus_ai_upstream_token, which BYOK removed, so it cannot start under this compose — see docs/incidents/2026-12-02-adoption-complete.md §5."

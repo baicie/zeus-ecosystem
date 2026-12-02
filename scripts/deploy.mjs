@@ -119,6 +119,7 @@ import {
 } from './release/deployment-plan.mjs'
 import { candidateIdentity } from './release/release-candidate.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
+import { adoptionRecord, writeAdoption } from './deployment/production-adoption.mjs'
 import { sourceVerdict } from './release/product-source.mjs'
 import { checkPlanUnit, readTopology, validateTopology } from './deployment/production-topology.mjs'
 import {
@@ -2580,6 +2581,47 @@ async function stageProduction(values) {
 
   write(join(out, 'transaction.json'), report)
   console.log(`${report.status} ${out}`)
+
+  /*
+   * ## The adoption is written by the thing that touched production
+   *
+   * `production-authorization` reads `temp/deploy/production/<unit>/adopted.json`
+   * — the digests that are actually running, written by the run that put them
+   * there. The module existed from the start and nothing called it, so the one
+   * dimension that gates a release had no writer: a unit could be adopted and
+   * the reader would still report it as untouched.
+   *
+   * Only a committed unit transaction writes it. A rollback means the unit runs
+   * what it ran before, which is a different history and is not an adoption.
+   */
+  if (productionUnit !== 'full-stack' && report.status === 'PASS') {
+    const digests = Object.fromEntries(
+      plannedProducts
+        .map(product => [product, images[product]?.imageDigest])
+        .filter(([, digest]) => typeof digest === 'string'),
+    )
+    const built = adoptionRecord({
+      unit: productionUnit,
+      composeProject: topology.units[productionUnit].composeProject,
+      products: digests,
+      candidateId: approvedPlan.candidateId,
+      evidenceSha256: sha256OfFile(evidenceFile),
+      ecosystemCommit: approvedPlan.ecosystemCommit,
+    })
+    if (built.ok) {
+      writeAdoption({ root, record: built.record })
+      console.log(`  adopted:    ${productionUnit} at ${Object.values(digests).join(', ')}`)
+    }
+    else {
+      /*
+       * A record that cannot be built is reported, not skipped: a deployment
+       * that did not write its adoption leaves the next release reading this
+       * unit as untouched.
+       */
+      console.error(`  adoption:   not recorded — ${built.problems.join('; ')}`)
+    }
+  }
+
   if (report.status !== 'PASS' && report.status !== 'ALREADY_DEPLOYED') process.exitCode = 1
   return report
 }

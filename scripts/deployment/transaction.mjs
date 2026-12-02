@@ -1031,6 +1031,7 @@ function loadProductionLayout(options) {
  * carries, and the caller is responsible for that layout being the scoped one.
  */
 function capturePreviousState(layout, options) {
+    let previousSnapshotPath;
     const containers = {};
     const names = layout.containers ?? {};
     for (const [key, name] of Object.entries(names)) {
@@ -1065,7 +1066,31 @@ function capturePreviousState(layout, options) {
         if (digest)
             buildInfos[product] = digest;
     }
-    return { containers, buildInfos, renamed: [] };
+    /*
+     * ## The previous compose belongs in the previous-state record
+     *
+     * A legacy adoption captures the project's own compose before it stops
+     * anything. The rollback has to replay *that* file — this deployment's
+     * template was written for the candidate and, on the Playground, has no
+     * host `nginx.conf` mount. Restoring the old image into it starts nginx with
+     * no server block: the container is up, the health check connects to
+     * nothing, and the "restored" stack serves 502.
+     *
+     * The path was only in the journal, and the rollback reads this record. A
+     * process that dies between the two writes then rolls back into the
+     * candidate's template — which is the state the adoption exists to avoid.
+     * Writing it here means one file answers the question.
+     */
+    if (options.previousSnapshot?.composeSnapshotPath) {
+        previousSnapshotPath = options.previousSnapshot.composeSnapshotPath;
+    }
+    return {
+        containers,
+        buildInfos,
+        renamed: [],
+        ...(previousSnapshotPath ? { previousSnapshotPath } : {}),
+        ...(options.previousSnapshot?.composeProject ? { previousSnapshotProject: options.previousSnapshot.composeProject } : {}),
+    };
 }
 export function productBuildInfoUrls(layout) {
     return {
@@ -2180,10 +2205,44 @@ export async function rollbackDeployment(previous, layout, backups, options, env
          * brief forbids.
          *
          * `options.previousSnapshot` is that compose, captured before anything
-         * was stopped. When it is present, the rollback replays it.
+         * was stopped.
+         *
+         * ## The snapshot is in the options, or in the record
+         *
+         * A legacy adoption captures the previous project's compose before it
+         * stops anything, and the rollback's only correct move is to replay
+         * *that* file. `composeUpWithImages` would use this deployment's
+         * template, which was written for the candidate — on the Playground it
+         * has no host `nginx.conf` mount, so the previous image comes up with
+         * nginx configured for nothing: the container is healthy by its own
+         * probe and serves 502 to everyone else.
+         *
+         * The path was read from `options.previousSnapshot` alone. A recovery
+         * reconstructs its options, so the field can be absent while the file
+         * is right there on disk — and the previous-state record now carries
+         * it, so one file answers the question for a process that did not
+         * capture it.
          */
-        if (options.previousSnapshot) {
-          replaySnapshotCompose(options, envFile, guard)
+        const snapshotPath = options.previousSnapshot?.composeSnapshotPath ?? previous?.previousSnapshotPath
+        if (options.previousSnapshot || snapshotPath) {
+          /*
+           * The journal's record is the fallback for everything the replay
+           * needs: the compose path, the project name, and the image digests.
+           * `previous.containers` carries `imageId` per service, which is what
+           * the replay pins.
+           */
+          const snapshot = options.previousSnapshot ?? {
+            composeProject: options.projectName,
+            composeSnapshotPath: snapshotPath,
+            services: Object.entries(previous?.containers ?? {}).map(([key, container]) => ({
+              serviceId: key,
+              containerName: container.name,
+              imageReference: container.image,
+              configDigest: container.imageId,
+              wasRunning: container.running === true,
+            })),
+          }
+          replaySnapshotCompose({ ...options, previousSnapshot: snapshot }, envFile, guard)
         }
         else {
           composeUpWithImages(options, envFile, previousImages, guard, previousImages)

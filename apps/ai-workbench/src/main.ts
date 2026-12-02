@@ -1312,7 +1312,15 @@ if (isDemoBuild) {
   // Say it is a demo, not just that it is read-only: the visitor must not
   // mistake a recorded replay for a live model. The banner copy comes from the
   // same catalog entry in both languages, and it stays on the Agent surface.
-} else {
+} else if (hostModeAvailable) {
+  /*
+   * A build without the Host has no health to probe.
+   *
+   * This `fetch` ran in every non-demo build, so the production unit — whose
+   * nginx answers 404 for `/ai-host/` on purpose — asked for a page that does
+   * not exist before the reader touched anything. The read-only flag it reads
+   * belongs to the Host's approvals; BYOK has its own and is not read-only.
+   */
   void fetch(`${hostBaseUrl}/health`)
     .then(response => (response.ok ? response.json() : undefined))
     .then((health: { readOnly?: unknown } | undefined) => {

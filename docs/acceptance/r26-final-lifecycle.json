@@ -1,0 +1,73 @@
+{
+  "schema": "zeus.ecosystem.lifecycle-status/v1",
+  "generatedAt": "2026-12-02T19:20:34.917Z",
+  "toolingCommit": "da7ddbc30c51e0ccbf9bf3a0f338b2279a3bdfd6",
+  "lifecycleComplete": false,
+  "statuses": [
+    {
+      "status": "ENGINEERING_COMPLETE",
+      "verdict": "PASS",
+      "detail": "655/655 tests, exit 0, CURRENT",
+      "evidence": [
+        "temp/release/unit-tests.json"
+      ]
+    },
+    {
+      "status": "PRODUCT_ACCEPTED",
+      "verdict": "INCOMPLETE",
+      "detail": "release candidate is STALE",
+      "evidence": [
+        "temp/release-candidate.json"
+      ]
+    },
+    {
+      "status": "DEPLOYMENT_ISOLATION_PASS",
+      "verdict": "PASS",
+      "detail": "18/18 cases, tooling CURRENT (da7ddbc30c51)",
+      "evidence": [
+        "docs/acceptance/deployment-isolation.json"
+      ]
+    },
+    {
+      "status": "DEPLOYMENT_REHEARSED",
+      "verdict": "PASS",
+      "detail": "simulate transaction PASS, acceptance LOCAL_VALIDATED",
+      "evidence": [
+        "temp/deploy/local/simulate/deployment-transaction.json"
+      ]
+    },
+    {
+      "status": "DELIVERY_READY",
+      "verdict": "INCOMPLETE",
+      "detail": "bundle ecosystem commit is STALE; republish the changed product inputs",
+      "evidence": [
+        "temp/deploy/evidence/release-evidence.json"
+      ]
+    },
+    {
+      "status": "PRODUCTION_ACCEPTED",
+      "verdict": "FAIL",
+      "detail": "adoption records do not name their committed journal: playground: adopted 6a967fbbb3b7 journal acb377e051f6; admin: adopted 181036857884 journal 87fc8d39eb4c; ai: adopted e68e8a4344a5 journal 446c19edf52f",
+      "evidence": [
+        "temp/deploy/production/adoption",
+        "temp/deploy/production/observation.json"
+      ]
+    },
+    {
+      "status": "OBSERVATION_COMPLETE",
+      "verdict": "IN_PROGRESS",
+      "detail": "11.3h of 48h observed",
+      "evidence": [
+        "temp/deploy/production/observation.json"
+      ]
+    },
+    {
+      "status": "LEGACY_REMOVED",
+      "verdict": "BLOCKED",
+      "detail": "retention conditions are not satisfied; Task J4 cleanup has not run",
+      "evidence": [
+        "infra/deployment/production/ai/ai-host-baseline.json"
+      ]
+    }
+  ]
+}

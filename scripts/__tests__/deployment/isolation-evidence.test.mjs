@@ -12,6 +12,7 @@ import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
 import {
+  REQUIRED_SCENARIOS,
   buildIsolationReport,
   deploymentIsolationPasses,
   scopePolicyDigest,
@@ -19,16 +20,26 @@ import {
 
 const UNITS = ['playground', 'admin', 'ai']
 
+/**
+ * One row per scenario the unit must show.
+ *
+ * A successful deployment reports PASS and has no recovery. A failure scenario
+ * reports the injection and the rollback, because that is what it was run for —
+ * the point of the scenario is the recovery, not the deployment.
+ */
 function cleanCase(unit) {
-  return {
-    unit,
-    scenario: 'successful-deployment',
-    targetAcceptance: 'PASS',
-    targetRecovery: 'NOT_APPLICABLE',
-    foreignContainerEvents: [],
-    foreignDataMutations: [],
-    foreignServicesAvailable: true,
-  }
+  return REQUIRED_SCENARIOS[unit].map(scenario => {
+    const injected = scenario !== 'successful-deployment'
+    return {
+      unit,
+      scenario,
+      targetAcceptance: injected ? 'FAILED_AS_INJECTED' : 'PASS',
+      targetRecovery: injected ? 'ROLLED_BACK' : 'NOT_APPLICABLE',
+      foreignContainerEvents: [],
+      foreignDataMutations: [],
+      foreignServicesAvailable: true,
+    }
+  })
 }
 
 function report(cases) {
@@ -37,7 +48,7 @@ function report(cases) {
 
 describe('a complete, clean matrix', () => {
   test('passes', () => {
-    const result = deploymentIsolationPasses(report(UNITS.map(cleanCase)))
+    const result = deploymentIsolationPasses(report(UNITS.flatMap(cleanCase)))
     assert.deepEqual(result, { passed: true, problems: [] })
   })
 })
@@ -61,7 +72,7 @@ describe('the ways a report can be useless while looking complete', () => {
   })
 
   test('a foreign container event', () => {
-    const cases = UNITS.map(cleanCase)
+    const cases = UNITS.flatMap(cleanCase)
     cases[0] = { ...cases[0], foreignContainerEvents: ['remove:zeus-admin'] }
     const result = deploymentIsolationPasses(report(cases))
     assert.equal(result.passed, false)
@@ -69,7 +80,7 @@ describe('the ways a report can be useless while looking complete', () => {
   })
 
   test('a foreign data mutation', () => {
-    const cases = UNITS.map(cleanCase)
+    const cases = UNITS.flatMap(cleanCase)
     cases[2] = { ...cases[2], foreignDataMutations: ['admin:admin'] }
     const result = deploymentIsolationPasses(report(cases))
     assert.equal(result.passed, false)
@@ -77,7 +88,7 @@ describe('the ways a report can be useless while looking complete', () => {
   })
 
   test('a foreign unit that stopped answering', () => {
-    const cases = UNITS.map(cleanCase)
+    const cases = UNITS.flatMap(cleanCase)
     cases[1] = { ...cases[1], foreignServicesAvailable: false }
     const result = deploymentIsolationPasses(report(cases))
     assert.equal(result.passed, false)
@@ -85,15 +96,21 @@ describe('the ways a report can be useless while looking complete', () => {
   })
 
   test('a target that did not deploy', () => {
-    const cases = UNITS.map(cleanCase)
+    const cases = UNITS.flatMap(cleanCase)
     cases[0] = { ...cases[0], targetAcceptance: 'FAIL' }
     const result = deploymentIsolationPasses(report(cases))
     assert.equal(result.passed, false)
   })
 
   test('a missing scenario for a unit', () => {
-    const cases = UNITS.map(cleanCase)
-    cases[1] = { ...cases[1], scenario: 'something-else' }
+    /*
+     * One row removed. A matrix that ran five of six scenarios for a unit
+     * proves five sixths of what it claims, and the missing one is exactly the
+     * kind a run stops early on.
+     */
+    const cases = UNITS.flatMap(cleanCase).filter(
+      entry => !(entry.unit === 'admin' && entry.scenario === 'successful-deployment'),
+    )
     const result = deploymentIsolationPasses(report(cases))
     assert.equal(result.passed, false)
     assert.ok(result.problems.some(problem => problem.includes('no successful-deployment case')))
@@ -102,7 +119,7 @@ describe('the ways a report can be useless while looking complete', () => {
 
 describe('the report the release candidate carries', () => {
   const built = buildIsolationReport({
-    matrixReport: report(UNITS.map(cleanCase)),
+    matrixReport: report(UNITS.flatMap(cleanCase)),
     candidateId: `sha256:${'a'.repeat(64)}`,
     toolingCommit: 'b'.repeat(40),
     scopePolicySha256: `sha256:${'c'.repeat(64)}`,
@@ -129,7 +146,7 @@ describe('the report the release candidate carries', () => {
      * dimensions are separate so that one cannot carry the other.
      */
     const notMeasured = buildIsolationReport({
-      matrixReport: report(UNITS.map(cleanCase)),
+      matrixReport: report(UNITS.flatMap(cleanCase)),
       candidateId: `sha256:${'a'.repeat(64)}`,
       toolingCommit: 'b'.repeat(40),
       scopePolicySha256: `sha256:${'c'.repeat(64)}`,
@@ -141,7 +158,7 @@ describe('the report the release candidate carries', () => {
   })
 
   test('a row with a mutation fails the row and the report', () => {
-    const cases = UNITS.map(cleanCase)
+    const cases = UNITS.flatMap(cleanCase)
     cases[0] = { ...cases[0], foreignDataMutations: ['admin:admin'] }
     const dirty = buildIsolationReport({
       matrixReport: report(cases),

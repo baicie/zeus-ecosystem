@@ -2665,18 +2665,24 @@ function replaySnapshotCompose(options, envFile, guard) {
         workbench: 'ZEUS_AI_WORKBENCH_IMAGE',
     }
     /*
-     * ## A legacy compose reads its own variable names
+     * ## A legacy compose reads its own variable names, and cannot hold a digest
      *
-     * The snapshot is the previous project's file, not ours: the Playground's
-     * is `${IMAGE_REPO:-ghcr.io/…}:${IMAGE_TAG:-main}`, and the Admin and AI
+     * The snapshot is the previous project's file, not ours: the Playground's is
+     * `${IMAGE_REPO:-ghcr.io/…}:${IMAGE_TAG:-main}`, and the Admin and AI
      * projects have their own spellings. Writing only `ZEUS_*_IMAGE` leaves
-     * those unset, so compose falls back to the file's default — which is a
-     * *tag*, resolved against whatever the registry holds now, and on this host
-     * a GHCR repository that is not where the images live.
+     * those unset, so compose falls back to the file's default — a *tag*
+     * resolved against whatever the registry holds now, on a host that pulls
+     * from a different registry entirely.
      *
-     * The measured reference is written to both spellings. Our names are what
-     * the engine's own templates read; the legacy names are what the file it is
-     * replaying reads.
+     * Writing the digest into the tag half produces `repo:sha256:…`, which is
+     * not a valid reference: measured, `docker compose` answers
+     * "invalid reference format". A `${REPO}:${TAG}` template simply cannot
+     * express `repo@digest`.
+     *
+     * So the digest is tagged locally, immutably, under a name this file can
+     * spell: `zeus-rollback-<digest prefix>`. A local tag names the exact bytes
+     * the snapshot measured — it cannot drift the way a registry tag does,
+     * because nothing pushes to it.
      */
     const LEGACY_IMAGE_VARIABLES = {
         playground: ['IMAGE_REPO', 'IMAGE_TAG'],
@@ -2690,19 +2696,34 @@ function replaySnapshotCompose(options, envFile, guard) {
         const reference = service.imageReference
         const digest = service.manifestDigest ?? service.configDigest
         if (!variable || typeof reference !== 'string' || typeof digest !== 'string') continue
-        /*
-         * The repository comes from the recorded reference and the digest from
-         * the measurement. A bare digest names content without the repository
-         * it came from, and a tag would resolve to whatever the registry holds
-         * now — neither is what was running.
-         */
         const at = reference.lastIndexOf('@')
         const repository = at === -1 ? reference : reference.slice(0, at)
         snapshotImages[variable] = `${repository}@${digest}`
+
         const legacy = LEGACY_IMAGE_VARIABLES[service.serviceId]
-        if (Array.isArray(legacy)) {
+        if (!Array.isArray(legacy)) continue
+        /*
+         * `docker tag` accepts a digest reference and writes a tag beside it, so
+         * this needs no pull: the bytes are already in the daemon, whatever
+         * registry they came from.
+         */
+        const localTag = `zeus-rollback-${digest.replace(/^sha256:/, '').slice(0, 12)}`
+        const tagged = spawnSync('docker', ['tag', `${repository}@${digest}`, `${repository}:${localTag}`], { encoding: 'utf8' })
+        if (tagged.status === 0) {
             snapshotImages[legacy[0]] = repository
-            snapshotImages[legacy[1]] = digest
+            snapshotImages[legacy[1]] = localTag
+        }
+        else {
+            /*
+             * Falling back to the recorded reference is wrong — the template
+             * cannot spell it — and falling back to a registry tag is the drift
+             * this whole function exists to avoid. Say so and let the replay
+             * fail rather than start something unmeasured.
+             */
+            console.warn(
+                `[stage2] could not tag ${repository}@${digest} for the replay: ` +
+                    `${(tagged.stderr ?? '').trim() || 'docker tag failed'}`,
+            )
         }
     }
 

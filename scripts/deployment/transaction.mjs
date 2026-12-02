@@ -2559,20 +2559,66 @@ function replaySnapshotCompose(options, envFile, guard) {
         throw new Error(`the previous deployment cannot be replayed: ${problems.join('; ')}`);
     }
     /*
-     * The snapshot's own environment, when the compose declared one.
+     * ## The snapshot's digests reach the environment it is replayed with
      *
-     * `envFile` here is the deployment's runtime file; the legacy file paths are
-     * named in `privateEnvSnapshotRef` and the compose reads them itself, so
-     * passing the deployment's file is correct — it supplies the image variables
-     * the snapshot compose expects, and the legacy files supply the rest.
+     * The comment above states the rule and the code did not apply it: the
+     * snapshot's compose was replayed against the deployment's env file, which
+     * still held the *candidate's* image. `compose up` therefore resolved
+     * `${ZEUS_PLAYGROUND_IMAGE}` to the image the deployment had just failed
+     * on, recreated the stack from it, and the rollback reported
+     * "the service set is not the previous one" about a container it had itself
+     * restored correctly a moment earlier.
+     *
+     * Measured on 2026-12-02: the previous container was renamed back and
+     * running, then removed by this replay, and the host was left serving the
+     * candidate with no way back to the image that had been working.
+     *
+     * The mapping is the same one `composeUpWithImages` uses; only the source
+     * of the digest differs — the snapshot's measurement rather than the
+     * rollback's target.
      */
-    const reference = {
-        ...options,
-        composeFile: snapshot.composeSnapshotPath,
-        projectName: snapshot.composeProject,
-    };
-    composeUp(reference, envFile, guard);
-    console.log(`[stage2] replayed the previous compose ${snapshot.composeSnapshotPath}`);
+    const SNAPSHOT_IMAGE_VARIABLES = {
+        playground: 'ZEUS_PLAYGROUND_IMAGE',
+        admin: 'ZEUS_ADMIN_IMAGE',
+        aiHost: 'ZEUS_AI_HOST_IMAGE',
+        workbench: 'ZEUS_AI_WORKBENCH_IMAGE',
+    }
+    const snapshotImages = {}
+    for (const service of snapshot.services ?? []) {
+        const variable = SNAPSHOT_IMAGE_VARIABLES[service.serviceId]
+        const reference = service.imageReference
+        const digest = service.manifestDigest ?? service.configDigest
+        if (!variable || typeof reference !== 'string' || typeof digest !== 'string') continue
+        /*
+         * The repository comes from the recorded reference and the digest from
+         * the measurement. A bare digest names content without the repository
+         * it came from, and a tag would resolve to whatever the registry holds
+         * now — neither is what was running.
+         */
+        const at = reference.lastIndexOf('@')
+        const repository = at === -1 ? reference : reference.slice(0, at)
+        snapshotImages[variable] = `${repository}@${digest}`
+    }
+
+    const original = fs.readFileSync(envFile, 'utf8')
+    const withSnapshotImages = original
+        .split('\n')
+        .map(line => {
+            const separator = line.indexOf('=')
+            if (separator <= 0) return line
+            const key = line.slice(0, separator)
+            return snapshotImages[key] ? `${key}=${snapshotImages[key]}` : line
+        })
+        .join('\n')
+
+    fs.writeFileSync(envFile, withSnapshotImages, { mode: 0o600 })
+    try {
+        composeUp({ ...options, composeFile: snapshot.composeSnapshotPath, projectName: snapshot.composeProject }, envFile, guard)
+    }
+    finally {
+        fs.writeFileSync(envFile, original, { mode: 0o600 })
+    }
+    console.log(`[stage2] replayed the previous compose ${snapshot.composeSnapshotPath} with ${Object.values(snapshotImages).join(', ') || 'no pinned images'}`)
 }
 
 function composeUpWithImages(options, envFile, images, guard, previousImages) {

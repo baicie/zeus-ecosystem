@@ -47,6 +47,15 @@ jobs:
       - name: Install Chromium
         run: pnpm exec playwright install --with-deps chromium
 
+      # The production image lives in TCR and is not anonymously pullable from
+      # a GitHub-hosted runner. These are read-only pull credentials; the job
+      # never pushes and never talks to the production Docker daemon.
+      - name: Log in to TCR
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: printf '%s' "$TCR_PASSWORD" | docker login ccr.ccs.tencentyun.com --username "$TCR_USERNAME" --password-stdin
+
       - name: Record the platform
         run: |
           {

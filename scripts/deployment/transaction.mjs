@@ -2664,6 +2664,26 @@ function replaySnapshotCompose(options, envFile, guard) {
         aiHost: 'ZEUS_AI_HOST_IMAGE',
         workbench: 'ZEUS_AI_WORKBENCH_IMAGE',
     }
+    /*
+     * ## A legacy compose reads its own variable names
+     *
+     * The snapshot is the previous project's file, not ours: the Playground's
+     * is `${IMAGE_REPO:-ghcr.io/…}:${IMAGE_TAG:-main}`, and the Admin and AI
+     * projects have their own spellings. Writing only `ZEUS_*_IMAGE` leaves
+     * those unset, so compose falls back to the file's default — which is a
+     * *tag*, resolved against whatever the registry holds now, and on this host
+     * a GHCR repository that is not where the images live.
+     *
+     * The measured reference is written to both spellings. Our names are what
+     * the engine's own templates read; the legacy names are what the file it is
+     * replaying reads.
+     */
+    const LEGACY_IMAGE_VARIABLES = {
+        playground: ['IMAGE_REPO', 'IMAGE_TAG'],
+        admin: ['ADMIN_IMAGE_REPO', 'ADMIN_IMAGE_TAG'],
+        aiHost: ['AI_IMAGE_REPO', 'AI_IMAGE_TAG'],
+        workbench: ['WORKBENCH_IMAGE_REPO', 'WORKBENCH_IMAGE_TAG'],
+    }
     const snapshotImages = {}
     for (const service of snapshot.services ?? []) {
         const variable = SNAPSHOT_IMAGE_VARIABLES[service.serviceId]
@@ -2679,6 +2699,11 @@ function replaySnapshotCompose(options, envFile, guard) {
         const at = reference.lastIndexOf('@')
         const repository = at === -1 ? reference : reference.slice(0, at)
         snapshotImages[variable] = `${repository}@${digest}`
+        const legacy = LEGACY_IMAGE_VARIABLES[service.serviceId]
+        if (Array.isArray(legacy)) {
+            snapshotImages[legacy[0]] = repository
+            snapshotImages[legacy[1]] = digest
+        }
     }
 
     const original = fs.readFileSync(envFile, 'utf8')

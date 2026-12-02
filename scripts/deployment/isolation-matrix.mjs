@@ -37,7 +37,7 @@
  * prepares them from the registry — see its header for why they are pulled
  * rather than built here.
  */
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -88,24 +88,15 @@ const NEXT_TAG = 'matrix-next'
 /**
  * Which tag a product runs under a variant.
  *
- * ## The AI unit has no baseline
- *
- * Every other unit's baseline is a previous release of the same *shape* — the
- * Playground and Admin images from before this change still speak the same
- * compose contract, so a stack can run them and be upgraded.
- *
- * The AI unit cannot. Its previous release proxied `/ai-host/` to a Host this
- * topology does not run, so an old workbench started against the new compose
- * exits with `host not found in upstream "ai-host"` before the deployment
- * begins — on the baseline the matrix itself started it on.
- *
- * That is not a deployment defect; it is what "the unit's shape changed"
- * means. The AI baseline therefore runs the candidate. What the case still
- * proves is the property it exists for: deploying AI leaves the Playground
- * and Admin containers untouched, and those two do have real baselines.
+ * One rule for all four products. The AI unit used to be the exception — it
+ * ran the candidate as its own baseline, because an older workbench was said
+ * to fail against the new compose. Measured on 2026-12-02, the baseline image
+ * is a plain nginx that starts and serves on its own, so the exception is gone
+ * and the AI case measures a real baseline-to-candidate rollback like the
+ * other two.
  */
 function tagFor(product, variant) {
-  if (product === 'ai-workbench') return NEXT_TAG
+  void product
   return variant === 'base' ? BASE_TAG : NEXT_TAG
 }
 
@@ -537,18 +528,16 @@ function writePlan({ file, unit, images, layoutFile, run, basePort }) {
   /*
    * The tag and the digest have to come from the same variant.
    *
-   * `tagFor` decides which tag a product runs under a variant — the AI unit's
-   * baseline is the candidate — so the digest beside it must be looked up by
-   * that variant, not by the argument the caller passed. They disagreed once
-   * and the plan failed its own check with `reference does not end with
-   * @sha256:8def2cb1…`, which is exactly what that check is for.
+   * `tagFor` answers which tag a product runs under a variant; the digest
+   * beside it is looked up by that same answer rather than by the argument the
+   * caller passed. They disagreed once and the plan failed its own check with
+   * `reference does not end with @sha256:…`, which is exactly what that check
+   * is for.
    */
-  const variantOf = kind => (kind === 'base' && tagFor('ai-workbench', 'base') === NEXT_TAG ? 'next' : kind)
   const reference = (product, kind) => {
     const variant = tagFor(product, kind) === BASE_TAG ? 'base' : 'next'
     return `matrix.local/zeus-${product}:${tagFor(product, kind)}@${images[product][variant]}`
   }
-  void variantOf
 
   const services = unit.products.map(product => ({
     productId: product,
@@ -557,8 +546,7 @@ function writePlan({ file, unit, images, layoutFile, run, basePort }) {
   }))
   /*
    * The baseline the plan expects is the one the baseline stack actually ran,
-   * which `tagFor` decides — not `images[product].base`, which for the AI unit
-   * is an image that cannot start under this compose.
+   * which `tagFor` decides.
    */
   const expectedCurrentImages = Object.fromEntries(
     unit.products.map(product => {
@@ -741,6 +729,21 @@ function writeLayout({ file, run, basePort, dataRoot, outDir }) {
  * `candidate-startup-failure` and `after-health-failure` are different windows
  * — one never becomes healthy, the other does and is then rejected — and the
  * transaction has a distinct branch for each.
+ *
+ * ## `sigkill-during-recovery` used `after-backup`, and that measured nothing
+ *
+ * `after-backup` fires before the phase advances to SWITCHING, so no container
+ * has been touched: the failure path takes the "nothing to roll back" branch
+ * and the case reported `FAILED` with an empty previous set. It is a real
+ * scenario — a kill in the window between the backups and the switch — but it
+ * is not a *recovery*.
+ *
+ * The recovery path proper is the rollback that runs after a candidate failed
+ * acceptance, and `after-health` is what puts the process there. The dedicated
+ * kill-inside-recovery checkpoint (`DURING_RECOVERY`) exists and is refused
+ * outside a local run, which is why the matrix cannot use it: the scope it
+ * would measure is the production unit boundary, and that has to be measured
+ * on an online deployment.
  */
 const INJECTION_FOR_SCENARIO = Object.freeze({
   'successful-deployment': undefined,
@@ -748,7 +751,7 @@ const INJECTION_FOR_SCENARIO = Object.freeze({
   'after-health-failure': 'after-health',
   'sigkill-after-previous-stop': 'before-up',
   'sigkill-before-acceptance-commit': 'after-acceptance',
-  'sigkill-during-recovery': 'after-backup',
+  'sigkill-during-recovery': 'after-health',
 })
 
 /** The scenarios a unit runs, in the order they run. */
@@ -931,7 +934,21 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
       )}\n`,
     )
 
-    const result = execFileSync(
+    /*
+     * `spawnSync`, not `execFileSync`.
+     *
+     * A scenario that injects a failure makes the deployment exit non-zero, and
+     * `execFileSync` throws on that — so the block that reads the outcome never
+     * ran, `caseResult` kept its `FAIL` initial value, and every failure
+     * scenario was unpassable by construction regardless of what the rollback
+     * actually did. The matrix could not have produced a green report for the
+     * scenarios it exists to measure.
+     *
+     * Here the exit code is data: `PASS` is read from the report the stage
+     * wrote, and the exit status is used only to tell "the stage ran and said
+     * PASS" from "the stage ran and said otherwise".
+     */
+    const result = spawnSync(
       process.execPath,
       [
         path.join(ROOT, 'scripts/deploy.mjs'),
@@ -995,13 +1012,68 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
      * every failure scenario unpassable: the injection did its job, the
      * rollback restored the unit, and the case was reported FAIL for the one
      * thing it was supposed to do.
+     *
+     * ## The outcome is read from the report the transaction writes
+     *
+     * Two files exist in `--out`, and only one of them is dependable:
+     *
+     *   deployment-transaction.json   written by `writeTransactionReport`, for
+     *                                 every outcome — PASS, ROLLED_BACK,
+     *                                 ROLLBACK_FAILED
+     *   transaction.json              written by `stageIsolation` after
+     *                                 `runDeploymentTransaction` *returns*
+     *
+     * A failed transaction throws, so the second file is only ever written for
+     * a successful deployment. Reading it made every failure scenario look like
+     * the transaction never ran — `NOT_REACHED` in all fifteen — which is the
+     * one answer that hides whether the rollback worked.
      */
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
+    const reportFile = path.join(outDir, `${unit.id}-${scenario}`, 'deployment-transaction.json')
+    let transactionReport
+    try {
+      transactionReport = JSON.parse(fs.readFileSync(reportFile, 'utf8'))
+    } catch {
+      transactionReport = undefined
+    }
     const injected = Boolean(INJECTION_FOR_SCENARIO[scenario])
-    const saidPass = /\bPASS\b/.test(result)
+    const saidPass = transactionReport?.status === 'PASS'
     caseResult.failureActuallyInjected = injected
-    caseResult.targetAcceptance = injected ? (saidPass ? 'UNEXPECTED_PASS' : 'FAILED_AS_INJECTED') : (saidPass ? 'PASS' : 'FAIL')
-    caseResult.targetRecovery = injected ? (/ROLLED_BACK/.test(result) ? 'ROLLED_BACK' : /ROLLBACK_FAILED/.test(result) ? 'ROLLBACK_FAILED' : 'UNKNOWN') : 'NOT_APPLICABLE'
-    caseResult.detail = result.slice(-600)
+    caseResult.targetAcceptance = injected
+      ? saidPass
+        ? 'UNEXPECTED_PASS'
+        : 'FAILED_AS_INJECTED'
+      : saidPass
+        ? 'PASS'
+        : 'FAIL'
+    /*
+     * What "the unit came back" means, per scenario.
+     *
+     * `ROLLED_BACK` is a rollback that ran and restored the previous set.
+     * `NOTHING_TO_ROLL_BACK` is the transaction's own `FAILED` status: the
+     * failure landed before SWITCHING, no container was stopped, and the
+     * previous stack was never touched. It is a successful outcome for a
+     * scenario injected in that window, and demanding `ROLLED_BACK` there would
+     * fail a case for not undoing something it never did.
+     *
+     * `FOLLOWED_BY_RECOVERY` is a recovered stack after the process died:
+     * `deploy:recover` ran as a separate process and its verdict is the one
+     * that says whether the unit is back. A `RECOVERY_REQUIRED` journal with no
+     * recovery behind it is not that.
+     */
+    const status = transactionReport?.status
+    caseResult.targetRecovery = injected
+      ? transactionReport === undefined
+        ? 'NOT_REACHED'
+        : status === 'ROLLED_BACK'
+          ? 'ROLLED_BACK'
+          : status === 'FAILED'
+            ? 'NOTHING_TO_ROLL_BACK'
+            : status === 'ROLLBACK_FAILED' || status === 'RECOVERY_REQUIRED'
+              ? 'ROLLBACK_FAILED'
+              : 'UNKNOWN'
+      : 'NOT_APPLICABLE'
+    caseResult.detail = output.slice(-600)
   } catch (error) {
     caseResult.detail = `${error?.stdout ?? ''}${error?.stderr ?? ''}${error?.message ?? error}`.slice(-1200)
   }
@@ -1071,8 +1143,17 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
    * A failure scenario passes when the injection happened and the unit came
    * back — the point of the scenario is the recovery, not the deployment.
    */
+  /*
+   * A failure scenario passes when the injection happened and the unit is back.
+   *
+   * "Back" has two honest answers, and the transaction's own status says which:
+   * `ROLLED_BACK` when containers were stopped and restored, and
+   * `NOTHING_TO_ROLL_BACK` when the failure landed before the first stop — the
+   * latter is not a weaker pass, it is the correct outcome for that window.
+   */
+  const RECOVERED = new Set(['ROLLED_BACK', 'NOTHING_TO_ROLL_BACK'])
   const targetOk = INJECTION_FOR_SCENARIO[scenario]
-    ? caseResult.targetAcceptance === 'FAILED_AS_INJECTED' && caseResult.targetRecovery === 'ROLLED_BACK'
+    ? caseResult.targetAcceptance === 'FAILED_AS_INJECTED' && RECOVERED.has(caseResult.targetRecovery)
     : caseResult.targetAcceptance === 'PASS'
   caseResult.verdict = targetOk && clean ? 'PASS' : 'FAIL'
   return caseResult
@@ -1157,30 +1238,22 @@ async function mainBody() {
    * baseline stack without the mount it needs.
    */
   /*
-   * ## The AI unit has no baseline to roll back to
+   * ## The AI unit now runs a real baseline
    *
-   * Every other unit's baseline is a previous release of the same shape: the
-   * Playground and Admin images from before this change still speak the same
-   * compose contract, so a stack can run them and be upgraded.
+   * This used to start the AI stack on the candidate, on the claim that an old
+   * workbench proxied `/ai-host/` to a Host the topology does not run and would
+   * exit before the deployment began. Measured on 2026-12-02: the baseline
+   * image `zeus-ai-workbench:matrix-base` is a plain nginx with the stock
+   * `default.conf` — no `/ai-host/` location, no upstream — and it starts,
+   * reports healthy and answers 200 on its own.
    *
-   * The AI unit cannot. Its previous release proxied `/ai-host/` to a Host that
-   * this topology does not run, so an old workbench image started against the
-   * new compose exits with `host not found in upstream "ai-host"` — before the
-   * deployment begins, on the baseline the matrix itself started.
-   *
-   * That is not a defect in the deployment; it is what "the unit's shape
-   * changed" means. The matrix therefore starts the AI baseline on the
-   * candidate. What it still proves is the property it exists for: deploying
-   * AI leaves the Playground and Admin containers untouched — and those two do
-   * have real baselines.
+   * The substitution mattered: with baseline and candidate the same image the
+   * AI case could not observe a rollback at all, because there was no previous
+   * version to roll back to. That is the "candidate as baseline" substitution
+   * the directive names.
    */
   variantImages = {
-    base: Object.fromEntries(
-      Object.entries(images).map(([product, pair]) => [
-        product,
-        product === 'ai-workbench' ? pair.next : pair.base,
-      ]),
-    ),
+    base: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.base])),
     next: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.next])),
     baseReference: Object.fromEntries(
       Object.keys(images).map(product => [product, `zeus-${product}:${BASE_TAG}`]),

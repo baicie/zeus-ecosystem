@@ -89,6 +89,24 @@ describe('the AI template', () => {
     assert.match(template, /ZEUS_BYOK_CONNECT_SRC: \$\{ZEUS_BYOK_CONNECT_SRC:-\}/)
   })
 
+  test('does not require the adopted host’s leftover env file', () => {
+    /*
+     * `workbench.env` on the host this unit was adopted from holds one
+     * variable, `ZEUS_AI_UPSTREAM_TOKEN`, which the BYOK template has no
+     * consumer for. Declaring the file as required made its absence fatal:
+     * every stack that is not that one host — the isolation matrix's
+     * run-scoped projects, a fresh environment — died at `docker compose up`
+     * with `env file … not found`, which is a deployment refused for the
+     * absence of a file it does not read. Six matrix scenarios on
+     * 2026-12-02.
+     *
+     * `required: false` keeps the file's variables when it exists and lets
+     * the unit start when it does not.
+     */
+    assert.match(template, /ZEUS_AI_WORKBENCH_ENV_FILE:-\/home\/ubuntu\/zeus-ai\/workbench\.env/)
+    assert.match(template, /required: false/)
+  })
+
   test('is read-only with a writable render target', () => {
     assert.match(template, /read_only: true/)
     assert.match(template, /^\s+- \/etc\/nginx\/conf\.d$/m)

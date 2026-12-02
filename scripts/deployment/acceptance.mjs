@@ -795,9 +795,33 @@ async function runProductSmoke(page, entry, context) {
         );
     }
 
+    /*
+     * ## BYOK is already the mode; the menu item may not be visible
+     *
+     * This waited for `mode-byok` to be visible and clicked it. When the Host
+     * was removed the picker stopped offering a choice: BYOK is the only mode,
+     * so it is pre-selected and the menu item renders `aria-checked="true"` —
+     * present in the DOM, hidden on screen, because a menu that offers one
+     * option nobody can switch away from is not a menu.
+     *
+     * Waiting for visible on it timed out against a workbench that was in
+     * exactly the state this check exists to confirm.
+     *
+     * What matters is that BYOK is the selected mode and its composer is on
+     * screen. The Host mode's absence is asserted above, so a build that
+     * offered it would already have failed.
+     */
     const byokMode = page.locator('[data-testid="mode-byok"]');
-    await byokMode.waitFor({ state: 'visible', timeout: 20_000 });
-    await byokMode.click();
+    const byokChecked = await byokMode.getAttribute('aria-checked');
+    if (byokChecked === 'true') {
+        /* Already selected — nothing to switch. */
+    }
+    else if (await byokMode.isVisible()) {
+        await byokMode.click();
+    }
+    else {
+        throw new Error('the workbench offers BYOK as neither the selected mode nor a visible choice');
+    }
 
     const providerPanel = page.locator('[data-testid="byok-composer"]');
     await providerPanel.waitFor({ state: 'visible', timeout: 20_000 });

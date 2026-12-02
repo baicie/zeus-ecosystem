@@ -31,6 +31,7 @@ import {
     assertComposeServicesMatchScope,
     assertPreviousStateInScope,
     buildDeploymentScope,
+    scopeOwnsContainer,
     scopeOwnsKey,
     scopedLayout,
 } from './deployment-scope.mjs';
@@ -2081,14 +2082,14 @@ export async function rollbackDeployment(previous, layout, backups, options, env
        * refused by the guard. The rollback could not remove the container it
        * had renamed, which is how a failed deployment became an outage.
        *
-       * The ownership facts are both here: the key from `entry.to`, and the id
-       * the rename recorded. Passing them makes the renamed container
-       * recognizable as this deployment's own without loosening anything — a
-       * container with a different id under that name is still refused.
+       * The recorded id belongs to the *preserved* container. The one holding
+       * `entry.to` is the candidate the failed deployment started, and it has a
+       * different id by definition — passing the recorded one here refuses the
+       * removal that clears the way for the rename.
        */
       const entryKey = nameToKey(guard.layout, entry.to)
       const owned = inspectImageId(entry.to) !== undefined
-      if (owned) removeContainer(entry.to, guard, { serviceKey: entryKey, expectedContainerId: entry.containerId })
+      if (owned) removeContainer(entry.to, guard, { serviceKey: entryKey })
       if (renameContainer(entry.from, entry.to)) {
         if (startContainer(entry.to) && !restoredContainers.includes(entry.to)) {
           restoredContainers.push(entry.to)

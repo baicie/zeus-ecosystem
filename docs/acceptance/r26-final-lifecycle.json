@@ -1,21 +1,21 @@
 {
   "schema": "zeus.ecosystem.lifecycle-status/v1",
-  "generatedAt": "2026-12-02T19:48:13.539Z",
-  "toolingCommit": "050e3458666cff682b126054952b0c743613e0a0",
+  "generatedAt": "2026-12-02T20:35:04.010Z",
+  "toolingCommit": "7bcd98937db4787dbe2fccb1db3799a82b1f249d",
   "lifecycleComplete": false,
   "statuses": [
     {
       "status": "ENGINEERING_COMPLETE",
       "verdict": "PASS",
-      "detail": "656/656 tests, exit 0, CURRENT",
+      "detail": "656/656 tests, exit 0, EQUIVALENT",
       "evidence": [
         "temp/release/unit-tests.json"
       ]
     },
     {
       "status": "PRODUCT_ACCEPTED",
-      "verdict": "INCOMPLETE",
-      "detail": "product dimensions not all PASS: browser-gates=INCOMPLETE, cross-version=INCOMPLETE",
+      "verdict": "PASS",
+      "detail": "product dimensions PASS (CURRENT)",
       "evidence": [
         "temp/release-candidate.json"
       ]
@@ -23,7 +23,7 @@
     {
       "status": "DEPLOYMENT_ISOLATION_PASS",
       "verdict": "PASS",
-      "detail": "18/18 cases, tooling CURRENT (050e3458666c)",
+      "detail": "18/18 cases, tooling EQUIVALENT (050e3458666c)",
       "evidence": [
         "docs/acceptance/deployment-isolation.json"
       ]
@@ -56,7 +56,7 @@
     {
       "status": "OBSERVATION_COMPLETE",
       "verdict": "IN_PROGRESS",
-      "detail": "11.7h of 48h observed",
+      "detail": "12.5h of 48h observed",
       "evidence": [
         "temp/deploy/production/observation.json"
       ]

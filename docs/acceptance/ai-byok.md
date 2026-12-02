@@ -41,16 +41,26 @@ BYOK 明文 API key 没有出现在上述页面可访问的存储中，不是对
   状态是 `LIVE_BLOCKED`，不是「已验证」。
 - **已保存报告只有一个引擎（chromium）。** 门禁默认 chromium，可通过
   `ZEUS_AI_WORKBENCH_BROWSERS` 选择更多引擎；不能把单引擎报告写成多引擎结论。
-- **不证明跨版本升级，也不证明 E3。** 同版本恢复的边界见
-  [`ai-byok-restore.md`](./ai-byok-restore.md)。
+- **不证明跨版本升级。** 跨版本由独立的 baseline → candidate → baseline 演练证明；
+  同版本恢复与 E3 的边界见 [`ai-byok-restore.md`](./ai-byok-restore.md)。
 
 ## 同版本恢复的边界
 
 `CURRENT_VERSION_RESTORE` 只重放同一个 BYOK 镜像，不是跨版本演练。恢复后的 `read` 只有
 `vault`、`thread`、`providerProfile` 三项同时为真才返回 `ok`；全新的浏览器 profile 必须
 三项都不存在才通过 fresh 负向对照。恢复报告里的 `e3Status` 与 `linuxAmd64Qualified`
-是独立门槛；当前 macOS arm64 只能得到 `ENVIRONMENT_BLOCKED`，不能把本地恢复通过写成
-E3 完成。完整流程见 [`ai-byok-restore.md`](./ai-byok-restore.md)。
+是独立门槛。macOS arm64 本地运行只能得到 `ENVIRONMENT_BLOCKED`；GitHub 托管的
+`ubuntu-24.04` 独立运行已得到 `QUALIFIED`，两者不得混写。完整流程见
+[`ai-byok-restore.md`](./ai-byok-restore.md)。
+
+## 跨版本写读
+
+`apps/ai-workbench/scripts/checks/rehearse-byok-cross-version.ts` 用真实 Docker 与
+真实 Chromium 执行 `baseline → candidate → baseline`。baseline 是已发布的旧镜像
+`7d439e7`，candidate 是 `zeus-ai-workbench:local`（产品文件与当前生产
+`b7fd3a4/5a3ba00c` 相同，仅 `build-info.json` 不同）。候选读取旧版会话、追加消息并
+新建会话，切回旧版后两个会话都可读。报告为 `zeus.ecosystem.ai-rehearsal/v1`，位于
+`temp/rehearsal/`，不要求商业 Provider，也不冒充 LIVE。
 
 ## 与部署的关系
 

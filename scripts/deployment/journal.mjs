@@ -298,6 +298,21 @@ export function writePreviousState(stateDir, deployId, previous) {
      * leftovers.
      */
     renamed: previous.renamed ?? [],
+    /*
+     * ## The previous compose, which is what makes a legacy adoption recoverable
+     *
+     * A legacy project was created from a file this repository did not write.
+     * The rollback has to replay *that* file: the deployment's own template was
+     * written for the candidate, and on the Playground it has no host
+     * `nginx.conf` mount — restoring the old image into it starts nginx with no
+     * server block, and the "restored" stack serves 502.
+     *
+     * This function rebuilds the document field by field, so a field it does
+     * not name is a field the rollback never sees. The path is written here and
+     * nowhere else the rollback reads.
+     */
+    ...(previous.previousSnapshotPath ? { previousSnapshotPath: previous.previousSnapshotPath } : {}),
+    ...(previous.previousSnapshotProject ? { previousSnapshotProject: previous.previousSnapshotProject } : {}),
   })
   return file
 }

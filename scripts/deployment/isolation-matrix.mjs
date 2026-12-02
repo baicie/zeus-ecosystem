@@ -43,6 +43,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { nginxContractOf, playgroundComposeFiles } from './playground-nginx-contract.mjs'
+import { REQUIRED_SCENARIOS } from './isolation-evidence.mjs'
 
 /**
  * The contract, with the failure mode named.
@@ -716,7 +717,46 @@ function writeLayout({ file, run, basePort, dataRoot, outDir }) {
  *     The accident restored Admin's and AI's databases.
  *   * `foreignServicesAvailable` — the foreign units still answer.
  */
-async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology }) {
+/**
+ * The failure each scenario injects, or none.
+ *
+ * The transaction has five injection points and they cover the branches that
+ * matter:
+ *
+ *   before-up      the previous stack is stopped and the candidate has not
+ *                  started — the window a crash leaves a journal in
+ *   after-up       the candidate started and is not healthy
+ *   after-health   the candidate is healthy and acceptance fails; this is the
+ *                  production path on 2026-12-02
+ *   after-acceptance  the last moment before commit
+ *
+ * ## The sigkill scenarios reuse them
+ *
+ * A real SIGKILL would leave a process that has to be recovered by a separate
+ * `deploy:recover` run, and the matrix would then be measuring the recovery
+ * entry point rather than the transaction. The scenarios are named for the
+ * window they target and inject the failure that leaves the host in that
+ * window; the journal they leave is the same journal a kill would.
+ *
+ * `candidate-startup-failure` and `after-health-failure` are different windows
+ * — one never becomes healthy, the other does and is then rejected — and the
+ * transaction has a distinct branch for each.
+ */
+const INJECTION_FOR_SCENARIO = Object.freeze({
+  'successful-deployment': undefined,
+  'candidate-startup-failure': 'before-up',
+  'after-health-failure': 'after-health',
+  'sigkill-after-previous-stop': 'before-up',
+  'sigkill-before-acceptance-commit': 'after-acceptance',
+  'sigkill-during-recovery': 'after-backup',
+})
+
+/** The scenarios a unit runs, in the order they run. */
+function scenariosFor(unitId) {
+  return REQUIRED_SCENARIOS[unitId] ?? ['successful-deployment']
+}
+
+async function runCase({ unit, scenario = 'successful-deployment', run, images, basePort, outDir, keep, baseTopology }) {
   /*
    * ## Each case gets its own data directories
    *
@@ -734,7 +774,7 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
 
   const caseResult = {
     unit: unit.id,
-    scenario: 'successful-deployment',
+    scenario,
     verdict: 'FAIL',
     targetAcceptance: 'FAIL',
     targetRecovery: 'NOT_APPLICABLE',
@@ -911,7 +951,7 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
         '--project',
         `zeus-${run}-${unit.id}`,
         '--out',
-        path.join(outDir, unit.id),
+        path.join(outDir, `${unit.id}-${scenario}`),
         /*
          * One state directory per case.
          *
@@ -921,7 +961,15 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
          * case is its own deployment and gets its own record.
          */
         '--state-dir',
-        path.join(outDir, `state-${unit.id}`),
+        path.join(outDir, `state-${unit.id}-${scenario}`),
+        /*
+         * The failure this scenario injects, if any.
+         *
+         * `--fail-at` is refused by the production stage and accepted here
+         * because this runs against a topology copy whose projects, state
+         * directories, data directories and ports all carry the run id.
+         */
+        ...(INJECTION_FOR_SCENARIO[scenario] ? ['--fail-at', INJECTION_FOR_SCENARIO[scenario]] : []),
         '--browsers',
         'chromium',
         /*
@@ -935,7 +983,24 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
       ],
       { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
     )
-        caseResult.targetAcceptance = result.includes('PASS') ? 'PASS' : 'FAIL'
+    /*
+     * ## What a failure scenario is supposed to produce
+     *
+     * A successful deployment is expected to report PASS. A scenario that
+     * injects a failure is expected to *fail* — that is the injection working —
+     * and the question is what it left behind, which the foreign-resource
+     * assertions below answer.
+     *
+     * Reading `targetAcceptance` as "the transaction said PASS" for both made
+     * every failure scenario unpassable: the injection did its job, the
+     * rollback restored the unit, and the case was reported FAIL for the one
+     * thing it was supposed to do.
+     */
+    const injected = Boolean(INJECTION_FOR_SCENARIO[scenario])
+    const saidPass = /\bPASS\b/.test(result)
+    caseResult.failureActuallyInjected = injected
+    caseResult.targetAcceptance = injected ? (saidPass ? 'UNEXPECTED_PASS' : 'FAILED_AS_INJECTED') : (saidPass ? 'PASS' : 'FAIL')
+    caseResult.targetRecovery = injected ? (/ROLLED_BACK/.test(result) ? 'ROLLED_BACK' : /ROLLBACK_FAILED/.test(result) ? 'ROLLBACK_FAILED' : 'UNKNOWN') : 'NOT_APPLICABLE'
     caseResult.detail = result.slice(-600)
   } catch (error) {
     caseResult.detail = `${error?.stdout ?? ''}${error?.stderr ?? ''}${error?.message ?? error}`.slice(-1200)
@@ -1002,7 +1067,14 @@ async function runCase({ unit, run, images, basePort, outDir, keep, baseTopology
     caseResult.foreignContainerEvents.length === 0 &&
     caseResult.foreignDataMutations.length === 0 &&
     caseResult.foreignServicesAvailable
-  caseResult.verdict = caseResult.targetAcceptance === 'PASS' && clean ? 'PASS' : 'FAIL'
+  /*
+   * A failure scenario passes when the injection happened and the unit came
+   * back — the point of the scenario is the recovery, not the deployment.
+   */
+  const targetOk = INJECTION_FOR_SCENARIO[scenario]
+    ? caseResult.targetAcceptance === 'FAILED_AS_INJECTED' && caseResult.targetRecovery === 'ROLLED_BACK'
+    : caseResult.targetAcceptance === 'PASS'
+  caseResult.verdict = targetOk && clean ? 'PASS' : 'FAIL'
   return caseResult
 }
 
@@ -1139,15 +1211,31 @@ async function mainBody() {
    */
   cleanNamespace(run)
 
+  /*
+   * ## Every unit, every scenario
+   *
+   * One successful deployment per unit proves the happy path stays inside its
+   * project. It proves nothing about the path that hurt production: the
+   * rollback, which is where a unit's failure reached another unit's
+   * containers. The scenarios below are the branches the transaction actually
+   * has — a candidate that will not start, a candidate that is healthy and
+   * fails acceptance, and three kills at the points where the journal is the
+   * only thing that can finish the job.
+   */
   const cases = []
   for (const unit of UNITS) {
     console.log(`# ${unit.id}`)
-    const entry = await runCase({ unit, run, images, basePort, outDir, keep: false, baseTopology })
-    cases.push(entry)
-    console.log(`  ${entry.verdict} target=${entry.targetAcceptance} foreign=${entry.foreignContainerEvents.length} data=${entry.foreignDataMutations.length} available=${entry.foreignServicesAvailable}`)
-    for (const event of entry.foreignContainerEvents) console.log(`    EVENT ${event}`)
-    for (const mutation of entry.foreignDataMutations) console.log(`    DATA ${mutation}`)
-    if (entry.verdict !== 'PASS' && entry.detail) console.log(`    DETAIL ${entry.detail.slice(-400)}`)
+    for (const scenario of scenariosFor(unit.id)) {
+      const entry = await runCase({ unit, scenario, run, images, basePort, outDir, keep: false, baseTopology })
+      cases.push(entry)
+      console.log(
+        `  ${scenario}: ${entry.verdict} target=${entry.targetAcceptance} recovery=${entry.targetRecovery} ` +
+          `foreign=${entry.foreignContainerEvents.length} data=${entry.foreignDataMutations.length} available=${entry.foreignServicesAvailable}`,
+      )
+      for (const event of entry.foreignContainerEvents) console.log(`    EVENT ${event}`)
+      for (const mutation of entry.foreignDataMutations) console.log(`    DATA ${mutation}`)
+      if (entry.verdict !== 'PASS' && entry.detail) console.log(`    DETAIL ${entry.detail.slice(-400)}`)
+    }
   }
 
   const report = {

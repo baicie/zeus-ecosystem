@@ -2722,6 +2722,7 @@ function productionTransactionOptions({
   previousSnapshot,
   provenanceFile,
   acceptance,
+  failureInjection,
 }) {
   return {
     /*
@@ -2828,8 +2829,18 @@ function productionTransactionOptions({
      * to break. On a real host it would stop production containers on purpose
      * to see what happens. There is no operator input that makes that a
      * reasonable thing to do, so the flag is refused rather than ignored.
+     *
+     * ## The isolation matrix is the one caller that may inject
+     *
+     * It runs against a topology copy whose project names carry its own prefix,
+     * with run-scoped state, data and ports — nothing it breaks is production.
+     * That is exactly the environment `--fail-at` was written for, and the
+     * `production` stage still refuses it outright.
+     *
+     * The value comes from the caller, not from `values`, so a production run
+     * cannot reach it: `stageProduction` never sets the option.
      */
-    failureInjection: 'none',
+    failureInjection: failureInjection ?? 'none',
     expectedEnvironment: values.environment ?? 'production',
   }
 }
@@ -2933,6 +2944,13 @@ async function stageIsolation(values) {
       previousSnapshot: undefined,
       provenanceFile,
       acceptance: 'skip-for-isolation',
+      /*
+       * The matrix's failure scenarios. It runs the production transaction
+       * against a topology copy with run-scoped project names, state, data and
+       * ports, so a rollback it triggers cannot reach the running stack. The
+       * `production` stage does not pass this and still refuses `--fail-at`.
+       */
+      failureInjection: values['fail-at'] ?? 'none',
     }),
   )
 

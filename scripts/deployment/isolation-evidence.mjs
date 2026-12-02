@@ -127,8 +127,33 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
       if (match.foreignServicesAvailable !== true) {
         problems.push(`${unit}/${scenario}: a foreign unit stopped answering`)
       }
-      if (match.targetAcceptance !== 'PASS') {
-        problems.push(`${unit}/${scenario}: the target deployment did not pass`)
+      /*
+       * ## A failure scenario is not supposed to pass acceptance
+       *
+       * It injects a failure, the transaction fails, and the unit comes back.
+       * Reading `targetAcceptance === 'PASS'` for every scenario made the
+       * failure rows unpassable by construction — the injection working was
+       * read as the case failing — so an honest run could never produce
+       * evidence, and the only way to get a green report was to not run them.
+       *
+       * A successful deployment must still pass, and a failure scenario must
+       * show the injection it was given, the rollback it exists to measure, and
+       * no foreign effect.
+       */
+      if (scenario === 'successful-deployment') {
+        if (match.targetAcceptance !== 'PASS') {
+          problems.push(`${unit}/${scenario}: the target deployment did not pass`)
+        }
+      }
+      else {
+        if (match.targetAcceptance !== 'FAILED_AS_INJECTED') {
+          problems.push(
+            `${unit}/${scenario}: the injected failure did not happen (${JSON.stringify(match.targetAcceptance)})`,
+          )
+        }
+        if (match.targetRecovery !== 'ROLLED_BACK') {
+          problems.push(`${unit}/${scenario}: the unit did not roll back (${JSON.stringify(match.targetRecovery)})`)
+        }
       }
     }
   }
@@ -164,8 +189,15 @@ export function buildIsolationReport({
     foreignContainerMutations: (entry.foreignContainerEvents ?? []).length,
     foreignDataMutations: (entry.foreignDataMutations ?? []).length,
     foreignServicesAvailable: entry.foreignServicesAvailable === true,
+    /*
+     * The same rule the pass/fail check applies, in one expression: a
+     * successful deployment passes acceptance, a failure scenario shows the
+     * injection and the rollback, and neither may touch a foreign resource.
+     */
     verdict:
-      entry.targetAcceptance === 'PASS' &&
+      (entry.scenario === 'successful-deployment'
+        ? entry.targetAcceptance === 'PASS'
+        : entry.targetAcceptance === 'FAILED_AS_INJECTED' && entry.targetRecovery === 'ROLLED_BACK') &&
       (entry.foreignContainerEvents ?? []).length === 0 &&
       (entry.foreignDataMutations ?? []).length === 0 &&
       entry.foreignServicesAvailable === true

@@ -1,6 +1,6 @@
 # R26.Final 结项状态
 
-**截至** 2026-12-03 03:20 CST（2026-12-02 19:20 UTC）
+**截至** 2026-12-03 03:50 CST（2026-12-02 19:50 UTC）
 **结论** **未完成，不能标记结项。**
 
 工程整改、十八场景隔离、BYOK 当前版本恢复机制、单元级发布代码均已完成并有真实执行证据。以下硬条件仍未满足：48 小时观察期、A2 接管记录真实性、生产 BYOK CSP 授权、独立 Linux AMD64 的 E3、真实生产 registry 发布、AI 跨版本恢复、J4 遗留资产清理条件。
@@ -13,9 +13,10 @@
 | --- | --- | --- |
 | `zeus` | `836171b8cd1e11d6c418353d25fbe1ba1a3761ed` | 4/4 workflow success（CI、Docs、Compiler Native Matrix、Release Canary） |
 | `zeus-ui` | `b84eca3eadf53f7272b13004988e7307256a9e02` | CI、docs、Zeus Canary Compatibility 均 success |
-| `zeus-ecosystem` | `da7ddbc30c51e0ccbf9bf3a0f338b2279a3bdfd6` | 5/5 push workflow success（Repository policy、AI Apps、App images、Published consumer、Published Core consumer smoke） |
+| `zeus-ecosystem` | `050e3458666cff682b126054952b0c743613e0a0` | 5/5 push workflow success（Repository policy、AI Apps、App images、Published consumer、Published Core consumer smoke） |
 
-`zeus-ecosystem` 的 `da7ddbc` 只修复发布 REUSE 判定，不改变任何产品构建输入。
+`zeus-ecosystem` 的 `da7ddbc` 修复发布 REUSE 判定，`050e345` 修复发布门禁的
+生产 registry 身份判定；两者都不改变任何产品构建输入。
 
 ## 2. 生产与 Journal（A）
 
@@ -46,9 +47,9 @@
 ### 观察期（I）
 
 - 起点：`2026-12-02T08:04:36Z`（三单元实际 COMMITTED/StartedAt 最早者）
-- 已观察：约 11.3h / 48h
+- 已观察：约 11.7h / 48h
 - 最早完成：`2026-12-04T08:04:36Z`
-- 最新样本：4 个，三端点 HTTP 200，Admin DB ok，零重启，无异常
+- 最新样本：5 个（2026-12-02T19:48:26Z），三端点 HTTP 200，Admin DB ok，零重启，无异常
 
 `OBSERVATION_COMPLETE=IN_PROGRESS`。不能用文档时间或当前健康状态代替观察期。
 
@@ -72,9 +73,19 @@
 
 `da7ddbc` 修复 `planProduct`：present tag 不再用 `docker manifest inspect` 的 config digest 对比本地 image ID，而是按发布平台真实拉取 tag，比较远端镜像与本地镜像的 `imageId`。这正是 buildkit index 与 Docker 本地 `.Id` 的身份差异，也移除了 HTTP registry 上不可用的 manifest inspect 依赖。
 
+### 生产交付门禁
+
+`050e345` 修复 `release-candidate` 的 `image-delivery` 身份缺陷：此前任何
+`PUSHED` 报告（包括隔离 `127.0.0.1:5000`）都能让产品候选通过。现在要求
+生产 primary 已配置、非 loopback、报告 schema/conclusion 为 `PUSHED`、
+报告命名的主 registry 与环境一致、全部产品 reference 以
+`host/namespace/` 开头。离线候选因此如实显示
+`INCOMPLETE — no production primary registry is configured`。回归测试
+51/51，通过全量 656/656。
+
 ## 4. 十八场景隔离（C）
 
-最终矩阵：`r26final3`，tooling `da7ddbc30c51`，平台 host `darwin/arm64`、Docker `linux/arm64`，**18/18 PASS**。
+最终矩阵：`r26final4`，tooling `050e3458666c`，平台 host `darwin/arm64`、Docker `linux/arm64`，**18/18 PASS**。
 
 | 场景 | playground | admin | ai |
 | --- | --- | --- | --- |
@@ -92,7 +103,7 @@
 - 18 个 case 的 `foreignContainerEvents=[]`、`foreignDataMutations=[]`、`foreignServicesAvailable=true`。
 - 所有故障 case `failureActuallyInjected=true`；成功路径为 `target=PASS, recovery=NOT_APPLICABLE`。
 
-正式证据：`docs/acceptance/deployment-isolation.json`，18 cases、0 problem、`DEPLOYMENT_ISOLATION=PASS`、`PRODUCTION_TOPOLOGY_COMPATIBILITY=PASS`。
+正式证据：`docs/acceptance/deployment-isolation.json`，18 cases、0 problem、tooling `050e345`、`DEPLOYMENT_ISOLATION=PASS`、`PRODUCTION_TOPOLOGY_COMPATIBILITY=PASS`。原始报告：`temp/deploy/isolation-r26-final4/isolation-matrix.json`。
 
 **平台限制：** 这是 macOS arm64 上的 linux/arm64 真实 Docker 运行，不是 Linux AMD64 主机。报告如实记录平台，不冒充跨平台矩阵。
 
@@ -150,36 +161,36 @@ Fixture 产品验收：23 项 PASS，覆盖 vault 创建/解锁/锁定、Provide
 
 | 状态 | 判定 | 依据 |
 | --- | --- | --- |
-| ENGINEERING_COMPLETE | PASS | 655/655 tests，exit 0，CURRENT |
-| PRODUCT_ACCEPTED | INCOMPLETE | release candidate STALE |
-| DEPLOYMENT_ISOLATION_PASS | PASS | 18/18 cases，tooling CURRENT |
+| ENGINEERING_COMPLETE | PASS | 656/656 tests，exit 0，CURRENT |
+| PRODUCT_ACCEPTED | INCOMPLETE | browser-gates、cross-version 未 PASS |
+| DEPLOYMENT_ISOLATION_PASS | PASS | 18/18 cases，tooling CURRENT（050e345） |
 | DEPLOYMENT_REHEARSED | PASS | simulate PASS，LOCAL_VALIDATED |
 | DELIVERY_READY | INCOMPLETE | release-evidence bundle STALE，未做生产 registry 发布 |
 | PRODUCTION_ACCEPTED | FAIL | 三份 adopted candidateId 与 Journal 漂移 |
-| OBSERVATION_COMPLETE | IN_PROGRESS | 11.3h / 48h |
+| OBSERVATION_COMPLETE | IN_PROGRESS | 11.7h / 48h |
 | LEGACY_REMOVED | BLOCKED | J4 保留条件未满足 |
 
-工程测试报告：`temp/release/unit-tests.json`，`sourceCommit=da7ddbc`，655 passed、0 failed、0 skipped。
+工程测试报告：`temp/release/unit-tests.json`，`sourceCommit=050e345`，656 passed、0 failed、0 skipped。生命周期报告：`docs/acceptance/r26-final-lifecycle.json`，八态 `lifecycleComplete=false`。
 
 ## 8. CI 与证据
 
-`da7ddbc` push 的 5 个 workflow 全部 success：Repository policy `46950130929`、Published Core consumer smoke `46950130645`、AI Apps `46950130553`、App images `46950130369`、Published consumer `46950130357`。Demos Pages 未在该 commit 触发（路径过滤），不冒充已运行。
+`050e345` push 的 5 个 workflow 全部 success：Repository policy `46953800341`、Published Core consumer smoke `46953800431`、App images `46953800278`、AI Apps `46953800257`、Published consumer `46953800025`。Demos Pages 未在该 commit 触发（路径过滤），不冒充已运行。
 
 正式或可复核证据：
 
-- `docs/acceptance/deployment-isolation.json`：18/18，tooling `da7ddbc`
-- `docs/acceptance/r26-final-lifecycle.json`：八态，tooling `da7ddbc`
-- `docs/acceptance/r26-final-release-rehearsal.json`：隔离 registry 发布演练，明确非生产发布
-- `temp/release/unit-tests.json`：655/655
+- `docs/acceptance/deployment-isolation.json`：18/18，tooling `050e345`
+- `docs/acceptance/r26-final-lifecycle.json`：八态，tooling `050e345`
+- `docs/acceptance/r26-final-release-rehearsal.json`：隔离 registry 发布演练，tooling `da7ddbc`，明确非生产发布
+- `temp/release/unit-tests.json`：656/656，`sourceCommit=050e345`
 - `temp/r26-final-production-recheck.json`：生产只读复核
 - `temp/deploy/production/ai/restore.json`：BYOK 当前版本恢复
-- `temp/deploy/isolation-r26-final3/isolation-matrix.json`：最终矩阵原始报告
+- `temp/deploy/isolation-r26-final4/isolation-matrix.json`：最终矩阵原始报告
 
 ## 9. 剩余阻断与结论
 
 | 阻断 | 为什么现在不能关闭 |
 | --- | --- |
-| 观察期 | 最早 2026-12-04T08:04:36Z 才满 48h |
+| 观察期 | 已观察 11.7h / 48h，最早 2026-12-04T08:04:36Z 才满 |
 | A2 接管记录 | candidateId 漂移、两份 evidence 缺失、无 journal 绑定；不得伪造或静默改写 |
 | 生产 BYOK | CSP 无外部 Gateway origin；无商业 Provider 凭据，LIVE_BLOCKED |
 | E3 | 缺独立 Linux AMD64 环境，现结果为 ENVIRONMENT_BLOCKED |

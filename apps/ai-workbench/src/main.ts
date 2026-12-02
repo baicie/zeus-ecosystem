@@ -110,7 +110,20 @@ const hostBaseUrl = configuredHost ?? `${location.origin}/ai-host`
 // The Pages demo replays a recording instead of talking to a Host; production
 // keeps the real SSE adapter. `isDemoBuild` is a build-time constant, so the
 // unused branch is eliminated from both bundles.
-const host = isDemoBuild
+/*
+ * ## A build without the Host mode must not build a Host adapter
+ *
+ * `createSseHostAdapter` is lazy about its requests but the session subscribes
+ * on construction, and the subscription is a real `GET /ai-host/health` plus an
+ * event stream. In a build where `hostModeAvailable` is false there is no
+ * `/ai-host/` to answer: nginx returns 404 for it on purpose, and the browser
+ * reports two failed responses on a workbench whose BYOK path is working.
+ *
+ * The deferred adapter is the same one the Pages demo uses: it resolves
+ * nothing until a mode asks for it, so a build that never offers the Host
+ * never touches the path.
+ */
+const host = isDemoBuild || !hostModeAvailable
   ? createDeferredDemoHost()
   : createSseHostAdapter({ baseUrl: hostBaseUrl })
 let readOnly = false

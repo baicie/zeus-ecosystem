@@ -1,7 +1,9 @@
 {
   "schema": "zeus.ecosystem.ai-byok-baseline/v1",
   "unit": "ai",
-  "products": ["ai-workbench"],
+  "products": [
+    "ai-workbench"
+  ],
   "mode": "byok-only",
   "measuredAt": "2026-12-02T17:45:00Z",
   "measuredFrom": {
@@ -30,7 +32,12 @@
     "template": "infra/deployment/production/ai/compose.yml",
     "ports": "127.0.0.1:8083->80",
     "readOnly": true,
-    "tmpfs": ["/var/cache/nginx", "/var/run", "/tmp", "/etc/nginx/conf.d"],
+    "tmpfs": [
+      "/var/cache/nginx",
+      "/var/run",
+      "/tmp",
+      "/etc/nginx/conf.d"
+    ],
     "network": "zeus-ai-workbench_default"
   },
   "runtime": {
@@ -44,9 +51,19 @@
     "how": "docker pull ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c… on the production host, which is how the container that runs now was started"
   },
   "restores": {
-    "CURRENT_VERSION_RESTORE": "PENDING",
+    "CURRENT_VERSION_RESTORE": "PASS",
     "BYOK_CROSS_VERSION": "NOT_RUN",
-    "historicalHostBacked": "separate asset, see ai-host-baseline.json"
+    "historicalHostBacked": "separate asset, see ai-host-baseline.json",
+    "currentVersionRestoreEvidence": {
+      "at": "2026-12-02T11:50:44.929Z",
+      "report": "temp/deploy/production/ai/restore.json",
+      "what": "pulled the recorded digest for linux/amd64, verified its config digest, served it, destroyed the container, recreated it from the same digest and served it again",
+      "browserPersistence": {
+        "ran": true,
+        "how": "a real Chromium profile created a vault, saved a provider and sent a message on the first container; after the container was destroyed and recreated, the same profile unlocked the same vault with the same passphrase and still had the thread",
+        "why": "the container is stateless, so two identical responses prove the image, not the restore; the data a restore must preserve is in the browser"
+      }
+    }
   },
   "supersedes": "There is no earlier BYOK baseline. The image the unit ran before it was adopted needed zeus_ai_upstream_token, which BYOK removed, so it cannot start under this compose — see docs/incidents/2026-12-02-adoption-complete.md §5."
 }

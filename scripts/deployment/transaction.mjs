@@ -1927,12 +1927,35 @@ export async function rollbackDeployment(previous, layout, backups, options, env
     for (const entry of [...previous.renamed].reverse()) {
         if (renameContainer(entry.from, entry.to)) {
             if (startContainer(entry.to)) restoredContainers.push(entry.to)
+            /*
+             * ## A restored container must leave the rename list
+             *
+             * The state-driven pass below acts on every entry still in
+             * `previous.renamed`: it removes whatever holds `entry.to` to
+             * clear the way, then renames `entry.from` back. Once this loop
+             * has renamed the previous container back and started it, the
+             * entry describes work that is already done — and leaving it in
+             * the list made the second pass treat the container this loop had
+             * just restored as the occupant to remove.
+             *
+             * Measured on 2026-12-02 in the isolation matrix, ten cases: the
+             * audit trail for one failure injection is
+             * `rename -> stop -> remove <name> -> remove <name>-r44-rollback-*`,
+             * after which the unit has no container at all and the rollback
+             * reports `playground=absent`. The removal was authorized because
+             * the name belongs to the scope; what the guard could not know is
+             * that the container behind it was the previous one, three
+             * milliseconds old.
+             */
+            previous.renamed = previous.renamed.filter(candidate => candidate !== entry)
             continue
         }
         /*
-         * The container is gone. That is expected after a `compose up` on the
-         * candidate, and it is not itself an error as long as the image set
-         * can be restarted — which the block below does and verifies.
+         * The container is gone or its name is taken by the candidate. That is
+         * expected after a `compose up` on the candidate, and it is not itself
+         * an error: the state-driven pass below either clears the occupant and
+         * renames the preserved container back, or lets compose recreate the
+         * service from the recorded image set.
          */
     }
     /*

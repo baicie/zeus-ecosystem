@@ -229,11 +229,25 @@ try {
    * reads as "the recording could not be produced" when the recording was
    * fine and only its directory was missing. A caller should not have to know
    * that writing a file needs somewhere to write it.
+   *
+   * ## `--out` is relative to this process, which is the workspace
+   *
+   * `pnpm --filter <workspace> exec` sets the cwd to the *workspace*, not the
+   * repository root: a relative `--out temp/demos/x.json` lands in
+   * `apps/ai-workbench/temp/demos/`. pnpm sets no variable carrying the
+   * invocation directory (`INIT_CWD` and `PNPM_SCRIPT_SRC_DIR` are both
+   * unset), so a script cannot recover it — the caller must say where it
+   * means. The release workflow therefore passes an absolute path.
+   *
+   * The print below shows the resolved path for exactly this reason: when the
+   * log says the write succeeded and the copy then fails, the two paths
+   * disagreeing is the thing to look at.
    */
-  mkdirSync(dirname(values.out), { recursive: true })
-  writeFileSync(values.out, `${JSON.stringify(recording, null, 2)}\n`)
+  const destination = path.resolve(values.out)
+  mkdirSync(dirname(destination), { recursive: true })
+  writeFileSync(destination, `${JSON.stringify(recording, null, 2)}\n`)
   console.info(
-    `ai demo recording: ${snapshot.events.length} events, ${Object.keys(assets).length} assets -> ${values.out}`,
+    `ai demo recording: ${snapshot.events.length} events, ${Object.keys(assets).length} assets -> ${destination}`,
   )
 } finally {
   await host.close()

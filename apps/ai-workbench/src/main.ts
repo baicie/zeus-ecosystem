@@ -1268,7 +1268,21 @@ session.subscribe(
     copy.refresh()
   },
 )
-session.connect()
+/*
+ * ## Only a build with a Host opens a Host connection
+ *
+ * `connect()` is what issues `GET /ai-host/health` and opens the event stream.
+ * It ran in every build, including the one that has no Host and whose nginx
+ * answers 404 for that path — so a workbench whose BYOK path was working
+ * reported a failed request before the reader touched anything.
+ *
+ * A build without the Host offers no mode that reads one; there is nothing to
+ * connect to, and the connection indicator already reports the demo/replay
+ * state instead.
+ */
+if (hostModeAvailable) {
+  session.connect()
+}
 
 /**
  * Read-only is a property of the *Agent* surface, not of the workbench.

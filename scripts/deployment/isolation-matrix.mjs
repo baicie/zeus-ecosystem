@@ -84,6 +84,7 @@ const TRANSACTION_KEY = {
 
 const BASE_TAG = 'matrix-base'
 const NEXT_TAG = 'matrix-next'
+const BAD_TAG = 'matrix-bad'
 
 /**
  * Which tag a product runs under a variant.
@@ -97,7 +98,9 @@ const NEXT_TAG = 'matrix-next'
  */
 function tagFor(product, variant) {
   void product
-  return variant === 'base' ? BASE_TAG : NEXT_TAG
+  if (variant === 'base') return BASE_TAG
+  if (variant === 'bad') return BAD_TAG
+  return NEXT_TAG
 }
 
 function docker(args, options = {}) {
@@ -123,6 +126,49 @@ function imageId(tag) {
 
 function imagePlatform(tag) {
   return tryDocker(['image', 'inspect', tag, '--format', '{{.Os}}/{{.Architecture}}'])
+}
+
+/**
+ * A candidate that starts and exits.
+ *
+ * `--fail-at before-up` stops the previous stack and then throws before the
+ * candidate is created; the transaction takes its rollback branch, but the
+ * candidate itself never ran. Task C4 asks for a deliberately unstartable
+ * candidate, which is a different window: compose creates the container, the
+ * process exits, the unit never becomes healthy, and the transaction has to
+ * put the previous version back.
+ *
+ * The image is derived from the real candidate so it carries the same
+ * filesystem, health check and labels. Only the entrypoint changes, and it
+ * changes to a command that exits immediately — enough to make every product
+ * fail at the same point without inventing a product-specific fault.
+ */
+function unstartableImage(product, candidateId) {
+  const tag = `zeus-${product}:${BAD_TAG}`
+  const namespaced = `matrix.local/zeus-${product}:${BAD_TAG}`
+  /*
+   * Rebuild every run. A cached tag would keep pointing at the previous
+   * candidate's filesystem after the candidate is rebuilt, and the scenario
+   * would then fail (or pass) on bytes nobody selected.
+   */
+  tryDocker(['rmi', '--force', tag])
+  tryDocker(['rmi', '--force', namespaced])
+  const temporary = `zeus-matrix-bad-${product}-${process.pid}`
+  docker(['create', '--name', temporary, candidateId])
+  try {
+    docker(['commit', '--change', 'ENTRYPOINT ["/bin/sh","-c","exit 1"]', temporary, tag])
+    /*
+     * The plan addresses images under the matrix's own repository prefix, the
+     * same one the baseline and candidate tags use. Both names are the same
+     * bytes; the extra tag is what makes the plan's reference resolvable.
+     */
+    docker(['tag', tag, namespaced])
+  } finally {
+    tryDocker(['rm', '-f', temporary])
+  }
+  const created = imageId(tag)
+  if (!created) throw new Error(`could not build the unstartable ${product} image`)
+  return created
 }
 
 /**
@@ -515,7 +561,7 @@ function downAll({ run, images, basePort, dataRoot, outDir }) {
  * it *is* is not reproducible from elsewhere, which is why production refuses
  * it and why this matrix is not a production deployment.
  */
-function writePlan({ file, unit, images, layoutFile, run, basePort }) {
+function writePlan({ file, unit, images, layoutFile, run, basePort, candidateVariant = 'next' }) {
   const pair = readPair()
   /*
    * The plan speaks `repository@sha256:…`, which is what a rollback needs and
@@ -534,14 +580,12 @@ function writePlan({ file, unit, images, layoutFile, run, basePort }) {
    * `reference does not end with @sha256:…`, which is exactly what that check
    * is for.
    */
-  const reference = (product, kind) => {
-    const variant = tagFor(product, kind) === BASE_TAG ? 'base' : 'next'
-    return `matrix.local/zeus-${product}:${tagFor(product, kind)}@${images[product][variant]}`
-  }
+  const reference = (product, variant) =>
+    `matrix.local/zeus-${product}:${tagFor(product, variant)}@${images[product][variant]}`
 
   const services = unit.products.map(product => ({
     productId: product,
-    image: reference(product, 'next'),
+    image: reference(product, candidateVariant),
     platform: images[product].platform,
   }))
   /*
@@ -550,7 +594,7 @@ function writePlan({ file, unit, images, layoutFile, run, basePort }) {
    */
   const expectedCurrentImages = Object.fromEntries(
     unit.products.map(product => {
-      const baselineId = images[product][tagFor(product, 'base') === BASE_TAG ? 'base' : 'next']
+      const baselineId = images[product].base
       return [
         product,
         {
@@ -566,7 +610,7 @@ function writePlan({ file, unit, images, layoutFile, run, basePort }) {
   const plan = {
     schema: 'zeus.ecosystem.approved-deployment-plan/v1',
     candidateId: `sha256:${createHash('sha256')
-      .update(unit.products.map(product => `${product}=${images[product].next}`).join('\n'))
+      .update(unit.products.map(product => `${product}=${images[product][candidateVariant]}`).join('\n'))
       .digest('hex')}`,
     ecosystemCommit: pair.ecosystemCommit,
     deploymentUnit: unit.id,
@@ -594,6 +638,33 @@ function gitHead() {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim()
+}
+
+/**
+ * Tooling files that differ from the commit the report will name.
+ *
+ * The report binds a tooling commit, but the matrix runs the working tree.
+ * With a dirty engine those are two different programs: the commit says one
+ * thing, the run measured another, and nothing in the report reveals it. A
+ * diagnostic run may be useful while editing; it is not evidence, so the
+ * matrix refuses to produce one from uncommitted tooling.
+ */
+export function dirtyToolingPaths(root = ROOT) {
+  const output = execFileSync(
+    'git',
+    [
+      'status',
+      '--porcelain',
+      '--untracked-files=all',
+      '--',
+      'scripts/',
+      'infra/deployment/production/',
+      'package.json',
+      'pnpm-lock.yaml',
+    ],
+    { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+  return output.split('\n').filter(Boolean)
 }
 
 function readPair() {
@@ -726,36 +797,50 @@ function writeLayout({ file, run, basePort, dataRoot, outDir }) {
  *                  production path on 2026-12-02
  *   after-acceptance  the last moment before commit
  *
- * ## The sigkill scenarios reuse them
+ * ## `candidate-startup-failure` is the image, not a flag
  *
- * A real SIGKILL would leave a process that has to be recovered by a separate
- * `deploy:recover` run, and the matrix would then be measuring the recovery
- * entry point rather than the transaction. The scenarios are named for the
- * window they target and inject the failure that leaves the host in that
- * window; the journal they leave is the same journal a kill would.
+ * It runs `matrix-bad`, a copy of the candidate whose entrypoint exits at
+ * once. Compose creates the container, the process exits, health never passes,
+ * and the transaction rolls back. `before-up` would have stopped the previous
+ * stack and thrown before the candidate existed — a real failure window, but
+ * not the one this scenario names.
  *
- * `candidate-startup-failure` and `after-health-failure` are different windows
- * — one never becomes healthy, the other does and is then rejected — and the
- * transaction has a distinct branch for each.
+ * ## The sigkill scenarios are real process deaths
  *
- * ## `sigkill-during-recovery` used `after-backup`, and that measured nothing
+ * They set `ZEUS_TEST_CHECKPOINTS`, wait for the marker the transaction writes
+ * and send SIGKILL to that process. The matrix then runs `deploy.mjs recover`
+ * as a separate process, exactly as an operator would after a crash. The
+ * checkpoint names the window; the kill is not a `--fail-at` exception caught
+ * by the transaction's own rollback.
  *
- * `after-backup` fires before the phase advances to SWITCHING, so no container
- * has been touched: the failure path takes the "nothing to roll back" branch
- * and the case reported `FAILED` with an empty previous set. It is a real
- * scenario — a kill in the window between the backups and the switch — but it
- * is not a *recovery*.
- *
- * The recovery path proper is the rollback that runs after a candidate failed
- * acceptance, and `after-health` is what puts the process there. The dedicated
- * kill-inside-recovery checkpoint (`DURING_RECOVERY`) exists and is refused
- * outside a local run, which is why the matrix cannot use it: the scope it
- * would measure is the production unit boundary, and that has to be measured
- * on an online deployment.
+ * `sigkill-during-recovery` enters the rollback through `after-health` and is
+ * killed at the `DURING_RECOVERY` checkpoint, after the recovery has begun but
+ * before it repairs the containers. The isolation stage is the only caller
+ * that passes `allowIsolationCheckpoints`; production refuses the variable
+ * before it reads it.
  */
 const INJECTION_FOR_SCENARIO = Object.freeze({
   'successful-deployment': undefined,
-  'candidate-startup-failure': 'before-up',
+  'candidate-startup-failure': 'bad-image',
+  'after-health-failure': 'after-health',
+  'sigkill-after-previous-stop': 'before-up',
+  'sigkill-before-acceptance-commit': 'after-acceptance',
+  'sigkill-during-recovery': 'after-health',
+})
+
+/**
+ * The transaction's own `--fail-at` value for a scenario.
+ *
+ * `candidate-startup-failure` has no `--fail-at`: the failure is the image
+ * itself, and the transaction must discover it through `compose up` followed
+ * by a health check that never passes. Passing `before-up` would stop the
+ * previous stack and throw before the candidate was created, which measures a
+ * different branch and would let a candidate that cannot even start be
+ * reported as a startup failure it never reached.
+ */
+const FAIL_AT_FOR_SCENARIO = Object.freeze({
+  'successful-deployment': undefined,
+  'candidate-startup-failure': undefined,
   'after-health-failure': 'after-health',
   'sigkill-after-previous-stop': 'before-up',
   'sigkill-before-acceptance-commit': 'after-acceptance',
@@ -885,6 +970,7 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
   const caseResult = {
     unit: unit.id,
     scenario,
+    candidateVariant: scenario === 'candidate-startup-failure' ? 'bad' : 'next',
     verdict: 'FAIL',
     targetAcceptance: 'FAIL',
     targetRecovery: 'NOT_APPLICABLE',
@@ -991,7 +1077,16 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
     const layoutFile = path.join(layoutDirectory, `${unit.id}.layout.json`)
     writeLayout({ file: layoutFile, run, basePort, dataRoot, outDir })
     const planFile = path.join(outDir, `${unit.id}.plan.json`)
-    const { sha256 } = writePlan({ file: planFile, unit, images, layoutFile, run, basePort })
+    const candidateVariant = scenario === 'candidate-startup-failure' ? 'bad' : 'next'
+    const { sha256 } = writePlan({
+      file: planFile,
+      unit,
+      images,
+      layoutFile,
+      run,
+      basePort,
+      candidateVariant,
+    })
 
     /*
      * The secrets file the production stage reads.
@@ -1092,7 +1187,7 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
        * because this runs against a topology copy whose projects, state
        * directories, data directories and ports all carry the run id.
        */
-      ...(INJECTION_FOR_SCENARIO[scenario] ? ['--fail-at', INJECTION_FOR_SCENARIO[scenario]] : []),
+      ...(FAIL_AT_FOR_SCENARIO[scenario] ? ['--fail-at', FAIL_AT_FOR_SCENARIO[scenario]] : []),
       '--browsers',
       'chromium',
       /*
@@ -1345,6 +1440,15 @@ function cleanNamespace(run) {
 
 async function mainBody() {
   const run = process.env.ZEUS_MATRIX_RUN ?? `h${Date.now()}`
+  const dirtyTooling = dirtyToolingPaths()
+  if (dirtyTooling.length > 0) {
+    console.error(
+      `REFUSED: ${dirtyTooling.length} uncommitted deployment tooling file(s); the report's tooling commit would not be what ran`,
+    )
+    for (const path of dirtyTooling.slice(0, 10)) console.error(`  ${path}`)
+    process.exitCode = 2
+    return
+  }
   /*
    * The run id becomes part of a compose project name, and Docker's rule for
    * those is lowercase alphanumerics, hyphens and underscores. Checking it here
@@ -1377,7 +1481,12 @@ async function mainBody() {
       process.exitCode = 2
       return
     }
-    images[product] = { base, next, platform: imagePlatform(`zeus-${product}:${NEXT_TAG}`) }
+    images[product] = {
+      base,
+      next,
+      bad: unstartableImage(product, next),
+      platform: imagePlatform(`zeus-${product}:${NEXT_TAG}`),
+    }
   }
   /*
    * Both forms, because the two consumers need different ones: the compose
@@ -1404,11 +1513,15 @@ async function mainBody() {
   variantImages = {
     base: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.base])),
     next: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.next])),
+    bad: Object.fromEntries(Object.entries(images).map(([product, pair]) => [product, pair.bad])),
     baseReference: Object.fromEntries(
       Object.keys(images).map(product => [product, `zeus-${product}:${BASE_TAG}`]),
     ),
     nextReference: Object.fromEntries(
       Object.keys(images).map(product => [product, `zeus-${product}:${NEXT_TAG}`]),
+    ),
+    badReference: Object.fromEntries(
+      Object.keys(images).map(product => [product, `zeus-${product}:${BAD_TAG}`]),
     ),
   }
   if (process.env.ZEUS_MATRIX_PROBE_ONLY === '1') {

@@ -45,8 +45,11 @@
   },
   "runtime": {
     "persistence": "browser-storage",
-    "serverSideData": "none",
+    "serverSideData": "the image reads no server-side token; the running container still carries one legacy environment variable from the pre-BYOK env file",
     "upstream": "the reader's BYOK gateway, never a server-held token",
+    "legacyEnvironment": {
+      "ZEUS_AI_UPSTREAM_TOKEN": "present in the running container (43 bytes at the 2026-12-02 read), not read by the BYOK image; remove only with the next authorized AI deployment, not by restarting the healthy unit"
+    },
     "connectSrc": "ZEUS_BYOK_CONNECT_SRC is empty in production; nginx emits connect-src 'self'",
     "byokReadiness": {
       "status": "BLOCKED",
@@ -59,16 +62,22 @@
     "how": "docker pull ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c… on the production host, which is how the container that runs now was started"
   },
   "restores": {
-    "CURRENT_VERSION_RESTORE": "PASS",
+    "CURRENT_VERSION_RESTORE": "MECHANISM_PASS_E3_ENVIRONMENT_BLOCKED",
     "BYOK_CROSS_VERSION": "NOT_RUN",
     "historicalHostBacked": "separate asset, see ai-host-baseline.json",
     "currentVersionRestoreEvidence": {
-      "at": "2026-12-02T11:50:44.929Z",
+      "at": "2026-12-02T17:58:55.479Z",
       "report": "temp/deploy/production/ai/restore.json",
-      "what": "pulled the recorded digest for linux/amd64, verified its config digest, served it, destroyed the container, recreated it from the same digest and served it again",
+      "mechanism": "production-compose",
+      "what": "pulled the recorded digest for linux/amd64, started it with the production compose in an isolated project, served it, destroyed the container, recreated it from the same digest and served it again",
+      "e3Status": "ENVIRONMENT_BLOCKED",
+      "linuxAmd64Qualified": false,
+      "environment": "darwin/arm64 host, linux/aarch64 Docker engine, linux/amd64 image",
+      "whyNotQualified": "E3 requires an independent linux/amd64 host and Docker engine. Docker Desktop emulation is a real restore result for the mechanism, not an E3 qualification.",
       "browserPersistence": {
         "ran": true,
-        "how": "a real Chromium profile created a vault, saved a provider and sent a message on the first container; after the container was destroyed and recreated, the same profile unlocked the same vault with the same passphrase and still had the thread",
+        "how": "a real Chromium profile created a vault, saved a provider and sent a message on the first container; after the container was destroyed and recreated, the same profile unlocked the same vault with the same passphrase and still had the thread and provider profile",
+        "freshControl": "a brand-new profile saw no vault, no thread and no provider profile",
         "why": "the container is stateless, so two identical responses prove the image, not the restore; the data a restore must preserve is in the browser"
       }
     }

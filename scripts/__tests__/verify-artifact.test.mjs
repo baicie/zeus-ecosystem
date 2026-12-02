@@ -16,6 +16,10 @@
  * changes.
  */
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { describe, test } from 'node:test'
 
 import { verifyPublishedArtifact } from '../release/verify-artifact.mjs'
@@ -112,6 +116,69 @@ describe('published artifact verification', () => {
 
     assert.equal(result.ok, false)
     assert.match(result.problems.join('; '), /carries revision/)
+  })
+
+  test('a sibling product change does not invalidate this product\'s revision', () => {
+    const root = mkdtempSync(join(tmpdir(), 'zeus-verify-artifact-'))
+    const git = (...args) =>
+      execFileSync(
+        'git',
+        ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', ...args],
+        { cwd: root, encoding: 'utf8' },
+      ).trim()
+    const write = (path, content) => {
+      const file = join(root, path)
+      mkdirSync(dirname(file), { recursive: true })
+      writeFileSync(file, content)
+    }
+
+    try {
+      git('init', '--quiet')
+      write('package.json', '{}\n')
+      write('pnpm-lock.yaml', 'lockfileVersion: 9\n')
+      write('pnpm-workspace.yaml', 'packages: []\n')
+      write('apps/playground/src/main.ts', 'export const p = 1\n')
+      write('apps/admin/src/main.ts', 'export const a = 1\n')
+      git('add', '-A')
+      git('commit', '--quiet', '--message', 'base')
+      const base = git('rev-parse', 'HEAD')
+
+      write('apps/admin/src/main.ts', 'export const a = 2\n')
+      git('add', '-A')
+      git('commit', '--quiet', '--message', 'sibling')
+      const head = git('rev-parse', 'HEAD')
+
+      const artifact = {
+        id: CONFIG,
+        platform: 'linux/arm64',
+        revision: base,
+      }
+      const scoped = verifyPublishedArtifact({
+        root,
+        productId: 'playground',
+        repository: 'ghcr.io/baicie/zeus-playground',
+        manifestDigest: DIGEST,
+        expectedImageId: CONFIG,
+        expectedPlatform: 'linux/arm64',
+        expectedRevision: head,
+        docker: args => fakeDocker(args, artifact),
+      })
+      const global = verifyPublishedArtifact({
+        root,
+        repository: 'ghcr.io/baicie/zeus-playground',
+        manifestDigest: DIGEST,
+        expectedImageId: CONFIG,
+        expectedPlatform: 'linux/arm64',
+        expectedRevision: head,
+        docker: args => fakeDocker(args, artifact),
+      })
+
+      assert.equal(scoped.ok, true, scoped.problems?.join('; '))
+      assert.equal(global.ok, false)
+      assert.match(global.problems.join('; '), /carries revision/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
   })
 
   test('a tag reference is refused before any pull', () => {

@@ -38,9 +38,11 @@ import { fileURLToPath } from 'node:url'
 
 import { RELEASE_PRODUCTS, preflightRelease, productsForUnit } from './publish-preflight.mjs'
 import {
+  buildArgsSha256,
   buildReleaseCandidateIdentity,
   candidateReportProblems,
   productIdentityProblemsAgainstEvidence,
+  sourceInputsSha256,
 } from './product-release-identity.mjs'
 import {
   archiveConfig,
@@ -55,6 +57,7 @@ import { verifyPublishedArtifact } from './verify-artifact.mjs'
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 
 const REPORT = join(root, 'temp/release/image-delivery.json')
+const DRY_RUN_REPORT = join(root, 'temp/release/image-delivery.dry-run.json')
 
 function git(...args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
@@ -78,11 +81,11 @@ function tryDocker(args) {
  * A half-written JSON file is not a report, and the next run would read it as
  * one. `rename` within a directory is atomic on every filesystem this runs on.
  */
-function writeReport(report) {
+function writeReport(report, path = REPORT) {
   const body = `${JSON.stringify(report, null, 2)}\n`
-  const temporary = `${REPORT}.${process.pid}.partial`
+  const temporary = `${path}.${process.pid}.partial`
   writeFileSync(temporary, body)
-  renameSync(temporary, REPORT)
+  renameSync(temporary, path)
 }
 
 function sha256File(path) {
@@ -97,7 +100,7 @@ function sha256File(path) {
  * written: the report would otherwise name a candidate whose image it cannot
  * describe.
  */
-export function collectProductIdentities({ preflight, products, lockfileSha256 }) {
+export function collectProductIdentities({ root = process.cwd(), preflight, products, lockfileSha256 }) {
   const identities = new Map()
   const problems = []
 
@@ -124,6 +127,34 @@ export function collectProductIdentities({ preflight, products, lockfileSha256 }
         pair: preflight.pair,
       }).map(problem => `${productId}: ${problem}`),
     )
+
+    /*
+     * The two content digests are recomputed here.
+     *
+     * Validation can only say a digest is well formed. A zero-filled digest is
+     * well formed, and so is a digest for another tree. The digest is a claim
+     * about the evidence's own source commit and build arguments, so the
+     * consumer computes the same values from those inputs and compares.
+     */
+    try {
+      const expectedSourceInputs = sourceInputsSha256({
+        root,
+        productId,
+        sourceCommit: identity.sourceCommit,
+      })
+      if (identity.sourceInputsSha256 !== expectedSourceInputs) {
+        problems.push(`${productId}: identity sourceInputsSha256 does not match the evidence's source commit`)
+      }
+    } catch (error) {
+      problems.push(
+        `${productId}: identity sourceInputsSha256 cannot be recomputed: ${error instanceof Error ? error.message : String(error)}`,
+      )
+    }
+
+    const expectedBuildArgs = buildArgsSha256(accepted.evidence?.buildArgs ?? {})
+    if (identity.buildArgsSha256 !== expectedBuildArgs) {
+      problems.push(`${productId}: identity buildArgsSha256 does not match the evidence's buildArgs`)
+    }
 
     identities.set(productId, identity)
   }
@@ -205,7 +236,7 @@ function releaseTargets(environment = process.env) {
  *   PRESENT, different → refuse (a published tag is not ours to rewrite)
  *   UNKNOWN    → refuse (the state is not known, and guessing is destructive)
  */
-async function planProduct({ product, commit, tagSuffix, target }) {
+async function planProduct({ product, tagSuffix, target }) {
   const tag = `${target.repository(product)}:${tagSuffix}`
   const localTag = `zeus-${product}:publish`
 
@@ -242,25 +273,6 @@ async function planProduct({ product, commit, tagSuffix, target }) {
   }
 
   /*
-   * ## Why the config digest is not the reuse test
-   *
-   * A rebuild of unchanged sources produces a *different* config digest: the
-   * config blob carries `created`, so two builds minutes apart are two
-   * documents. Comparing them reports "the registry has a different build" for
-   * the same product, and since a published tag is never overwritten, the
-   * publish can never converge — every rebuild invalidates the tag it needs to
-   * reuse, which is exactly what happened four times in a row here.
-   *
-   * What identifies the *build* is the revision label and the platform: which
-   * commit's sources are in there, and which architecture they were compiled
-   * for. `verify-artifact.mjs` already treats those two as the identity and
-   * pulls the image back by digest to read them; this is the same question
-   * asked before pushing, so a rebuild of the same sources reuses.
-   *
-   * The remote values are read from the registry, not from the local daemon:
-   * the local image is the one being questioned.
-   */
-  /*
    * The registry's side of the comparison, from the same document.
    *
    * `remoteConfigDigest` already parsed the manifest list, which carries the
@@ -278,31 +290,70 @@ async function planProduct({ product, commit, tagSuffix, target }) {
   }
 
   const localIdentity = localImageIdentity(localTag)
+  const verdict = classifyPresentTag({
+    tag,
+    remoteIdentity,
+    localIdentity,
+    remoteConfigDigest: remoteConfig.digest,
+    localConfigDigest: localConfig.value,
+  })
+
+  return {
+    ...base,
+    ...verdict,
+    remoteConfigDigest: remoteConfig.digest,
+    localConfigDigest: localConfig.value,
+  }
+}
+
+/**
+ * Whether a present tag is the same build the local image holds.
+ *
+ * Revision and platform say "this tag names the same source and
+ * architecture"; they do not say "these bytes". A rebuild of the same sources
+ * produces a different config digest because the config carries `created`.
+ * `verify-artifact.mjs` compares the config digest after pulling, so a REUSE
+ * that skipped it could report success in a dry run and fail after publishing.
+ * The dry run therefore compares the registry's actual config digest, and a
+ * rebuild of an already-published tag is refused rather than reused.
+ */
+export function classifyPresentTag({
+  tag,
+  remoteIdentity,
+  localIdentity,
+  remoteConfigDigest,
+  localConfigDigest,
+}) {
   const sameRevision =
-    typeof remoteIdentity.revision === 'string' && remoteIdentity.revision === localIdentity.revision
-  const samePlatform = remoteIdentity.platform === localIdentity.platform
+    typeof remoteIdentity?.revision === 'string' && remoteIdentity.revision === localIdentity?.revision
+  const samePlatform = remoteIdentity?.platform === localIdentity?.platform
 
   if (!sameRevision || !samePlatform) {
     return {
-      ...base,
+      action: 'REFUSE',
+      why:
+        `the registry already has ${tag} for revision ${String(remoteIdentity?.revision).slice(0, 12)} ` +
+        `(${remoteIdentity?.platform}), the local build is ${String(localIdentity?.revision).slice(0, 12)} ` +
+        `(${localIdentity?.platform}); a published tag is not overwritten`,
+    }
+  }
+
+  if (remoteConfigDigest !== localConfigDigest) {
+    return {
       action: 'REFUSE',
       why:
         `the registry already has ${tag} for revision ${String(remoteIdentity.revision).slice(0, 12)} ` +
-        `(${remoteIdentity.platform}), the local build is ${String(localIdentity.revision).slice(0, 12)} ` +
-        `(${localIdentity.platform}); a published tag is not overwritten`,
-      remoteConfigDigest: remoteConfig.digest,
-      localConfigDigest: localConfig.value,
+        `(${remoteIdentity.platform}), but its config digest is ${String(remoteConfigDigest).slice(7, 19)} ` +
+        `and the local build is ${String(localConfigDigest).slice(7, 19)}; a rebuild is a different artifact and ` +
+        'a published tag is not overwritten',
     }
   }
 
   return {
-    ...base,
     action: 'REUSE',
     why:
       `the registry already holds this build (revision ${String(remoteIdentity.revision).slice(0, 12)}, ` +
-      `${remoteIdentity.platform}, config ${remoteConfig.digest.slice(7, 19)})`,
-    remoteConfigDigest: remoteConfig.digest,
-    localConfigDigest: localConfig.value,
+      `${remoteIdentity.platform}, config ${String(remoteConfigDigest).slice(7, 19)})`,
   }
 }
 
@@ -457,6 +508,45 @@ export function pushProduct({ product, tag, repository, platform }) {
   return { ok: true, digest, configDigest: config.ok ? config.value : undefined }
 }
 
+/**
+ * The products a command line names.
+ *
+ * `--all` used to be an unparsed flag: it did nothing, the default happened to
+ * be the full set, and combining it with `--unit` silently ignored it.
+ * `productsForUnit` advertised `all` as a unit but refused it. Both spellings
+ * now mean the full release set, and a contradictory command is refused
+ * instead of resolved by argument order.
+ */
+export function resolvePublicationSelection({ args, root }) {
+  const value = flag => {
+    const index = args.indexOf(flag)
+    return index === -1 ? undefined : args[index + 1]
+  }
+  const all = args.includes('--all')
+  const hasUnit = args.includes('--unit')
+  const unit = value('--unit')
+  const hasProducts = args.includes('--products')
+  const explicit = hasProducts ? value('--products') : undefined
+
+  if (all && (hasUnit || hasProducts)) {
+    throw new Error('--all cannot be combined with --unit or --products')
+  }
+  if (hasUnit && hasProducts) {
+    throw new Error('--unit and --products name the same thing; pass one')
+  }
+  if (hasUnit && (unit === undefined || unit.startsWith('--'))) {
+    throw new Error('--unit needs a deployment unit name')
+  }
+  if (hasProducts && (explicit === undefined || explicit.startsWith('--'))) {
+    throw new Error('--products needs a comma-separated product list')
+  }
+
+  if (all) return [...RELEASE_PRODUCTS]
+  if (hasUnit) return productsForUnit(root, unit)
+  if (hasProducts) return explicit.split(',').map(name => name.trim()).filter(Boolean)
+  return [...RELEASE_PRODUCTS]
+}
+
 async function main() {
   const args = process.argv.slice(2)
   const value = flag => {
@@ -481,16 +571,8 @@ async function main() {
    */
   let publishProducts
   try {
-    const unit = value('--unit')
-    const explicit = args.includes('--products') ? value('--products') : undefined
-    if (unit && explicit) {
-      throw new Error('--unit and --products name the same thing; pass one')
-    }
-    if (unit) publishProducts = productsForUnit(root, unit)
-    else if (explicit) publishProducts = explicit.split(',').map(name => name.trim()).filter(Boolean)
-    else publishProducts = RELEASE_PRODUCTS
-  }
-  catch (error) {
+    publishProducts = resolvePublicationSelection({ args, root })
+  } catch (error) {
     console.error(`REFUSED: ${error instanceof Error ? error.message : String(error)}`)
     return 2
   }
@@ -519,7 +601,18 @@ async function main() {
   }
 
   const lockfileSha256 = sha256File(join(root, 'pnpm-lock.yaml'))
-  const dirty = git('status', '--porcelain', '--', 'apps', 'packages', 'infra', 'pnpm-lock.yaml')
+  const dirty = git(
+    'status',
+    '--porcelain',
+    '--',
+    'apps',
+    'packages',
+    'infra',
+    'pnpm-lock.yaml',
+    'pnpm-workspace.yaml',
+    'package.json',
+    '.npmrc',
+  )
     .split('\n')
     .filter(Boolean)
 
@@ -609,11 +702,19 @@ async function main() {
   }
 
   const { targets, registries } = releaseTargets()
-  const tagSuffix = commit.slice(0, 12)
+  const productSourceCommit = product =>
+    preflight.products.find(entry => entry.product === product)?.evidence?.appCommit ?? commit
   const plans = []
   for (const target of targets) {
     for (const product of publishProducts) {
-      plans.push(await planProduct({ product, commit, tagSuffix, target }))
+      const sourceCommit = productSourceCommit(product)
+      plans.push(
+        await planProduct({
+          product,
+          tagSuffix: sourceCommit.slice(0, 12),
+          target,
+        }),
+      )
     }
   }
 
@@ -641,11 +742,11 @@ async function main() {
       target: plan.target,
       reference: plan.repository,
       tag: plan.tag,
-      sourceCommit: commit,
+      sourceCommit: productSourceCommit(plan.product),
       lockfileSha256,
       status: plan.action === 'PUSH' ? 'NOT_STARTED' : 'REUSED',
       manifestDigest: plan.state.manifestDigest ?? null,
-      configDigest: preflight.products.find(entry => entry.product === plan.product)?.imageId,
+      configDigest: plan.action === 'REUSE' ? plan.remoteConfigDigest ?? null : null,
       platform: preflight.products.find(entry => entry.product === plan.product)?.platform,
       supportedPlatforms: preflight.products.find(entry => entry.product === plan.product)?.supportedPlatforms,
       pulledByDigest: false,
@@ -685,9 +786,9 @@ async function main() {
       registries,
       products: entries,
     }
-    writeReport(report)
+    writeReport(report, DRY_RUN_REPORT)
     console.log('')
-    console.log(`DRY RUN — nothing pushed. report: temp/release/image-delivery.json`)
+    console.log(`DRY RUN — nothing pushed. report: temp/release/image-delivery.dry-run.json`)
     return 0
   }
 
@@ -715,7 +816,7 @@ async function main() {
       target: plan.target,
       reference: plan.repository,
       tag: plan.tag,
-      sourceCommit: commit,
+      sourceCommit: productSourceCommit(plan.product),
       lockfileSha256,
       platform: preflight.products.find(candidate => candidate.product === plan.product)?.platform,
       supportedPlatforms: preflight.products.find(candidate => candidate.product === plan.product)?.supportedPlatforms,
@@ -757,7 +858,8 @@ async function main() {
       manifestDigest: pushed.digest,
       expectedImageId: accepted?.imageId,
       expectedPlatform: accepted?.platform,
-      expectedRevision: commit,
+      expectedRevision: accepted?.evidence?.appCommit ?? commit,
+      productId: plan.product,
     })
 
     if (!verification.ok) {

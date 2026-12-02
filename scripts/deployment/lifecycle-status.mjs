@@ -13,10 +13,13 @@
  * refused for the same reason the release evidence refuses it.
  */
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 import { sourceVerdict } from '../release/product-source.mjs'
+import { deploymentIsolationPasses, scopePolicyDigest } from './isolation-evidence.mjs'
 
 const ROOT = process.cwd()
 const OUT = path.join(ROOT, 'docs/acceptance/r26-final-lifecycle.json')
@@ -32,6 +35,152 @@ function readJson(file) {
 
 function head() {
   return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim()
+}
+
+/**
+ * Whether the isolation report still describes the deployment tooling at HEAD.
+ *
+ * An isolation report is a claim about a commit's deployment engine. A
+ * docs-only commit after the run does not change that engine, and treating the
+ * report as stale would make the evidence unusable for the life of the tree.
+ * The reverse is what matters: if any file the engine can execute — or the
+ * production compose the matrix measured — changed, the claim is about a
+ * different engine and must not be carried forward.
+ *
+ * This is deliberately a superset of `scripts/deploy.mjs`'s imports. The
+ * closure crosses `scripts/release/`, and a path list that guessed the imports
+ * would silently miss the next one.
+ */
+export const DEPLOYMENT_TOOLING_PATHS = Object.freeze([
+  'scripts/',
+  'infra/deployment/production/',
+  'package.json',
+  'pnpm-lock.yaml',
+])
+
+export function deploymentToolingVerdict({ root = ROOT, recorded, headCommit }) {
+  if (typeof recorded !== 'string' || !/^[0-9a-f]{40}$/.test(recorded)) {
+    return { state: 'UNSTAMPED', changed: [], why: 'the report names no tooling commit' }
+  }
+
+  const current =
+    headCommit ?? execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim()
+  if (recorded === current) return { state: 'CURRENT', recorded, head: current, changed: [] }
+
+  try {
+    execFileSync('git', ['cat-file', '-e', `${recorded}^{commit}`], {
+      cwd: root,
+      stdio: 'ignore',
+    })
+  } catch {
+    return {
+      state: 'UNKNOWN',
+      recorded,
+      head: current,
+      changed: [],
+      why: `git has no commit ${recorded}`,
+    }
+  }
+
+  let changed
+  try {
+    changed = execFileSync(
+      'git',
+      ['diff', '--name-only', recorded, current, '--', ...DEPLOYMENT_TOOLING_PATHS],
+      { cwd: root, encoding: 'utf8' },
+    )
+      .split('\n')
+      .filter(Boolean)
+  } catch (error) {
+    return {
+      state: 'UNKNOWN',
+      recorded,
+      head: current,
+      changed: [],
+      why: `git could not compare ${recorded.slice(0, 12)} with ${current.slice(0, 12)}: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    }
+  }
+
+  if (changed.length === 0) {
+    return { state: 'EQUIVALENT', recorded, head: current, changed: [] }
+  }
+  return {
+    state: 'STALE',
+    recorded,
+    head: current,
+    changed,
+    why: `${changed.length} deployment tooling file(s) changed after the report`,
+  }
+}
+
+function sha256File(file) {
+  return `sha256:${createHash('sha256').update(readFileSync(path.join(ROOT, file))).digest('hex')}`
+}
+
+/**
+ * The ways the isolation report can stop being the evidence it claims to be.
+ *
+ * A `passed: true` field is not enough: the rows are re-derived, the scope
+ * policy digest is recomputed from the module the report names, and each
+ * production compose it measured is hashed again. A report whose rows still
+ * pass while its policy or compose changed is a report about another engine.
+ */
+export function isolationReportProblems(root, report) {
+  const problems = []
+  if (!report || report.schema !== 'zeus.ecosystem.deployment-isolation/v1') {
+    return [`${root}: not an isolation report`]
+  }
+  const rederived = deploymentIsolationPasses(report)
+  problems.push(...rederived.problems)
+  if (report.passed !== true) problems.push('report did not pass')
+  if (report.cases?.length !== 18) {
+    problems.push(`report has ${report.cases?.length ?? 0} cases, expected 18`)
+  }
+  if (report.dimensions?.DEPLOYMENT_ISOLATION !== 'PASS') {
+    problems.push('DEPLOYMENT_ISOLATION is not PASS')
+  }
+  if (report.dimensions?.PRODUCTION_TOPOLOGY_COMPATIBILITY !== 'PASS') {
+    problems.push('PRODUCTION_TOPOLOGY_COMPATIBILITY is not PASS')
+  }
+  if (report.productionTopologyCompatible !== true) {
+    problems.push('the report did not measure the production compose topology')
+  }
+
+  const scopeFile = 'scripts/deployment/deployment-scope.mjs'
+  try {
+    const currentScope = scopePolicyDigest(readFileSync(path.join(root, scopeFile)).toString())
+    if (report.scopePolicySha256 !== currentScope) {
+      problems.push(
+        `scope policy digest ${String(report.scopePolicySha256).slice(0, 19)} does not match ${scopeFile}`,
+      )
+    }
+  } catch (error) {
+    problems.push(`could not read ${scopeFile}: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  for (const unit of ['playground', 'admin', 'ai']) {
+    const expectedPath = `infra/deployment/production/${unit}/compose.yml`
+    const templates = Array.isArray(report.composeTemplates?.[unit])
+      ? report.composeTemplates[unit]
+      : []
+    const measured = templates.find(entry => entry.path === expectedPath)
+    if (!measured) {
+      problems.push(`${unit}: the production compose ${expectedPath} is not in the report`)
+      continue
+    }
+    try {
+      const actual = sha256File(expectedPath)
+      if (measured.sha256 !== actual) {
+        problems.push(`${unit}: ${expectedPath} changed since the report`)
+      }
+    } catch (error) {
+      problems.push(`${unit}: could not hash ${expectedPath}: ${error.message}`)
+    }
+  }
+
+  return problems
 }
 
 function current(root, commit, fallback) {
@@ -97,27 +246,35 @@ function productAcceptance(root) {
 function isolation(root) {
   const report = readJson('docs/acceptance/deployment-isolation.json')
   if (!report) return status('DEPLOYMENT_ISOLATION_PASS', 'INCOMPLETE', 'no isolation report')
-  if (report.toolingCommit !== head()) {
+
+  const tooling = deploymentToolingVerdict({
+    root,
+    recorded: report.toolingCommit,
+    headCommit: head(),
+  })
+  if (!['CURRENT', 'EQUIVALENT'].includes(tooling.state)) {
     return status(
       'DEPLOYMENT_ISOLATION_PASS',
       'INCOMPLETE',
-      `report tooling commit ${String(report.toolingCommit).slice(0, 12)} is not HEAD ${head().slice(0, 12)}`,
+      `report tooling commit ${String(report.toolingCommit).slice(0, 12)} is ${tooling.state} against HEAD ${head().slice(0, 12)}${
+        tooling.changed.length > 0 ? `: ${tooling.changed.slice(0, 5).join(', ')}` : ''
+      }`,
       ['docs/acceptance/deployment-isolation.json'],
     )
   }
-  const cases = Array.isArray(report.cases) ? report.cases : []
-  const problems = []
-  if (report.passed !== true) problems.push('report did not pass')
-  if (report.dimensions?.DEPLOYMENT_ISOLATION !== 'PASS') problems.push('DEPLOYMENT_ISOLATION is not PASS')
-  if (cases.length !== 18) problems.push(`report has ${cases.length} cases, expected 18`)
+
+  const problems = isolationReportProblems(root, report)
   if (problems.length > 0) {
-    return status('DEPLOYMENT_ISOLATION_PASS', 'FAIL', problems.join('; '), [
+    return status('DEPLOYMENT_ISOLATION_PASS', 'FAIL', problems.slice(0, 5).join('; '), [
       'docs/acceptance/deployment-isolation.json',
     ])
   }
-  return status('DEPLOYMENT_ISOLATION_PASS', 'PASS', '18/18 cases, bound to HEAD', [
-    'docs/acceptance/deployment-isolation.json',
-  ])
+  return status(
+    'DEPLOYMENT_ISOLATION_PASS',
+    'PASS',
+    `18/18 cases, tooling ${tooling.state} (${String(report.toolingCommit).slice(0, 12)})`,
+    ['docs/acceptance/deployment-isolation.json'],
+  )
 }
 
 function rehearsal() {
@@ -285,9 +442,11 @@ function main() {
   if (!complete) process.exitCode = 1
 }
 
-try {
-  main()
-} catch (error) {
-  console.error(`FAILED: ${error instanceof Error ? error.message : String(error)}`)
-  process.exitCode = 1
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    main()
+  } catch (error) {
+    console.error(`FAILED: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+  }
 }

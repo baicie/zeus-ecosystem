@@ -59,6 +59,8 @@ function fixture() {
 
   write(root, 'package.json', '{"name":"fixture","private":true}\n')
   write(root, 'pnpm-lock.yaml', 'lockfileVersion: 9\n')
+  write(root, 'pnpm-workspace.yaml', 'packages: []\n')
+  write(root, 'scripts/release/build-info.mjs', 'export const identity = 1\n')
   write(
     root,
     'infra/contracts/published-pair.json',
@@ -126,6 +128,11 @@ function fixture() {
     write(root, `apps/${product}/Dockerfile`, 'FROM scratch\n')
     write(root, `apps/${product}/src/main.js`, `console.log(${JSON.stringify(product)})\n`)
   }
+  write(
+    root,
+    'apps/demo/vite.config.ts',
+    "import { identity } from '../../scripts/release/build-info.mjs'\nexport default { identity }\n",
+  )
 
   return { root, head: commit(root, 'fixture'), cleanup: () => rmSync(root, { recursive: true, force: true }) }
 }
@@ -224,6 +231,39 @@ describe('product release identity', () => {
       })
 
       assert.notEqual(after, before)
+    })
+  })
+
+  it('covers the vite config closure and the workspace contract', () => {
+    withFixture(({ root, head }) => {
+      const digest = () =>
+        sourceInputsSha256({
+          root,
+          productId: 'demo',
+          sourceCommit: head,
+          dockerfile: 'apps/demo/Dockerfile',
+        })
+      const before = digest()
+
+      write(root, 'scripts/release/build-info.mjs', 'export const identity = 2\n')
+      const buildInfoCommit = commit(root, 'build-info change')
+      const afterBuildInfo = sourceInputsSha256({
+        root,
+        productId: 'demo',
+        sourceCommit: buildInfoCommit,
+        dockerfile: 'apps/demo/Dockerfile',
+      })
+      assert.notEqual(afterBuildInfo, before, 'the vite config reaches build-info.mjs')
+
+      write(root, 'pnpm-workspace.yaml', 'packages: ["apps/*"]\n')
+      const workspaceCommit = commit(root, 'workspace change')
+      const afterWorkspace = sourceInputsSha256({
+        root,
+        productId: 'demo',
+        sourceCommit: workspaceCommit,
+        dockerfile: 'apps/demo/Dockerfile',
+      })
+      assert.notEqual(afterWorkspace, afterBuildInfo, 'pnpm-workspace.yaml is a build input')
     })
   })
 
@@ -326,19 +366,22 @@ describe('publication scope', () => {
 
   it('reduces --unit ai to its own product set', () => {
     withFixture(({ root }) => {
-      assert.deepEqual(releaseScope(root, ['demo']), {
-        deploymentUnits: ['ai'],
-        requiredProducts: ['demo'],
-      })
+      const scope = releaseScope(root, ['demo'])
+      assert.deepEqual(scope.deploymentUnits, ['ai'])
+      assert.deepEqual(scope.requiredProducts, ['demo'])
+      assert.deepEqual(
+        scope.requiredEvidence.map(requirement => requirement.id),
+        requiredEvidenceForUnit('ai').map(requirement => requirement.id),
+      )
     })
   })
 
   it('keeps a product outside every unit independent', () => {
     withFixture(({ root }) => {
-      assert.deepEqual(releaseScope(root, ['reference']), {
-        deploymentUnits: [],
-        requiredProducts: ['reference'],
-      })
+      const scope = releaseScope(root, ['reference'])
+      assert.deepEqual(scope.deploymentUnits, [])
+      assert.deepEqual(scope.requiredProducts, ['reference'])
+      assert.deepEqual(scope.requiredEvidence, [])
     })
   })
 
@@ -428,12 +471,74 @@ describe('candidate and delivery agreement', () => {
       assert.throws(
         () =>
           collectProductIdentities({
+            root,
             preflight,
             products: ['demo'],
             lockfileSha256: identity.lockfileSha256,
           }),
         /carries no productReleaseIdentity/,
       )
+    })
+  })
+
+  it('recomputes the source-inputs and build-args digests instead of trusting them', () => {
+    withFixture(({ root, head }) => {
+      const identity = buildDemoIdentity(root, head, { buildArgs: { A: '1' } })
+      const preflight = buildArgs => ({
+        products: [
+          {
+            product: 'demo',
+            evidence: {
+              productReleaseIdentity: identity,
+              appCommit: head,
+              buildArgs,
+            },
+            platform: 'linux/amd64',
+            imageId: null,
+          },
+        ],
+        pair: {
+          coreVersion: '1.2.3',
+          coreCommit: CORE_COMMIT,
+          uiVersion: '4.5.6',
+          uiCommit: UI_COMMIT,
+        },
+      })
+
+      assert.doesNotThrow(() =>
+        collectProductIdentities({
+          root,
+          preflight: preflight({ A: '1' }),
+          products: ['demo'],
+          lockfileSha256: identity.lockfileSha256,
+        }),
+      )
+
+      const zero = `sha256:${'0'.repeat(64)}`
+      for (const field of ['sourceInputsSha256', 'buildArgsSha256']) {
+        const tampered = {
+          ...identity,
+          [field]: zero,
+        }
+        assert.throws(
+          () =>
+            collectProductIdentities({
+              root,
+              preflight: {
+                ...preflight({ A: '1' }),
+                products: [
+                  {
+                    ...preflight({ A: '1' }).products[0],
+                    evidence: { ...preflight({ A: '1' }).products[0].evidence, productReleaseIdentity: tampered },
+                  },
+                ],
+              },
+              products: ['demo'],
+              lockfileSha256: identity.lockfileSha256,
+            }),
+          new RegExp(field),
+        )
+      }
     })
   })
 
@@ -457,6 +562,7 @@ describe('candidate and delivery agreement', () => {
         },
       }
       const identities = collectProductIdentities({
+        root,
         preflight,
         products: ['demo'],
         lockfileSha256: identity.lockfileSha256,

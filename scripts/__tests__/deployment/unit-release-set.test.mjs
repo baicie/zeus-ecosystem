@@ -28,7 +28,9 @@ import {
   checkProductSet,
   productsForUnit,
 } from '../../release/publish-preflight.mjs'
+import { resolvePublicationSelection } from '../../release/publish-images.mjs'
 import { releaseScope, requiredEvidenceForUnit } from '../../release/product-release-identity.mjs'
+import { filterDirtyPathsForProducts } from '../../release/product-source.mjs'
 
 const root = process.cwd()
 
@@ -78,23 +80,33 @@ describe('productsForUnit', () => {
     assert.throws(() => productsForUnit(root, 'ai-host'), /is not a deployment unit; known/)
   })
 
+  it('supports the all spelling the error message advertises', () => {
+    assert.deepEqual(productsForUnit(root, 'all'), RELEASE_PRODUCTS)
+  })
+
   it('turns the AI unit into a candidate that names only the workbench', () => {
     /*
      * The publication test asks the same question as the publish plan: a
      * candidate for `--unit ai` must not pull in Playground, Admin or ai-host
      * just because they share a repository and a lockfile.
      */
-    assert.deepEqual(releaseScope(root, productsForUnit(root, 'ai')), {
-      deploymentUnits: ['ai'],
-      requiredProducts: ['ai-workbench'],
-    })
+    const scope = releaseScope(root, productsForUnit(root, 'ai'))
+    assert.deepEqual(scope.deploymentUnits, ['ai'])
+    assert.deepEqual(scope.requiredProducts, ['ai-workbench'])
+    assert.deepEqual(
+      scope.requiredEvidence.map(requirement => requirement.id),
+      requiredEvidenceForUnit('ai', { root }).map(requirement => requirement.id),
+    )
   })
 
   it('keeps ai-host publishable as an independent reference artefact', () => {
-    assert.deepEqual(releaseScope(root, ['ai-host']), {
-      deploymentUnits: [],
-      requiredProducts: ['ai-host'],
-    })
+    const scope = releaseScope(root, ['ai-host'])
+    assert.deepEqual(scope.deploymentUnits, [])
+    assert.deepEqual(scope.requiredProducts, ['ai-host'])
+    assert.deepEqual(
+      scope.requiredEvidence.map(requirement => requirement.id),
+      ['protocol', 'sqlite', 'workspace', 'host-backed-integration'],
+    )
   })
 
   it('derives the AI unit evidence without the host-backed unit', () => {
@@ -104,5 +116,66 @@ describe('productsForUnit', () => {
     assert.ok(ids.includes('isolation'))
     assert.ok(ids.includes('image-delivery'))
     assert.ok(!ids.includes('protocol'))
+  })
+})
+
+describe('the command line selection', () => {
+  it('treats --all as the whole release set', () => {
+    assert.deepEqual(resolvePublicationSelection({ args: ['--all'], root }), RELEASE_PRODUCTS)
+  })
+
+  it('accepts --unit all as the same set', () => {
+    assert.deepEqual(resolvePublicationSelection({ args: ['--unit', 'all'], root }), RELEASE_PRODUCTS)
+  })
+
+  it('refuses --all combined with --unit or --products', () => {
+    assert.throws(
+      () => resolvePublicationSelection({ args: ['--all', '--unit', 'admin'], root }),
+      /cannot be combined/,
+    )
+    assert.throws(
+      () => resolvePublicationSelection({ args: ['--all', '--products', 'admin'], root }),
+      /cannot be combined/,
+    )
+  })
+
+  it('refuses a flag with no value instead of falling back to everything', () => {
+    assert.throws(() => resolvePublicationSelection({ args: ['--unit'], root }), /needs a deployment unit/)
+    assert.throws(() => resolvePublicationSelection({ args: ['--products'], root }), /needs a comma-separated/)
+  })
+})
+
+describe('dirty build inputs', () => {
+  it('ignores another product\'s uncommitted source', () => {
+    const dirty = [
+      ' M apps/ai-workbench/src/main.ts',
+      'M apps/ai-workbench/src/main.ts',
+      ' M apps/playground/src/main.ts',
+      'M apps/playground/src/main.ts',
+      ' M pnpm-lock.yaml',
+      ' M infra/deployment/production/ai/byok-baseline.json',
+    ]
+
+    assert.deepEqual(
+      filterDirtyPathsForProducts({ root, products: ['playground'], dirtyPaths: dirty }),
+      [
+        ' M apps/playground/src/main.ts',
+        'M apps/playground/src/main.ts',
+        ' M pnpm-lock.yaml',
+      ],
+    )
+  })
+
+  it('keeps shared manifests for every selected product', () => {
+    for (const product of ['playground', 'admin', 'ai-host', 'ai-workbench']) {
+      assert.deepEqual(
+        filterDirtyPathsForProducts({
+          root,
+          products: [product],
+          dirtyPaths: [' M infra/contracts/products.json'],
+        }),
+        [' M infra/contracts/products.json'],
+      )
+    }
   })
 })

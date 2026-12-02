@@ -44,11 +44,13 @@ function historyFixture() {
 
   fs.mkdirSync(path.join(directory, 'scripts', 'release'), { recursive: true })
   fs.mkdirSync(path.join(directory, 'apps', 'admin', 'src'), { recursive: true })
+  fs.mkdirSync(path.join(directory, 'apps', 'playground', 'src'), { recursive: true })
   fs.writeFileSync(path.join(directory, 'package.json'), '{}\n')
   fs.writeFileSync(path.join(directory, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n')
   fs.writeFileSync(path.join(directory, 'pnpm-workspace.yaml'), 'packages: []\n')
   fs.writeFileSync(path.join(directory, 'scripts', 'release', 'build-info.mjs'), 'export const v = 1\n')
   fs.writeFileSync(path.join(directory, 'apps', 'admin', 'src', 'main.tsx'), 'export const a = 1\n')
+  fs.writeFileSync(path.join(directory, 'apps', 'playground', 'src', 'main.ts'), 'export const p = 1\n')
 
   git('init', '--quiet')
   git('add', '.')
@@ -67,7 +69,13 @@ function historyFixture() {
   git('commit', '--quiet', '--message', 'source')
   const source = git('rev-parse', 'HEAD').trim()
 
-  return { root: directory, base, tooling, source }
+  /* A sibling product's bytes, which are not Admin's build inputs. */
+  fs.writeFileSync(path.join(directory, 'apps', 'playground', 'src', 'main.ts'), 'export const p = 2\n')
+  git('add', '.')
+  git('commit', '--quiet', '--message', 'sibling source')
+  const sibling = git('rev-parse', 'HEAD').trim()
+
+  return { root: directory, base, tooling, source, sibling }
 }
 
 describe('the build-input paths', () => {
@@ -167,6 +175,26 @@ describe('comparing two commits', () => {
     })
     assert.equal(result.state, 'STALE')
     assert.ok(result.changed.some(file => file.startsWith('apps/')), result.changed.join(', '))
+  })
+
+  test('a sibling product change is equivalent for this product', () => {
+    const fixture = historyFixture()
+    const playground = sourceVerdict({
+      root: fixture.root,
+      recorded: fixture.source,
+      tree: fixture.sibling,
+      product: 'playground',
+    })
+    const admin = sourceVerdict({
+      root: fixture.root,
+      recorded: fixture.source,
+      tree: fixture.sibling,
+      product: 'admin',
+    })
+
+    assert.equal(playground.state, 'STALE', 'the playground source did change')
+    assert.equal(admin.state, 'EQUIVALENT', 'admin did not read the sibling source')
+    assert.deepEqual(admin.changed, [])
   })
 
   test('a record with no commit is unstamped rather than assumed current', () => {

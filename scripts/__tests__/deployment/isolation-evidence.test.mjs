@@ -13,6 +13,7 @@ import { describe, test } from 'node:test'
 
 import {
   REQUIRED_SCENARIOS,
+  SCENARIOS,
   buildIsolationReport,
   deploymentIsolationPasses,
   scopePolicyDigest,
@@ -30,11 +31,25 @@ const UNITS = ['playground', 'admin', 'ai']
 function cleanCase(unit) {
   return REQUIRED_SCENARIOS[unit].map(scenario => {
     const injected = scenario !== 'successful-deployment'
+    const sigkill = scenario.startsWith('sigkill-')
     return {
       unit,
       scenario,
+      ...(scenario === 'candidate-startup-failure' ? { candidateVariant: 'bad' } : {}),
       targetAcceptance: injected ? 'FAILED_AS_INJECTED' : 'PASS',
       targetRecovery: injected ? 'ROLLED_BACK' : 'NOT_APPLICABLE',
+      failureActuallyInjected: injected,
+      processKilled: sigkill,
+      ...(sigkill
+        ? {
+            killCheckpoint:
+              scenario === 'sigkill-after-previous-stop'
+                ? 'AFTER_ALL_PREVIOUS_STOPPED'
+                : scenario === 'sigkill-before-acceptance-commit'
+                  ? 'BEFORE_ACCEPTANCE_COMMIT'
+                  : 'DURING_RECOVERY',
+          }
+        : {}),
       foreignContainerEvents: [],
       foreignDataMutations: [],
       foreignServicesAvailable: true,
@@ -50,6 +65,15 @@ describe('a complete, clean matrix', () => {
   test('passes', () => {
     const result = deploymentIsolationPasses(report(UNITS.flatMap(cleanCase)))
     assert.deepEqual(result, { passed: true, problems: [] })
+  })
+
+  test('candidate-startup-failure runs an image that exits, not a fail-at flag', () => {
+    /*
+     * `before-up` stops the previous stack and throws before the candidate is
+     * created. That is a real window, but it is not a candidate that started
+     * and failed; the scenario must exercise the image path.
+     */
+    assert.equal(SCENARIOS['candidate-startup-failure'].injection, 'bad-image')
   })
 })
 
@@ -102,6 +126,29 @@ describe('the ways a report can be useless while looking complete', () => {
     assert.equal(result.passed, false)
   })
 
+  test('a named sigkill that did not kill the process', () => {
+    /*
+     * A `--fail-at` exception reaches the transaction's own rollback. It is a
+     * real failure, but it is not the separate recovery process the sigkill
+     * scenarios exist to exercise.
+     */
+    const cases = UNITS.flatMap(cleanCase)
+    const index = cases.findIndex(entry => entry.scenario === 'sigkill-before-acceptance-commit')
+    cases[index] = { ...cases[index], processKilled: false }
+    const result = deploymentIsolationPasses(report(cases))
+    assert.equal(result.passed, false)
+    assert.ok(result.problems.some(problem => problem.includes('was not killed')))
+  })
+
+  test('a startup failure that never created a candidate', () => {
+    const cases = UNITS.flatMap(cleanCase)
+    const index = cases.findIndex(entry => entry.scenario === 'candidate-startup-failure')
+    cases[index] = { ...cases[index], candidateVariant: 'next' }
+    const result = deploymentIsolationPasses(report(cases))
+    assert.equal(result.passed, false)
+    assert.ok(result.problems.some(problem => problem.includes('unstartable image')))
+  })
+
   test('a missing scenario for a unit', () => {
     /*
      * One row removed. A matrix that ran five of six scenarios for a unit
@@ -151,10 +198,12 @@ describe('the report the release candidate carries', () => {
     measuredAt: '2026-12-01T14:00:00.000Z',
   })
 
-  test('counts the mutations rather than carrying the strings', () => {
+  test('keeps the observation arrays that prove the counts', () => {
     for (const entry of built.cases) {
       assert.equal(entry.foreignContainerMutations, 0)
-      assert.equal(entry.foreignDataMutations, 0)
+      assert.equal(entry.foreignDataMutationCount, 0)
+      assert.deepEqual(entry.foreignContainerEvents, [])
+      assert.deepEqual(entry.foreignDataMutations, [])
       assert.equal(entry.verdict, 'PASS')
     }
   })

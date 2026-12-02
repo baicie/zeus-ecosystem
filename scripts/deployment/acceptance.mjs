@@ -960,10 +960,36 @@ function requestHop(url, addresses) {
                 accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
             },
             ...(url.protocol === 'https:' ? { servername: url.hostname } : {}),
-            lookup: (_hostname, _options, callback) => {
+            /*
+             * ## The lookup callback answers with an array, not three arguments
+             *
+             * Node's `dns.lookup` has two shapes: `cb(err, address, family)`
+             * when called without `all`, and `cb(err, addresses)` when `all` is
+             * true. A custom `lookup` passed to `http.request` is expected to
+             * follow whichever shape the caller asked for, and Node decides
+             * that from the options object it passes in — not from how many
+             * arguments this function calls back with.
+             *
+             * This called back with three arguments while Node had asked for
+             * the `all` form, so the `address` argument was read as an array of
+             * entries, `undefined` was read as the address, and every online
+             * acceptance died with `Invalid IP address: undefined` before a
+             * single byte was requested. Measured on the production host
+             * (Node v22.23.5): the three-argument form throws, and
+             * `callback(null, [{ address, family }])` answers 200.
+             *
+             * `options.all` is read rather than assumed, because a Node that
+             * asks for the single form would get an array and fail the mirror
+             * image of the same way.
+             */
+            lookup: (hostname, options, callback) => {
                 const address = addresses[0];
                 if (!address) {
-                    callback(new Error('no allowed address'), '', 0);
+                    callback(new Error(`no allowed address for ${hostname}`), '', 0);
+                    return;
+                }
+                if (options?.all) {
+                    callback(null, [{ address: address.address, family: address.family }]);
                     return;
                 }
                 callback(null, address.address, address.family);

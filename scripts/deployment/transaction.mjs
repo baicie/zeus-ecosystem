@@ -1954,10 +1954,17 @@ export async function rollbackDeployment(previous, layout, backups, options, env
      * A kill between `docker rename` and the journal write leaves a container
      * under `-r44-rollback-*` with no record of it. `docker ps` is the authority
      * on names, so the map is completed before the pass that acts on it.
+     *
+     * The id is read here too, because it is what the guard checks a renamed
+     * container against. An entry discovered without one is a container the
+     * rollback can rename but not remove — and removal is the path it needs
+     * when the rename-back fails.
      */
     for (const [name, actual] of Object.entries(discoverRenamed(layout, guard.scope))) {
       const known = previous.renamed.some(entry => entry.from === actual)
-      if (!known) previous.renamed.push({ from: actual, to: name })
+      if (!known) {
+        previous.renamed.push({ from: actual, to: name, containerId: inspectContainer(actual)?.containerId })
+      }
     }
 
     const before = readStack({ layout, previousImages, composeProject })
@@ -2064,8 +2071,24 @@ export async function rollbackDeployment(previous, layout, backups, options, env
           continue
         }
       }
+      /*
+       * ## The key comes from the layout name, and the id from the record
+       *
+       * `entry.from` is the renamed container (`…-r44-rollback-<stamp>`) and
+       * `entry.to` is the layout name it will be renamed back to. `nameToKey`
+       * only knows layout names, so asking it about `entry.from` returned
+       * `undefined` — and a removal with no key and a name outside the scope is
+       * refused by the guard. The rollback could not remove the container it
+       * had renamed, which is how a failed deployment became an outage.
+       *
+       * The ownership facts are both here: the key from `entry.to`, and the id
+       * the rename recorded. Passing them makes the renamed container
+       * recognizable as this deployment's own without loosening anything — a
+       * container with a different id under that name is still refused.
+       */
+      const entryKey = nameToKey(guard.layout, entry.to)
       const owned = inspectImageId(entry.to) !== undefined
-      if (owned) removeContainer(entry.to, guard, { serviceKey: nameToKey(guard.layout, entry.to) })
+      if (owned) removeContainer(entry.to, guard, { serviceKey: entryKey, expectedContainerId: entry.containerId })
       if (renameContainer(entry.from, entry.to)) {
         if (startContainer(entry.to) && !restoredContainers.includes(entry.to)) {
           restoredContainers.push(entry.to)
@@ -2077,7 +2100,7 @@ export async function rollbackDeployment(previous, layout, backups, options, env
        * fixed by renaming again; stopping it and letting compose recreate from
        * the recorded image is the path that ends in a consistent set.
        */
-      if (removeContainer(entry.from, guard, { serviceKey: nameToKey(guard.layout, entry.from) })) {
+      if (removeContainer(entry.from, guard, { serviceKey: entryKey, expectedContainerId: entry.containerId })) {
         removedStale.push(entry.from)
       }
     }
@@ -2397,8 +2420,29 @@ function inspectImageId(name) {
  * reads the scope and — when the caller supplies it — the container's own
  * compose project label. A caller that cannot say which service key it is
  * removing gets a refusal rather than a deletion.
+ *
+ * ## A renamed container is identified by its id, not its name
+ *
+ * The guard decides ownership two ways: an in-scope `serviceKey`, or — when
+ * there is no key — a `containerName` that appears in `scope.containerNames`.
+ * The rollback's removal of a container it had renamed itself passed neither:
+ * `nameToKey` looks the name up in `layout.containers`, which holds the
+ * *layout* names, and `zeus-playground-r44-rollback-<stamp>` is not one of
+ * them. The key came back `undefined`, the name was not in the scope, and the
+ * removal was refused with "is not one of this deployment's containers" —
+ * about the container this deployment had renamed forty milliseconds earlier.
+ *
+ * The rollback then had no way to put its own previous container back, the new
+ * one was gone, and production was left serving nothing. That is the same
+ * shape as the accident: a refusal that is correct in isolation and leaves the
+ * recovery with no legal move.
+ *
+ * `expectedContainerId` is the identity the guard already accepts for exactly
+ * this case — the comment on the name check says so, and the rename record
+ * carries the id. Passing it is what makes a renamed container recognizable
+ * without weakening the name check for a container this deployment never had.
  */
-function removeContainer(name, guard, { serviceKey } = {}) {
+function removeContainer(name, guard, { serviceKey, expectedContainerId } = {}) {
     const perform = () => {
         spawnSync('docker', ['rm', '-f', name], { encoding: 'utf8' });
         return inspectImageId(name) === undefined;
@@ -2412,6 +2456,7 @@ function removeContainer(name, guard, { serviceKey } = {}) {
             transactionId: guard.deployId,
             serviceKey,
             containerName: name,
+            ...(expectedContainerId ? { expectedContainerId } : {}),
         },
         observed: {
             containerId: observed.containerId,

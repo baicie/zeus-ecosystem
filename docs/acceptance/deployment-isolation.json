@@ -1,10 +1,10 @@
 {
   "schema": "zeus.ecosystem.deployment-isolation/v1",
-  "candidateId": "sha256:6e3864d1920d9420a9aa07a1104818c1156ca5a3c0d6ce08a7df42d6a769990e",
-  "toolingCommit": "da7ddbc30c51e0ccbf9bf3a0f338b2279a3bdfd6",
+  "candidateId": "sha256:ff83a441c4b6c60e162a036fa44168c6a59347695841e587a3e3124fd6972271",
+  "toolingCommit": "050e3458666cff682b126054952b0c743613e0a0",
   "scopePolicySha256": "sha256:ef23191e4feddad358d26b49e54ad4d86fb82914602ebe9e2b0014df94ff02ba",
-  "measuredAt": "2026-12-02T19:18:46.429Z",
-  "runId": "r26final3",
+  "measuredAt": "2026-12-02T19:48:04.745Z",
+  "runId": "r26final4",
   "platform": {
     "host": "darwin/arm64",
     "docker": "linux/arm64"

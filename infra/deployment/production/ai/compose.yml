@@ -41,7 +41,27 @@ services:
     ports:
       - '127.0.0.1:${ZEUS_AI_WORKBENCH_PORT:-8083}:80'
     env_file:
-      - ${ZEUS_AI_WORKBENCH_ENV_FILE:-/home/ubuntu/zeus-ai/workbench.env}
+      # ## The file is a leftover, and its absence must not stop the unit
+      #
+      # On the host this unit was adopted from, `workbench.env` holds the
+      # credential nginx used to send to the Host on every `/ai-host/`
+      # request. There is no Host and no proxy now, and this template reads
+      # nothing from that file: the only knob left is `ZEUS_BYOK_CONNECT_SRC`,
+      # which comes from `environment:` below.
+      #
+      # A required `env_file` made a missing file fatal. Every deployment that
+      # is not on that one host — the isolation matrix's run-scoped stacks, a
+      # fresh environment — failed at `docker compose up` with
+      # `env file /home/ubuntu/zeus-ai/workbench.env not found`, which is the
+      # deployment being refused for the absence of a file it does not read.
+      # Measured on 2026-12-02: all six AI scenarios in the isolation matrix
+      # died there.
+      #
+      # `required: false` keeps the host's file if it is there (so the
+      # container's environment does not change under the running deployment)
+      # and lets a deployment without one proceed.
+      - path: ${ZEUS_AI_WORKBENCH_ENV_FILE:-/home/ubuntu/zeus-ai/workbench.env}
+        required: false
     environment:
       # ## The browser decides the upstream; the server only supplies policy
       #

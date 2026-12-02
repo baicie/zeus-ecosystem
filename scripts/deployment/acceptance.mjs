@@ -764,8 +764,20 @@ async function runProductSmoke(page, entry, context) {
      * has no key for. `check:byok` in the app drives a real gateway against a
      * fixture; this check is about the deployment.
      */
+    /*
+     * ## The composer is the BYOK one now
+     *
+     * This waited for `zw-ai-composer textarea` — the element the Host-backed
+     * build rendered. The BYOK build has no Host and renders
+     * `[data-testid="byok-input"]` instead, so the selector waited forty-five
+     * seconds for a tag the deployed page had stopped rendering and reported the
+     * product as broken.
+     *
+     * The test id is what the component promises; the tag name was an
+     * implementation detail of a build that no longer ships.
+     */
     await page
-        .locator('zw-ai-composer textarea')
+        .locator('[data-testid="byok-input"]')
         .waitFor({ state: 'visible', timeout: 45_000 });
 
     const hostModeOffered = await page.evaluate(`(() => {

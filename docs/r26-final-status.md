@@ -224,8 +224,9 @@ schema `zeus.ecosystem.ai-rehearsal/v1`，`passed=true`：
 
 ## 8. CI 与证据
 
-本轮新增代码在 `0b99364` 推送。GitHub Actions 的完整结果以最终 docs-only 提交
-为准；`BYOK Restore E3` 已在 `0b99364` 上 success（run `46966250025`）。
+工程代码在 `79b67e0` 推送。证据提交 `3209364` 上五个 Workflow 均 success：
+Repository policy、App images、Published consumer、Published Core consumer smoke、
+AI Apps。`BYOK Restore E3` 在 `0b99364` 上 success（run `46966250025`）。
 
 正式或可复核证据：
 

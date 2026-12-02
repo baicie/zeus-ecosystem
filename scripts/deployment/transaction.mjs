@@ -68,7 +68,23 @@ function localScopeProducts(options) {
     );
 }
 const SHA_PATTERN = /^sha256:[0-9a-f]{64}$/i;
-const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymentTransaction(options) {
+const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;
+
+/**
+ * The checkpoint request, with the one opt-in only the isolation stage sets.
+ *
+ * A production transaction never carries `allowIsolationCheckpoints`; the
+ * checkpoint module still refuses a non-local mode unless it is explicitly
+ * true, and `stageProduction` refuses `ZEUS_TEST_CHECKPOINTS` before anything
+ * else runs.
+ */
+function checkpointOptions(options) {
+    return {
+        mode: options.mode,
+        allowIsolation: options.allowIsolationCheckpoints === true,
+    };
+}
+export async function runDeploymentTransaction(options) {
     const startedAt = new Date().toISOString();
     const composeDigest = sha256File(options.composeFile);
     const imageDigests = Object.fromEntries(Object.entries(options.images).map(([key, image]) => [
@@ -76,6 +92,7 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
         image.imageDigest,
     ]));
     const deployId = `${options.coreCommit.slice(0, 12)}-${options.uiCommit.slice(0, 12)}-${Date.now()}`;
+    options.deployId = deployId;
     const reportBase = {
         schema: TRANSACTION_REPORT_SCHEMA,
         mode: options.mode,
@@ -111,6 +128,24 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
     const journalState = { active: false, deployId: deployId, candidateId: undefined };
     let report;
     try {
+        /*
+         * Everything that reads the host to decide what this deployment may
+         * replace belongs under the same lock as the replacement.
+         *
+         * The production stage used to capture its Previous Snapshot before
+         * calling this function. The lock was taken here, afterwards, so a
+         * second deployment could change a container between the snapshot and
+         * the first mutation. The admission state had the same gap. Both now
+         * run after the lock and before the runtime is built.
+         */
+        const prepared = options.prepareDeployment?.({
+            deployId,
+            stateDir: options.stateDir,
+            options,
+        });
+        if (prepared?.previousSnapshot) {
+            options.previousSnapshot = prepared.previousSnapshot;
+        }
         const runtime = createRuntimeConfiguration(options);
         const layout = runtime.layout;
         /*
@@ -382,7 +417,7 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
         writeBackupsManifest(options.stateDir, deployId, backups);
         advanceJournal(options.stateDir, deployId, 'BACKED_UP');
         injectFailure(options.failureInjection, 'after-backup');
-        await reachCheckpoint('AFTER_BACKUP', { mode: options.mode });
+        await reachCheckpoint('AFTER_BACKUP', checkpointOptions(options));
         let rollback;
         try {
             /*
@@ -408,11 +443,11 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
                     void renamed;
                 },
                 async stoppedCount => {
-                    if (stoppedCount === 1) await reachCheckpoint('AFTER_FIRST_PREVIOUS_STOP', { mode: options.mode });
+                    if (stoppedCount === 1) await reachCheckpoint('AFTER_FIRST_PREVIOUS_STOP', checkpointOptions(options));
                 },
                 { scope, audit, deployId },
             );
-            await reachCheckpoint('AFTER_ALL_PREVIOUS_STOPPED', { mode: options.mode });
+            await reachCheckpoint('AFTER_ALL_PREVIOUS_STOPPED', checkpointOptions(options));
             injectFailure(options.failureInjection, 'before-up');
             /*
              * The candidate's own start, observed halfway.
@@ -429,20 +464,20 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
              * it. That is more machinery than the other checkpoints need, and it
              * is the only way to observe this state without a fixed sleep.
              */
-            if (checkpointEnabled('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode })) {
+            if (checkpointEnabled('AFTER_PARTIAL_CANDIDATE_UP', checkpointOptions(options))) {
                 const services = composeServices(options, runtime.envFile);
                 const half = services.slice(0, Math.max(1, Math.floor(services.length / 2)));
                 compose(options, runtime.envFile, ['up', '-d', '--no-deps', ...half]);
-                await reachCheckpoint('AFTER_PARTIAL_CANDIDATE_UP', { mode: options.mode });
+                await reachCheckpoint('AFTER_PARTIAL_CANDIDATE_UP', checkpointOptions(options));
             }
             composeUp(options, runtime.envFile, { scope, audit, deployId });
             injectFailure(options.failureInjection, 'after-up');
-            await reachCheckpoint('AFTER_CANDIDATE_UP', { mode: options.mode });
+            await reachCheckpoint('AFTER_CANDIDATE_UP', checkpointOptions(options));
             await waitForHealth(scoped, options);
             advanceJournal(options.stateDir, deployId, 'HEALTHY');
             injectFailure(options.failureInjection, 'after-health');
             advanceJournal(options.stateDir, deployId, 'ACCEPTING');
-            await reachCheckpoint('BEFORE_ACCEPTANCE_COMMIT', { mode: options.mode });
+            await reachCheckpoint('BEFORE_ACCEPTANCE_COMMIT', checkpointOptions(options));
             /*
              * ## Acceptance is skipped only for an isolation run
              *
@@ -542,6 +577,20 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
                     backups,
                     failure,
                 };
+                /*
+                 * The first deployment has no previous stack to restore, but it
+                 * still leaves a journal. `composeDown` removed the candidate,
+                 * so the transaction is finished — and a journal left at
+                 * HEALTHY would block every later deployment with "an
+                 * unfinished deployment is recorded" about work that no longer
+                 * exists. This is the terminal state, not a rollback.
+                 */
+                if (journalState.active) {
+                    advanceJournal(options.stateDir, journalState.deployId, 'ROLLED_BACK', {
+                        recoveryReason: `the first deployment failed and its candidate was removed: ${failure}`,
+                    });
+                    journalState.active = false;
+                }
                 writeTransactionReport(options, report);
                 throw Object.assign(new Error(failure), { transactionReport: report });
             }
@@ -647,7 +696,7 @@ const SAFE_PASSWORD = /^[\x20-\x7e]{12,200}$/;export async function runDeploymen
 function createRuntimeConfiguration(options) {
     const local = options.mode === 'local';
     const layout = local
-        ? createLocalLayout(options)
+        ? loadLocalLayout(options)
         : loadProductionLayout(options);
     const production = !local;
     for (const dir of [layout.dataDirs.admin, layout.dataDirs.ai]) {
@@ -812,6 +861,15 @@ function createRuntimeConfiguration(options) {
          */
         `ZEUS_ADMIN_DATA_DIR=${layout.dataDirs.admin}`,
         `ZEUS_AI_DATA_DIR=${layout.dataDirs.ai}`,
+        /*
+         * The host-validation template mounts `ZEUS_ADMIN_VOLUME` and
+         * `ZEUS_AI_VOLUME`; the production templates use `DATA_DIR`. Both name
+         * the same host path, and a local run that sets only one family lets
+         * the other template fall back to a path relative to the compose file
+         * — a backup and a container looking at two different directories.
+         */
+        `ZEUS_ADMIN_VOLUME=${layout.dataDirs.admin}`,
+        `ZEUS_AI_VOLUME=${layout.dataDirs.ai}`,
         `ZEUS_ADMIN_EMAIL=${envValue(adminEmail)}`,
         `ZEUS_ADMIN_PASSWORD=${envValue(adminPassword)}`,
         `ZEUS_ADMIN_VIEWER_PASSWORD=${envValue(viewerPassword)}`,
@@ -835,6 +893,13 @@ function createRuntimeConfiguration(options) {
         'ZEUS_AI_TRUST_PROXY=true',
         `ZEUS_SANDBOX_ORIGIN=${envValue(sandboxOrigin)}`,
         `ZEUS_PLAYGROUND_HOST_ORIGIN=${envValue(playgroundHostOrigin)}`,
+        /*
+         * The BYOK unit's production template reads an optional env file that
+         * belonged to the Host-backed deployment. A local simulation has no
+         * such file and must not inherit the host path; `/dev/null` makes the
+         * optional entry resolve to an empty file.
+         */
+        ...(production ? [] : ['ZEUS_AI_WORKBENCH_ENV_FILE=/dev/null']),
         ...ai.lines,
         '',
     ];
@@ -994,6 +1059,33 @@ export function createLocalLayout(options) {
         },
     };
     const validated = validateLayout(layout, {
+        mode: 'local',
+        environment: 'local',
+        coreCommit: options.coreCommit,
+        uiCommit: options.uiCommit,
+    });
+    if (!validated.layout)
+        throw new Error(validated.errors.join('; '));
+    return validated.layout;
+}
+
+/**
+ * The layout this local run actually wrote, when it wrote one.
+ *
+ * `stageSimulate` chooses the ports, container names and data directories and
+ * writes them beside its compose file. The transaction used to rebuild a
+ * default local layout instead, so a run given `--ports 19200,...` started
+ * containers on 8080 and the health checks agreed with the transaction rather
+ * than with the caller. Reading the caller's document makes one layout the
+ * answer for compose, backup, health and cleanup.
+ */
+function loadLocalLayout(options) {
+    if (!options.layoutFile) return createLocalLayout(options);
+    const file = path.resolve(options.layoutFile);
+    if (!fs.existsSync(file)) {
+        throw new Error(`the local layout ${file} does not exist`);
+    }
+    const validated = validateLayout(readLayout(file), {
         mode: 'local',
         environment: 'local',
         coreCommit: options.coreCommit,
@@ -1754,7 +1846,14 @@ export async function rollbackDeployment(previous, layout, backups, options, env
         scope: dependencies.scope,
         audit: dependencies.audit,
         deployId: dependencies.deployId,
-        layout,
+        /*
+         * The positional layout is the scoped one the caller built. Recovery
+         * rebuilt it from the journal; a caller that also passes `layout` in
+         * dependencies is describing the same document. Defaulting to the
+         * positional argument keeps the scope-aware filters below from walking
+         * nothing when the dependency is omitted.
+         */
+        layout: dependencies.layout ?? layout,
     }
     /*
      * Previous state is checked against the scope on the way in, not only on
@@ -2135,7 +2234,7 @@ export async function rollbackDeployment(previous, layout, backups, options, env
      * the compose call acts, which is the window where the second recovery's
      * decision differs from the first's.
      */
-    await reachCheckpoint('DURING_RECOVERY', { mode: options.mode });
+    await reachCheckpoint('DURING_RECOVERY', checkpointOptions(options));
 
     /*
      * The rename map is applied for containers that are absent or wrong, and
@@ -2499,7 +2598,7 @@ async function waitForAdminHealth(layout) {
 }
 function cleanupLocalDeployment(options, envFile) {
     composeDown(options, envFile, true);
-    const layout = createLocalLayout(options);
+    const layout = loadLocalLayout(options);
     fs.rmSync(layout.dataDirs.admin, { recursive: true, force: true });
     fs.rmSync(layout.dataDirs.ai, { recursive: true, force: true });
     fs.rmSync(envFile, { force: true });
@@ -3142,17 +3241,53 @@ function writeAcceptanceManifest(options, layout, envFile) {
         manifest = created.manifest;
     }
     else {
+        /*
+         * A local simulation of one unit names only that unit's manifest
+         * products. The manifest used to enumerate all four unconditionally
+         * and read `options.images.admin` even when this deployment resolved
+         * one image, which is the crash `--unit` hit before it could start.
+         */
+        const localProducts = {
+            'webc-studio': {
+                url: layout.products['webc-studio'],
+                commit: options.coreCommit,
+                image: options.images.playground,
+            },
+            'native-lab': {
+                url: layout.products['native-lab'],
+                commit: options.coreCommit,
+                image: options.images.playground,
+            },
+            admin: {
+                url: layout.products.admin,
+                commit: options.coreCommit,
+                image: options.images.admin,
+            },
+            'ai-workbench': {
+                url: layout.products['ai-workbench'],
+                commit: options.uiCommit,
+                image: options.images.workbench,
+            },
+        };
+        const requested = Array.isArray(options.manifestProducts) && options.manifestProducts.length > 0
+            ? options.manifestProducts
+            : Object.keys(localProducts);
+        const products = requested.map(product => {
+            const entry = localProducts[product];
+            if (!entry) {
+                throw new Error(`the local manifest was asked for ${product}, which this deployment does not run`);
+            }
+            if (!entry.image) {
+                throw new Error(`the local manifest needs an image for ${product}, and this deployment resolved none`);
+            }
+            return localProduct(product, entry.url, entry.commit, entry.image);
+        });
         manifest = {
             schema: 'zeus.deployment-manifest/v2',
             coreCommit: options.coreCommit,
             uiCommit: options.uiCommit,
             sandboxUrl: layout.sandboxUrl,
-            products: [
-                localProduct('webc-studio', layout.products['webc-studio'], options.coreCommit, options.images.playground),
-                localProduct('native-lab', layout.products['native-lab'], options.coreCommit, options.images.playground),
-                localProduct('admin', layout.products.admin, options.coreCommit, options.images.admin),
-                localProduct('ai-workbench', layout.products['ai-workbench'], options.uiCommit, options.images.workbench),
-            ],
+            products,
             provenance: provenanceName,
         };
     }
@@ -3201,10 +3336,21 @@ async function runAcceptance(options, layout, manifestFile, phase, runtime) {
             : 'stage2-local-acceptance.json'
         : 'deployment-acceptance.repeat.json');
     fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`);
+    /*
+     * The artifact directory is shared by every production unit, so the file
+     * above is overwritten by the next acceptance. Keep the copy that belongs
+     * to this transaction next to its journal and bind the adoption record to
+     * that copy rather than to the mutable path.
+     */
+    const transactionFile = path.join(
+        transactionDirectory(options.stateDir, options.deployId),
+        phase === 'candidate' ? 'acceptance.json' : 'acceptance.repeat.json',
+    );
+    writeJsonAtomic(transactionFile, report);
     if (report.decision !== expected) {
         throw new Error(`deployment acceptance failed: ${report.decision}`);
     }
-    return { decision: report.decision, file };
+    return { decision: report.decision, file, transactionFile };
 }
 // ---------------------------------------------------------------------------
 // Idempotency, state and reporting

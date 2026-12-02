@@ -77,6 +77,33 @@ export function adoptionState({ unit, adoption, journals = [], running, why }) {
     return { state: 'UNKNOWN', why: 'the adoption record names no products', unit }
   }
 
+  /*
+   * The record has to name the candidate the committed journal recorded.
+   *
+   * Product digests alone were not enough: all three production records written
+   * by the pre-fix code carry the approved plan's candidate, while their
+   * journals carry the transaction's. The images matched, so the old reader
+   * called the unit ADOPTED and would have deployed against a record that no
+   * journal can explain. The comparison is skipped when either side does not
+   * record a candidate, so records written before that field existed remain
+   * readable rather than becoming silently invalid.
+   */
+  const latestCommitted = committed[0]
+  if (
+    typeof adoption.candidateId === 'string' &&
+    typeof latestCommitted?.candidateId === 'string' &&
+    adoption.candidateId !== latestCommitted.candidateId
+  ) {
+    return {
+      state: 'DRIFTED',
+      why:
+        `the adoption names candidate ${adoption.candidateId.slice(7, 19)}, ` +
+        `the latest committed journal names ${latestCommitted.candidateId.slice(7, 19)}`,
+      unit,
+      committedJournals: committed.length,
+    }
+  }
+
   const drifted = []
   for (const [product, recorded] of entries) {
     const actual = running[product]

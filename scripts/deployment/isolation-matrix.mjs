@@ -588,11 +588,19 @@ function sha256OfFile(file) {
   return `sha256:${createHash('sha256').update(fs.readFileSync(file)).digest('hex')}`
 }
 
+function gitHead() {
+  return execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim()
+}
+
 function readPair() {
   const file = path.join(ROOT, 'infra/contracts/published-pair.json')
   const value = JSON.parse(fs.readFileSync(file, 'utf8'))
   return {
-    ecosystemCommit: tryDocker(['rev-parse', 'HEAD']) ?? 'a'.repeat(40),
+    ecosystemCommit: gitHead(),
     coreRelease: { version: value.core.version, commit: value.core.commit },
     uiRelease: { version: value.ui.version, commit: value.ui.commit },
   }
@@ -754,9 +762,108 @@ const INJECTION_FOR_SCENARIO = Object.freeze({
   'sigkill-during-recovery': 'after-health',
 })
 
+/**
+ * The checkpoint each real SIGKILL scenario parks at.
+ *
+ * `--fail-at` alone is not a SIGKILL: the transaction throws, catches its own
+ * error and runs the in-process rollback, so the independent `deploy:recover`
+ * entry point is never exercised. These scenarios set
+ * `ZEUS_TEST_CHECKPOINTS`, wait for the marker the transaction writes, and
+ * send SIGKILL to the deployment process. Recovery is then a separate
+ * `deploy.mjs recover` invocation reading the journal the killed process left.
+ *
+ * The first two scenarios keep their `--fail-at` value in
+ * `INJECTION_FOR_SCENARIO`; it is never reached because the kill lands at the
+ * checkpoint first. Keeping it makes the expected failure explicit in the
+ * command, and `sigkill-during-recovery` needs `after-health` to enter the
+ * rollback before `DURING_RECOVERY` can be reached.
+ */
+const KILL_FOR_SCENARIO = Object.freeze({
+  'sigkill-after-previous-stop': 'AFTER_ALL_PREVIOUS_STOPPED',
+  'sigkill-before-acceptance-commit': 'BEFORE_ACCEPTANCE_COMMIT',
+  'sigkill-during-recovery': 'DURING_RECOVERY',
+})
+
 /** The scenarios a unit runs, in the order they run. */
 function scenariosFor(unitId) {
   return REQUIRED_SCENARIOS[unitId] ?? ['successful-deployment']
+}
+
+/**
+ * Runs the transaction and kills it once it reaches a named checkpoint.
+ *
+ * A `spawnSync` cannot observe a marker while the child is parked — it owns
+ * the event loop until the child exits, and this child never will. The async
+ * spawn lets the harness poll the `.reached` file the transaction writes and
+ * send the real SIGKILL the scenario names.
+ */
+async function runTransactionUntilKilled(args, { checkpoint, checkpointDirectory }) {
+  return await new Promise(resolve => {
+    const child = spawn(process.execPath, args, {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        ZEUS_TEST_CHECKPOINTS: checkpoint,
+        ZEUS_TEST_CHECKPOINT_DIR: checkpointDirectory,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+
+    let stdout = ''
+    let stderr = ''
+    let killed = false
+    const marker = path.join(checkpointDirectory, `${checkpoint}.reached`)
+    const deadline = Date.now() + 180_000
+    const poll = setInterval(() => {
+      if (!killed && fs.existsSync(marker)) {
+        killed = child.kill('SIGKILL')
+      }
+      if (Date.now() > deadline && !killed) {
+        clearInterval(poll)
+        child.kill('SIGKILL')
+      }
+    }, 50)
+
+    child.stdout.on('data', chunk => {
+      stdout += chunk.toString()
+    })
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString()
+    })
+    child.on('error', error => {
+      clearInterval(poll)
+      resolve({ status: null, signal: null, killed: false, stdout, stderr: `${stderr}${error.message}` })
+    })
+    child.on('exit', (status, signal) => {
+      clearInterval(poll)
+      resolve({ status, signal, killed, stdout, stderr })
+    })
+  })
+}
+
+/** The recovery verdict a killed transaction left, read from its own report. */
+function recoveryVerdict(recoveryFile) {
+  let report
+  try {
+    report = JSON.parse(fs.readFileSync(recoveryFile, 'utf8'))
+  } catch {
+    return 'NOT_REACHED'
+  }
+  if (report.decision === 'ROLLED_BACK') return 'ROLLED_BACK'
+  if (report.decision === 'NOTHING_TO_RECOVER' || report.decision === 'NOTHING_TO_ROLL_BACK') {
+    return 'NOTHING_TO_ROLL_BACK'
+  }
+  if (report.decision === 'BLOCKED') return 'ROLLBACK_FAILED'
+  /*
+   * `recoverFromJournal` writes `verdict.overall` rather than a top-level
+   * decision. A complete recovery is the rollback succeeding; a partial or
+   * failed one is not.
+   */
+  if (report.verdict?.overall === 'COMPLETE') return 'ROLLED_BACK'
+  if (report.verdict?.overall === 'PARTIAL' || report.verdict?.overall === 'FAILED') {
+    return 'ROLLBACK_FAILED'
+  }
+  return 'UNKNOWN'
 }
 
 async function runCase({ unit, scenario = 'successful-deployment', run, images, basePort, outDir, keep, baseTopology }) {
@@ -948,58 +1055,71 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
      * wrote, and the exit status is used only to tell "the stage ran and said
      * PASS" from "the stage ran and said otherwise".
      */
-    const result = spawnSync(
-      process.execPath,
-      [
-        path.join(ROOT, 'scripts/deploy.mjs'),
-        'isolation',
-        '--topology',
-        topologyFile,
-        '--layout',
-        layoutFile,
-        '--layout-sha256',
-        sha256OfFile(layoutFile),
-        '--env-file',
-        secretsFile,
-        '--plan',
-        planFile,
-        '--plan-sha256',
-        sha256,
-        '--project',
-        `zeus-${run}-${unit.id}`,
-        '--out',
-        path.join(outDir, `${unit.id}-${scenario}`),
-        /*
-         * One state directory per case.
-         *
-         * The transaction refuses to start while an earlier transaction in the
-         * same directory is unfinished — correct behaviour, and it made the
-         * second case fail on the first case's RECOVERY_REQUIRED journal. Each
-         * case is its own deployment and gets its own record.
-         */
-        '--state-dir',
-        path.join(outDir, `state-${unit.id}-${scenario}`),
-        /*
-         * The failure this scenario injects, if any.
-         *
-         * `--fail-at` is refused by the production stage and accepted here
-         * because this runs against a topology copy whose projects, state
-         * directories, data directories and ports all carry the run id.
-         */
-        ...(INJECTION_FOR_SCENARIO[scenario] ? ['--fail-at', INJECTION_FOR_SCENARIO[scenario]] : []),
-        '--browsers',
-        'chromium',
-        /*
-         * The acceptance account, which the Admin unit validates even when the
-         * browser acceptance is skipped: `assertCredentialSeparation` refuses a
-         * deployment whose operator password is the one a synthetic sign-in
-         * would use. A Playground or AI run has no Admin surface and passes
-         * nothing; an Admin run must.
-         */
-        ...(unit.id === 'admin' ? ['--email', 'matrix-acceptance@example.invalid', '--password', 'matrix-acceptance-password-9012'] : []),
-      ],
-      { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-    )
+    const deploymentOut = path.join(outDir, `${unit.id}-${scenario}`)
+    const deploymentArgs = [
+      path.join(ROOT, 'scripts/deploy.mjs'),
+      'isolation',
+      '--topology',
+      topologyFile,
+      '--layout',
+      layoutFile,
+      '--layout-sha256',
+      sha256OfFile(layoutFile),
+      '--env-file',
+      secretsFile,
+      '--plan',
+      planFile,
+      '--plan-sha256',
+      sha256,
+      '--project',
+      `zeus-${run}-${unit.id}`,
+      '--out',
+      deploymentOut,
+      /*
+       * One state directory per case.
+       *
+       * The transaction refuses to start while an earlier transaction in the
+       * same directory is unfinished — correct behaviour, and it made the
+       * second case fail on the first case's RECOVERY_REQUIRED journal. Each
+       * case is its own deployment and gets its own record.
+       */
+      '--state-dir',
+      path.join(outDir, `state-${unit.id}-${scenario}`),
+      /*
+       * The failure this scenario injects, if any.
+       *
+       * `--fail-at` is refused by the production stage and accepted here
+       * because this runs against a topology copy whose projects, state
+       * directories, data directories and ports all carry the run id.
+       */
+      ...(INJECTION_FOR_SCENARIO[scenario] ? ['--fail-at', INJECTION_FOR_SCENARIO[scenario]] : []),
+      '--browsers',
+      'chromium',
+      /*
+       * The acceptance account, which the Admin unit validates even when the
+       * browser acceptance is skipped: `assertCredentialSeparation` refuses a
+       * deployment whose operator password is the one a synthetic sign-in
+       * would use. A Playground or AI run has no Admin surface and passes
+       * nothing; an Admin run must.
+       */
+      ...(unit.id === 'admin' ? ['--email', 'matrix-acceptance@example.invalid', '--password', 'matrix-acceptance-password-9012'] : []),
+    ]
+    const killCheckpoint = KILL_FOR_SCENARIO[scenario]
+    let result
+    if (killCheckpoint) {
+      const checkpointDirectory = path.join(deploymentOut, 'checkpoints')
+      fs.mkdirSync(checkpointDirectory, { recursive: true })
+      result = await runTransactionUntilKilled(deploymentArgs, {
+        checkpoint: killCheckpoint,
+        checkpointDirectory,
+      })
+    } else {
+      result = spawnSync(process.execPath, deploymentArgs, {
+        cwd: ROOT,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    }
     /*
      * ## What a failure scenario is supposed to produce
      *
@@ -1029,17 +1149,22 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
      * one answer that hides whether the rollback worked.
      */
     const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
-    const reportFile = path.join(outDir, `${unit.id}-${scenario}`, 'deployment-transaction.json')
+    const reportFile = path.join(deploymentOut, 'deployment-transaction.json')
     let transactionReport
     try {
       transactionReport = JSON.parse(fs.readFileSync(reportFile, 'utf8'))
     } catch {
       transactionReport = undefined
     }
+    const killed = Boolean(killCheckpoint && result.killed && result.signal === 'SIGKILL')
     const injected = Boolean(INJECTION_FOR_SCENARIO[scenario])
     const saidPass = transactionReport?.status === 'PASS'
-    caseResult.failureActuallyInjected = injected
-    caseResult.targetAcceptance = injected
+    caseResult.failureActuallyInjected = injected || killed
+    caseResult.processKilled = killed
+    if (killCheckpoint) caseResult.killCheckpoint = killCheckpoint
+    caseResult.targetAcceptance = killed
+      ? 'FAILED_AS_INJECTED'
+      : injected
       ? saidPass
         ? 'UNEXPECTED_PASS'
         : 'FAILED_AS_INJECTED'
@@ -1062,18 +1187,42 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
      * recovery behind it is not that.
      */
     const status = transactionReport?.status
-    caseResult.targetRecovery = injected
-      ? transactionReport === undefined
-        ? 'NOT_REACHED'
-        : status === 'ROLLED_BACK'
-          ? 'ROLLED_BACK'
-          : status === 'FAILED'
-            ? 'NOTHING_TO_ROLL_BACK'
-            : status === 'ROLLBACK_FAILED' || status === 'RECOVERY_REQUIRED'
-              ? 'ROLLBACK_FAILED'
-              : 'UNKNOWN'
-      : 'NOT_APPLICABLE'
-    caseResult.detail = output.slice(-600)
+    if (killed) {
+      /*
+       * A killed process has no transaction report. Recovery is a separate
+       * process with its own report, and that verdict is the one that says
+       * whether the unit came back.
+       */
+      const recoveryOut = path.join(deploymentOut, 'recover')
+      const recovery = spawnSync(
+        process.execPath,
+        [
+          path.join(ROOT, 'scripts/deploy.mjs'),
+          'recover',
+          '--state-dir',
+          path.join(outDir, `state-${unit.id}-${scenario}`),
+          '--out',
+          recoveryOut,
+        ],
+        { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      caseResult.recoveryDecision = recoveryVerdict(path.join(recoveryOut, 'recovery.json'))
+      caseResult.targetRecovery = caseResult.recoveryDecision
+      caseResult.detail = `${output}${recovery.stdout ?? ''}${recovery.stderr ?? ''}`.slice(-1200)
+    } else {
+      caseResult.targetRecovery = injected
+        ? transactionReport === undefined
+          ? 'NOT_REACHED'
+          : status === 'ROLLED_BACK'
+            ? 'ROLLED_BACK'
+            : status === 'FAILED'
+              ? 'NOTHING_TO_ROLL_BACK'
+              : status === 'ROLLBACK_FAILED' || status === 'RECOVERY_REQUIRED'
+                ? 'ROLLBACK_FAILED'
+                : 'UNKNOWN'
+        : 'NOT_APPLICABLE'
+      caseResult.detail = output.slice(-600)
+    }
   } catch (error) {
     caseResult.detail = `${error?.stdout ?? ''}${error?.stderr ?? ''}${error?.message ?? error}`.slice(-1200)
   }
@@ -1296,9 +1445,17 @@ async function mainBody() {
    * only thing that can finish the job.
    */
   const cases = []
-  for (const unit of UNITS) {
+  const requestedUnits = process.env.ZEUS_MATRIX_UNITS?.split(',').filter(Boolean)
+  const requestedScenarios = process.env.ZEUS_MATRIX_SCENARIOS?.split(',').filter(Boolean)
+  const selectedUnits = requestedUnits?.length
+    ? UNITS.filter(unit => requestedUnits.includes(unit.id))
+    : UNITS
+  const diagnosticOnly = Boolean(requestedUnits?.length || requestedScenarios?.length)
+  for (const unit of selectedUnits) {
     console.log(`# ${unit.id}`)
-    for (const scenario of scenariosFor(unit.id)) {
+    for (const scenario of scenariosFor(unit.id).filter(
+      entry => !requestedScenarios?.length || requestedScenarios.includes(entry),
+    )) {
       const entry = await runCase({ unit, scenario, run, images, basePort, outDir, keep: false, baseTopology })
       cases.push(entry)
       console.log(
@@ -1316,15 +1473,53 @@ async function mainBody() {
     candidateId: `sha256:${createHash('sha256')
       .update(JSON.stringify(images))
       .digest('hex')}`,
-    toolingCommit: tryDocker(['rev-parse', 'HEAD']) ?? 'unknown',
+    toolingCommit: gitHead(),
     run,
+    generatedAt: new Date().toISOString(),
+    platform: {
+      host: `${process.platform}/${process.arch}`,
+      docker: tryDocker(['version', '--format', '{{.Server.Os}}/{{.Server.Arch}}']) ?? 'UNKNOWN',
+    },
+    requiredScenarios: Object.fromEntries(UNITS.map(unit => [unit.id, scenariosFor(unit.id)])),
+    diagnosticOnly,
+    selection: {
+      units: selectedUnits.map(unit => unit.id),
+      scenarios: requestedScenarios ?? null,
+    },
+    composeTemplates: Object.fromEntries(
+      UNITS.map(unit => {
+        const base = composeTemplate(unit)
+        const files =
+          unit.id === 'playground'
+            ? playgroundComposeFiles(base, probe(`zeus-playground:${NEXT_TAG}`))
+            : [base]
+        return [
+          unit.id,
+          [...new Set(files)].map(file => ({
+            path: path.relative(ROOT, file).split(path.sep).join('/'),
+            sha256: sha256OfFile(file),
+          })),
+        ]
+      }),
+    ),
     cases,
-    passed: cases.length === UNITS.length && cases.every(entry => entry.verdict === 'PASS'),
+    passed:
+      !diagnosticOnly &&
+      cases.length === selectedUnits.reduce(
+        (count, unit) =>
+          count +
+          scenariosFor(unit.id).filter(
+            entry => !requestedScenarios?.length || requestedScenarios.includes(entry),
+          ).length,
+        0,
+      ) &&
+      cases.every(entry => entry.verdict === 'PASS'),
+    selectedPassed: cases.length > 0 && cases.every(entry => entry.verdict === 'PASS'),
   }
   const file = path.join(outDir, 'isolation-matrix.json')
   fs.writeFileSync(file, `${JSON.stringify(report, null, 2)}\n`)
   console.log(`${report.passed ? 'PASS' : 'FAIL'} ${file}`)
-  process.exitCode = report.passed ? 0 : 1
+  process.exitCode = report.passed || (diagnosticOnly && report.selectedPassed) ? 0 : 1
 }
 
 main()

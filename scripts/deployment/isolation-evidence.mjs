@@ -128,6 +128,12 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
   const cases = Array.isArray(report?.cases) ? report.cases : []
 
   if (cases.length === 0) problems.push('the report has no cases')
+  const seenCases = new Set()
+  for (const entry of cases) {
+    const key = `${entry?.unit}\u0000${entry?.scenario}`
+    if (seenCases.has(key)) problems.push(`${entry?.unit}/${entry?.scenario} appears more than once`)
+    seenCases.add(key)
+  }
 
   for (const unit of expectedUnits) {
     const found = cases.filter(entry => entry.unit === unit)
@@ -141,10 +147,19 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
         problems.push(`${unit}: no ${scenario} case`)
         continue
       }
-      if ((match.foreignContainerEvents ?? []).length > 0) {
+      /*
+       * A missing array is not zero events. It is a report that did not record
+       * the Docker event stream, and the directive refuses exactly that
+       * substitution: silence is not evidence of no mutation.
+       */
+      if (!Array.isArray(match.foreignContainerEvents)) {
+        problems.push(`${unit}/${scenario}: no foreign container event record`)
+      } else if (match.foreignContainerEvents.length > 0) {
         problems.push(`${unit}/${scenario}: foreign container events ${match.foreignContainerEvents.join(', ')}`)
       }
-      if ((match.foreignDataMutations ?? []).length > 0) {
+      if (!Array.isArray(match.foreignDataMutations)) {
+        problems.push(`${unit}/${scenario}: no foreign data mutation record`)
+      } else if (match.foreignDataMutations.length > 0) {
         problems.push(`${unit}/${scenario}: foreign data mutations ${match.foreignDataMutations.join(', ')}`)
       }
       if (match.foreignServicesAvailable !== true) {
@@ -262,6 +277,10 @@ export function buildIsolationReport({
     toolingCommit,
     scopePolicySha256,
     measuredAt,
+    runId: matrixReport?.run ?? null,
+    platform: matrixReport?.platform ?? null,
+    composeTemplates: matrixReport?.composeTemplates ?? null,
+    requiredScenarios: matrixReport?.requiredScenarios ?? REQUIRED_SCENARIOS,
     /*
      * Whether the Playground's own production compose was measured, not a
      * host-validation substitute. Task G forbids the substitution, and the

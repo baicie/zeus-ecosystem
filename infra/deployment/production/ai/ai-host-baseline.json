@@ -1,0 +1,100 @@
+{
+  "schema": "zeus.ecosystem.ai-host-baseline/v1",
+  "unit": "ai-host-reference",
+  "mode": "host-backed-reference",
+  "deploymentUnit": null,
+  "measuredAt": "2026-12-03T00:55:00Z",
+  "measuredFrom": {
+    "host": "82.156.234.84",
+    "platform": "linux/amd64",
+    "container": "zeus-ai-host",
+    "containerId": "a7dc2997832fd19b75f89e9e8bb7c88f145485565ab97dd6734990ea6869a87e",
+    "state": "exited",
+    "exitCode": 137,
+    "startedAt": "2026-12-01T11:06:25.913158027Z",
+    "finishedAt": "2026-12-02T09:17:03.492223062Z",
+    "composeProject": "zeus-ai-workbench"
+  },
+  "image": {
+    "reference": "ccr.ccs.tencentyun.com/zeus123/zeus-ai-host@sha256:dc55742708938a6935b49af41d8ad0bf612cf5017e3768f8e527668204fd2574",
+    "manifestDigest": "sha256:dc55742708938a6935b49af41d8ad0bf612cf5017e3768f8e527668204fd2574",
+    "platform": "linux/amd64",
+    "buildRevision": "87f75e2a88d08c6a81f65e96e20cd01dac2cef5d",
+    "alsoTagged": [
+      "zeus-ai-host@sha256:dc55742708938a6935b49af41d8ad0bf612cf5017e3768f8e527668204fd2574",
+      "ghcr.io/baicie/zeus-ai-host@sha256:dc55742708938a6935b49af41d8ad0bf612cf5017e3768f8e527668204fd2574"
+    ]
+  },
+  "compose": {
+    "path": "/home/ubuntu/zeus-ai/docker-compose.deploy.yml",
+    "sha256": "sha256:1d2048323ba2c0f17d0e601a9956bb2d11f594fe363b584ba487e3424dc75851",
+    "previousSnapshotPath": "/home/ubuntu/.zeus/deploy-state/previous/ai/docker-compose.deploy.ai.snapshot.yml",
+    "previousSnapshotSha256": "sha256:1d2048323ba2c0f17d0e601a9956bb2d11f594fe363b584ba487e3424dc75851",
+    "previousDeploymentRecord": "/home/ubuntu/.zeus/deploy-state/previous/ai/previous-deployment.json",
+    "previousDeploymentRecordSha256": "sha256:527c9fd34cf254e360321a48add14735565a978c97d001f128a555f7ed5a19a8",
+    "services": [
+      "ai-host",
+      "ai-workbench"
+    ],
+    "note": "The old compose declared both Host and Workbench. The Previous Deployment record names only the Workbench service, so this baseline records the Host identity separately instead of pretending the old record covered it."
+  },
+  "privateConfiguration": {
+    "files": [
+      {
+        "path": "/home/ubuntu/zeus-ai/host.env",
+        "sha256": "sha256:f161323904e15545cbcb3ac95b9e5ecedd509b8fc5c64fab7e09feef7817e3be",
+        "containsSecrets": true
+      },
+      {
+        "path": "/home/ubuntu/zeus-ai/workbench.env",
+        "sha256": "sha256:51d03e34dd230967cbaed266cb895fe5b0d7274b4c0aba6f3dfb5cb40ff6377e",
+        "containsSecrets": true
+      }
+    ],
+    "rule": "Referenced by path and digest. Values are not copied into this repository or its evidence."
+  },
+  "data": {
+    "root": "/home/ubuntu/zeus-ai/data",
+    "mount": "/home/ubuntu/zeus-ai/data:/data",
+    "databases": [
+      {
+        "path": "/home/ubuntu/zeus-ai/data/ai-host.sqlite",
+        "sha256": "sha256:bea8d9d3e516f635ba428630d375d9c97a8242095c65a93e31857cabd39c39b5"
+      },
+      {
+        "path": "/home/ubuntu/zeus-ai/data/ai.sqlite",
+        "sha256": "sha256:c52094879273586a152914940293f1479304f128c3aca26779205322721c3cd7"
+      }
+    ],
+    "workspace": {
+      "path": "/home/ubuntu/zeus-ai/data/workspace",
+      "seed": "public-replay",
+      "observedEntries": [
+        "public-replay/"
+      ]
+    },
+    "responsibility": {
+      "classification": "DEMO_SEED",
+      "evidence": "Both SQLite files report public-replay-v1 and contain three seeded events and zero commands; the only workspace directory is empty public-replay/.",
+      "limitation": "This classifies the currently readable assets. It does not prove no real user data ever existed."
+    }
+  },
+  "restore": {
+    "status": "ASSETS_RETAINED_NOT_EXERCISED",
+    "why": "Restoring the Host-backed mode is a separate product operation. A failed BYOK deployment must not trigger it automatically.",
+    "steps": [
+      "Verify the host image digest dc557427… is still pullable and that host.env/workbench.env still match the digests above.",
+      "Restore the old compose file from the recorded snapshot and verify its sha256.",
+      "Restore or reuse the data directory only after an operator confirms the intended data epoch.",
+      "Start the Host first, then the Workbench, and verify /ai-host/health plus a protocol request before any public cutover."
+    ]
+  },
+  "retention": {
+    "deleteContainer": false,
+    "deleteImage": false,
+    "deleteDatabase": false,
+    "deleteWorkspace": false,
+    "deletePrivateConfiguration": false,
+    "why": "Task J4 requires classified data responsibility, a saved image, configuration, database, workspace, an explicit historical restore strategy and an ended observation period before any deletion."
+  }
+}

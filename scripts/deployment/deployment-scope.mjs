@@ -383,6 +383,48 @@ export function buildDeploymentScope({ unit, topology, layout, products, project
   return Object.freeze({ ...scope, scopeSha256 })
 }
 
+/**
+ * Recomputes the digest of a scope document read back from a journal.
+ *
+ * A recovery must not trust the embedded `scopeSha256` just because it is
+ * there: the whole point of the digest is that the document beside it can be
+ * checked. This strips the digest field, hashes what remains, and returns the
+ * value the document claims so the caller can compare it with the journal.
+ */
+export function scopeDocumentSha256(scope) {
+  const { scopeSha256: _recorded, ...body } = scope ?? {}
+  return `sha256:${createHash('sha256').update(canonicalJson(body)).digest('hex')}`
+}
+
+/**
+ * Refuses a scope document that is not the one this transaction wrote.
+ *
+ * `recoverFromJournal` runs after the original process is gone. Its journal is
+ * the only record of what the deployment owned, so a scope that does not hash
+ * to the recorded value — or that names a different unit — is a reason to
+ * stop, not a puzzle to solve by falling back to the full layout.
+ */
+export function assertScopeDocument(scope, { expectedSha256, expectedUnit } = {}) {
+  const problems = []
+  if (scope?.schema !== SCOPE_SCHEMA) {
+    problems.push(`the scope is not a ${SCOPE_SCHEMA} document`)
+  }
+  if (typeof expectedUnit === 'string' && scope?.deploymentUnit !== expectedUnit) {
+    problems.push(
+      `the scope names the ${String(scope?.deploymentUnit)} unit, but the journal names ${expectedUnit}`,
+    )
+  }
+  const actual = scopeDocumentSha256(scope)
+  if (typeof scope?.scopeSha256 !== 'string' || scope.scopeSha256 !== actual) {
+    problems.push(`the scope document hashes to ${actual}, not its recorded ${String(scope?.scopeSha256)}`)
+  }
+  if (typeof expectedSha256 === 'string' && actual !== expectedSha256) {
+    problems.push(`the scope document hashes to ${actual}, but the journal records ${expectedSha256}`)
+  }
+  if (problems.length > 0) throw new ScopeError(problems)
+  return true
+}
+
 /** Whether a transaction key is inside this deployment's scope. */
 export function scopeOwnsKey(scope, key) {
   return (scope?.transactionKeys ?? []).includes(key)

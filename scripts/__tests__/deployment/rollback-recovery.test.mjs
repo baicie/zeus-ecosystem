@@ -31,6 +31,7 @@
  */
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { after, before, describe, it } from 'node:test'
 
 import { buildDeploymentScope } from '../../deployment/deployment-scope.mjs'
@@ -39,7 +40,8 @@ import { readTopology } from '../../deployment/production-topology.mjs'
 
 const IMAGE = 'zeus-playground:local'
 const PROJECT = 'zeus-playground'
-const NAME = 'zeus-removal-check'
+const RUN = `${process.pid}-${randomBytes(4).toString('hex')}`
+const NAME = `zeus-removal-check-${RUN}`
 const PRESERVED = `${NAME}-r44-rollback-test`
 
 const dockerReady = spawnSync('docker', ['image', 'inspect', IMAGE], { encoding: 'utf8' }).status === 0

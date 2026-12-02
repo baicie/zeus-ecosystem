@@ -26,6 +26,7 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { createBuildInfo } from './build-info.mjs'
+import { buildProductReleaseIdentity } from './product-release-identity.mjs'
 
 /*
  * Where a pushed image goes, in one place.
@@ -552,6 +553,37 @@ export async function buildProduct(options) {
   )
 
   const inspected = inspectImage(localTag)
+  const measuredPlatform = `${inspected.os}/${inspected.architecture}`
+  const lockfileSha256 = createBuildInfo({
+    root: top,
+    product: productId,
+    allowSynthetic: true,
+  }).lockfileSha256
+
+  /*
+   * A digest is a registry fact, not a daemon fact. Reading `RepoDigests` is
+   * the only place a pushed local image names one; a build that did not push
+   * must leave both registry fields null rather than copying the local ID.
+   */
+  let manifestDigest = null
+  if (push) {
+    const repoDigest = docker(['image', 'inspect', localTag, '--format', '{{index .RepoDigests 0}}'])
+    manifestDigest = repoDigest.includes('@') ? repoDigest.split('@')[1] : null
+    if (typeof manifestDigest !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(manifestDigest)) {
+      throw new Error(`the pushed image ${localTag} carries no registry manifest digest`)
+    }
+  }
+
+  const productReleaseIdentity = buildProductReleaseIdentity({
+    root: top,
+    productId,
+    sourceCommit: appCommit,
+    lockfileDigest: lockfileSha256,
+    platform: measuredPlatform,
+    buildArgs: resolvedBuildArgs,
+    manifestDigest,
+    configDigest: push ? inspected.imageId : null,
+  })
 
   const evidence = {
     /*
@@ -561,6 +593,7 @@ export async function buildProduct(options) {
      */
     ...(Object.keys(resolvedBuildArgs).length > 0 ? { buildArgs: resolvedBuildArgs } : {}),
     schema: 'zeus.ecosystem.delivery-evidence/v1',
+    productReleaseIdentity,
     product: productId,
     deploymentUnit: product.deploymentUnit,
     appCommit,
@@ -576,13 +609,13 @@ export async function buildProduct(options) {
           }
         })()
       : {}),
-    lockfileSha256: createBuildInfo({ root: top, product: productId, allowSynthetic: true }).lockfileSha256,
+    lockfileSha256,
     imageId: inspected.imageId,
     // Present only when a registry has the manifest. A PR build leaves this
     // absent on purpose.
     ...(push
       ? {
-          imageDigest: docker(['image', 'inspect', localTag, '--format', '{{index .RepoDigests 0}}']).split('@')[1],
+          imageDigest: manifestDigest,
         }
       : { imageDigest: null }),
     imageReference: push ? reference : null,
@@ -604,9 +637,7 @@ export async function buildProduct(options) {
     identities: {
       localImageId: inspected.imageId ?? null,
       configDigest: null,
-      manifestDigest: push
-        ? docker(['image', 'inspect', localTag, '--format', '{{index .RepoDigests 0}}']).split('@')[1] ?? null
-        : null,
+      manifestDigest,
       indexDigest: null,
       note: push
         ? 'manifestDigest is the registry identity; the others are recorded for comparison'
@@ -630,7 +661,7 @@ export async function buildProduct(options) {
      * for amd64 and arm64" from being read as "validated on both" — a report
      * that says both were tested when only one was is worse than no report.
      */
-    platform: `${inspected.os}/${inspected.architecture}`,
+    platform: measuredPlatform,
     declaredPlatforms: product.platforms ?? [],
     /*
      * Filled in after the health check, not before. A `PENDING` placeholder

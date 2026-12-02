@@ -76,7 +76,26 @@ describe('deploy:simulate resolves what the transaction reads', () => {
   })
 
   it('declares the product set', () => {
-    assert.match(body, /const plannedProducts = /, 'plannedProducts must be defined')
+    assert.match(body, /const plannedProducts\s*=/, 'plannedProducts must be defined')
+  })
+
+  it('derives a unit product set from the product contract', () => {
+    assert.match(
+      body,
+      /productionUnit === 'full-stack'\s*\?\s*SIMULATE_PRODUCTS\s*:\s*productsForDeploymentUnit\(root, productionUnit\)/,
+    )
+    assert.match(body, /only: plannedProducts/, 'images must be resolved for the unit only')
+  })
+
+  it('renders a unit compose instead of the four-service host-validation file', () => {
+    assert.match(
+      body,
+      /productionUnit === 'full-stack'\s*\?\s*renderLocalCompose\(layout\)\s*:\s*renderLocalUnitCompose\(productionUnit, layout, projectName\)/,
+    )
+  })
+
+  it('runs under a run-scoped state directory', () => {
+    assert.match(body, /join\(dirname\(out\), `state-\$\{tenant\}`\)/)
   })
 
   it('names the full-stack shape it actually deploys', () => {
@@ -95,7 +114,8 @@ describe('deploy:simulate resolves what the transaction reads', () => {
      * creates `zeus-simulate-…`; without forwarding the name the first cleanup
      * is refused as a foreign project.
      */
-    assert.match(body, /projectName: values\.project \?\? `zeus-simulate-\$\{tenant\}`/)
+    assert.match(body, /const projectName = values\.project \?\? `zeus-simulate-\$\{tenant\}`/)
+    assert.match(body, /^\s*projectName,$/m, 'the computed name must reach the transaction')
   })
 })
 
@@ -120,5 +140,17 @@ describe('the full-stack scope accepts a run-scoped project', () => {
      * caller would be a scope that does not describe the project on the host.
      */
     assert.match(scope, /composeProject: topologyUnit\.composeProject/)
+  })
+})
+
+describe('a local unit simulation narrows the acceptance manifest', () => {
+  const transaction = fs.readFileSync(`${root}/scripts/deployment/transaction.mjs`, 'utf8')
+
+  it('writes only the manifest products the unit runs', () => {
+    assert.match(
+      transaction,
+      /Array\.isArray\(options\.manifestProducts\) && options\.manifestProducts\.length > 0[\s\S]*?options\.manifestProducts[\s\S]*?Object\.keys\(localProducts\)/,
+    )
+    assert.match(transaction, /the local manifest was asked for \$\{product\}/)
   })
 })

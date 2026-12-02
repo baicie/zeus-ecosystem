@@ -19,12 +19,23 @@
  * a directory the harness owns. Three independent things have to line up:
  *
  *   * the environment variable is set (never set by any shipped path),
- *   * `mode` is `local` — a production transaction refuses outright,
+ *   * `mode` is `local`, or the caller is the isolation stage that explicitly
+ *     opted in — a production transaction refuses outright,
  *   * the named directory exists and is writable.
  *
  * A production deployment therefore cannot be parked at a barrier by an operator
  * who has the environment but not the intent. `assertNoProductionCheckpoints`
  * is called on the production path before anything else looks at the variable.
+ *
+ * ## Why the isolation matrix needs the same barrier
+ *
+ * Task C requires three real SIGKILL scenarios per unit, followed by the
+ * independent `deploy:recover` entry point. A `--fail-at` exception leaves the
+ * same journal shape but not the same process death: the transaction unwinds
+ * through its own catch block, so the recovery path never sees a killed
+ * process. The matrix is a run-scoped, three-project isolation stack, not
+ * production, and it passes `allowIsolationCheckpoints` from
+ * `stageIsolation` only. `stageProduction` never sets it.
  */
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -53,11 +64,12 @@ function arrivalPath(directory, checkpoint) {
 }
 
 /** Whether this process should pause at `checkpoint`. */
-export function checkpointEnabled(checkpoint, { mode } = {}) {
+export function checkpointEnabled(checkpoint, { mode, allowIsolation = false } = {}) {
   if (process.env.ZEUS_TEST_CHECKPOINTS !== checkpoint) return false
-  if (mode !== 'local') {
+  if (mode !== 'local' && allowIsolation !== true) {
     throw new Error(
-      `checkpoint ${checkpoint} was requested for a ${String(mode)} deployment; checkpoints exist only for the local rehearsal path`,
+      `checkpoint ${checkpoint} was requested for a ${String(mode)} deployment; ` +
+        'checkpoints exist only for the local rehearsal path and the explicit isolation stage',
     )
   }
   const directory = process.env.ZEUS_TEST_CHECKPOINT_DIR
@@ -72,8 +84,8 @@ export function checkpointEnabled(checkpoint, { mode } = {}) {
  * process; this function's timeout exists so a broken harness cannot leave a
  * CI job hanging for the runner's full budget.
  */
-export async function reachCheckpoint(checkpoint, { mode, timeoutMs = 180_000 } = {}) {
-  if (!checkpointEnabled(checkpoint, { mode })) return
+export async function reachCheckpoint(checkpoint, { mode, allowIsolation = false, timeoutMs = 180_000 } = {}) {
+  if (!checkpointEnabled(checkpoint, { mode, allowIsolation })) return
 
   const directory = process.env.ZEUS_TEST_CHECKPOINT_DIR
   mkdirSync(directory, { recursive: true })

@@ -259,13 +259,17 @@ describe('tag state', () => {
 })
 
 describe('publication set', () => {
-  test('exactly the four products is accepted in any order', () => {
+  test('the whole release set is accepted in any order', () => {
     assert.deepEqual(checkProductSet([...RELEASE_PRODUCTS].reverse()), [])
   })
 
-  test('a missing product is refused', () => {
-    const problems = checkProductSet(RELEASE_PRODUCTS.filter(product => product !== 'ai-host'))
-    assert.ok(problems.some(problem => /ai-host is missing/.test(problem)), problems.join('; '))
+  test('a deployment unit product set is accepted', () => {
+    assert.deepEqual(checkProductSet(['ai-workbench']), [])
+  })
+
+  test('an empty product set is refused', () => {
+    const problems = checkProductSet([])
+    assert.ok(problems.some(problem => /empty/.test(problem)), problems.join('; '))
   })
 
   test('a duplicate is refused', () => {

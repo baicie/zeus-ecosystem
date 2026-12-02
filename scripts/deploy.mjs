@@ -2679,6 +2679,20 @@ function productionTransactionOptions({
     productionEnvFile: resolve(values['env-file']),
     stateDir: resolve(values['state-dir'] ?? join(homedir(), '.zeus', 'deploy-state')),
     /*
+     * ## The one way past the unfinished-journal refusal
+     *
+     * `--abandon-journal` was declared in the argument parser and never copied
+     * into these options, so the transaction received `undefined` and refused
+     * every production run on a host whose last journal had been closed by an
+     * operator. The flag read as supported and did nothing.
+     *
+     * Only an exact deploy id is accepted by the transaction, and it records
+     * `abandoned: true` rather than deleting the journal — the parser allowing
+     * the flag is not the same as the engine acting on it, and this is the line
+     * that makes the two agree.
+     */
+    ...(values['abandon-journal'] ? { abandonJournal: values['abandon-journal'] } : {}),
+    /*
      * The compose project the unit owns. Docker keys containers and networks
      * on it, so guessing one produces a second stack beside the running one.
      */

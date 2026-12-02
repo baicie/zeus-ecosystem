@@ -664,10 +664,27 @@ async function runProductSmoke(page, entry, context) {
         await page.goto(new URL('/admin/users', page.url()).href, {
             waitUntil: 'domcontentloaded',
             timeout: 30_000,
-        });
-        await page.getByLabel('邮箱').fill(email);
-        await page.getByLabel('密码').fill(password);
-        await page.getByRole('button', { name: '登录', exact: true }).click();
+        })
+        /*
+         * ## The labels are found by their input, not their words
+         *
+         * This waited for `getByLabel('邮箱')` and `getByLabel('密码')`. The
+         * Admin renders in the browser's language, and Playwright's default is
+         * en-US — so the deployed page showed "Email" and "Password", the
+         * locator waited thirty seconds for a label nobody rendered, and the
+         * acceptance reported the login form as broken on a page that was
+         * working.
+         *
+         * The inputs are what the form is: an email field and a password field,
+         * in every locale. Selecting by type rather than by text keeps the
+         * check about the product instead of about which translation the
+         * browser asked for.
+         */
+        const emailInput = page.locator('input[type="email"], input[name="email"]').first();
+        const passwordInput = page.locator('input[type="password"], input[name="password"]').first();
+        await emailInput.fill(email);
+        await passwordInput.fill(password);
+        await page.locator('form button[type="submit"], button[type="submit"]').first().click();
         await page
             .getByTestId('users-page')
             .waitFor({ state: 'visible', timeout: 30_000 });

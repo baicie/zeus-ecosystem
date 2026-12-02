@@ -193,6 +193,7 @@ Fixture 产品验收：23 项 PASS，覆盖 vault 创建/解锁/锁定、Provide
 | 阻断 | 为什么现在不能关闭 |
 | --- | --- |
 | 观察期 | 已观察 11.7h / 48h，最早 2026-12-04T08:04:36Z 才满 |
+| 产品验收 | `browser-gates` 仍有 STALE 报告，AI BYOK 为 23/69 checks；`design-review` 没有当前候选的人工批准；`cross-version` / `data-compatibility` 报告属于其他树 |
 | A2 接管记录 | candidateId 漂移、两份 evidence 缺失、无 journal 绑定；不得伪造或静默改写 |
 | 生产 BYOK | CSP 无外部 Gateway origin；无商业 Provider 凭据，LIVE_BLOCKED |
 | E3 | 缺独立 Linux AMD64 环境，现结果为 ENVIRONMENT_BLOCKED |

@@ -232,7 +232,7 @@ function releaseTargets(environment = process.env) {
  * What to do with one product, decided from the registry's own answer.
  *
  *   ABSENT     → push it
- *   PRESENT, same config digest as the local image → reuse, no push
+ *   PRESENT, same image id as the local image → reuse, no push
  *   PRESENT, different → refuse (a published tag is not ours to rewrite)
  *   UNKNOWN    → refuse (the state is not known, and guessing is destructive)
  */
@@ -251,58 +251,43 @@ async function planProduct({ product, tagSuffix, target }) {
   }
 
   /*
-   * Present. Whether that is a reuse or a conflict is decided by the config
-   * digest: the config is the image's immutable content, and a re-push of the
-   * same build produces the same one. Comparing tags would prove nothing —
-   * the tag is what we are asking about.
+   * Present. Whether that is a reuse or a conflict is decided by the image id:
+   * the id is the digest of the config the image would run, and the same build
+   * produces the same one. Comparing tags would prove nothing — the tag is what
+   * we are asking about.
    */
-  const remoteConfig = await remoteConfigDigest(tag).catch(error => ({ ok: false, why: String(error?.message ?? error) }))
-  const localConfig = tryDocker(['image', 'inspect', localTag, '--format', '{{.Id}}'])
-
   const base = { product, target: target.name, repository: target.repository(product), tag, localTag, state }
 
-  if (!remoteConfig.ok) {
-    return {
-      ...base,
-      action: 'REFUSE',
-      why: `the tag exists but its config digest could not be read (${remoteConfig.why}); refusing to guess whether it is the same build`,
-    }
-  }
-  if (!localConfig.ok) {
+  const localIdentity = localImageIdentity(localTag)
+  if (!localIdentity.imageId) {
     return { ...base, action: 'REFUSE', why: `the local tag ${localTag} does not exist` }
   }
 
   /*
-   * The registry's side of the comparison, from the same document.
+   * The registry's side of the comparison, from the bytes it serves.
    *
-   * `remoteConfigDigest` already parsed the manifest list, which carries the
-   * platform per entry. The revision label is not in it, so the image is pulled
-   * by *manifest* digest — not the config digest, which is a different document
-   * and not addressable by this path.
+   * The image is pulled by tag for the platform this release is about, then
+   * inspected. That is the same identity `verifyPublishedArtifact` compares
+   * after a push, so a dry-run REUSE and the real verification cannot disagree.
+   * Reading the manifest through `docker manifest inspect` did disagree, and
+   * failed outright against a plain-HTTP registry.
    */
-  const remoteIdentity = await remoteImageIdentity(base.repository, tag, remoteConfig.platform)
+  const remoteIdentity = await remoteImageIdentity(base.repository, tag, localIdentity.platform)
   if (!remoteIdentity.ok) {
     return {
       ...base,
       action: 'REFUSE',
-      why: `the tag exists but its labels could not be read (${remoteIdentity.why}); refusing to guess whether it is the same build`,
+      why: `the tag exists but its image could not be read (${remoteIdentity.why}); refusing to guess whether it is the same build`,
     }
   }
 
-  const localIdentity = localImageIdentity(localTag)
-  const verdict = classifyPresentTag({
-    tag,
-    remoteIdentity,
-    localIdentity,
-    remoteConfigDigest: remoteConfig.digest,
-    localConfigDigest: localConfig.value,
-  })
+  const verdict = classifyPresentTag({ tag, remoteIdentity, localIdentity })
 
   return {
     ...base,
     ...verdict,
-    remoteConfigDigest: remoteConfig.digest,
-    localConfigDigest: localConfig.value,
+    remoteImageId: remoteIdentity.imageId,
+    localImageId: localIdentity.imageId,
   }
 }
 
@@ -311,18 +296,15 @@ async function planProduct({ product, tagSuffix, target }) {
  *
  * Revision and platform say "this tag names the same source and
  * architecture"; they do not say "these bytes". A rebuild of the same sources
- * produces a different config digest because the config carries `created`.
- * `verify-artifact.mjs` compares the config digest after pulling, so a REUSE
- * that skipped it could report success in a dry run and fail after publishing.
- * The dry run therefore compares the registry's actual config digest, and a
- * rebuild of an already-published tag is refused rather than reused.
+ * produces a different image id because the config carries `created`.
+ * `verify-artifact.mjs` compares the pulled image id, so the dry run compares
+ * the same value; a rebuild of an already-published tag is refused rather than
+ * reused.
  */
 export function classifyPresentTag({
   tag,
   remoteIdentity,
   localIdentity,
-  remoteConfigDigest,
-  localConfigDigest,
 }) {
   const sameRevision =
     typeof remoteIdentity?.revision === 'string' && remoteIdentity.revision === localIdentity?.revision
@@ -338,13 +320,17 @@ export function classifyPresentTag({
     }
   }
 
-  if (remoteConfigDigest !== localConfigDigest) {
+  if (
+    typeof remoteIdentity?.imageId !== 'string' ||
+    typeof localIdentity?.imageId !== 'string' ||
+    remoteIdentity.imageId !== localIdentity.imageId
+  ) {
     return {
       action: 'REFUSE',
       why:
         `the registry already has ${tag} for revision ${String(remoteIdentity.revision).slice(0, 12)} ` +
-        `(${remoteIdentity.platform}), but its config digest is ${String(remoteConfigDigest).slice(7, 19)} ` +
-        `and the local build is ${String(localConfigDigest).slice(7, 19)}; a rebuild is a different artifact and ` +
+        `(${remoteIdentity.platform}), but its image id is ${String(remoteIdentity.imageId).slice(7, 19)} ` +
+        `and the local build is ${String(localIdentity.imageId).slice(7, 19)}; a rebuild is a different artifact and ` +
         'a published tag is not overwritten',
     }
   }
@@ -353,17 +339,17 @@ export function classifyPresentTag({
     action: 'REUSE',
     why:
       `the registry already holds this build (revision ${String(remoteIdentity.revision).slice(0, 12)}, ` +
-      `${remoteIdentity.platform}, config ${String(remoteConfigDigest).slice(7, 19)})`,
+      `${remoteIdentity.platform}, image ${String(remoteIdentity.imageId).slice(7, 19)})`,
   }
 }
 
 
 /**
- * The revision and platform of an image a registry holds.
+ * The revision, platform and image id of an image a registry holds.
  *
- * Read by pulling the manifest digest the registry named and inspecting what
- * arrived — the same operation `verify-artifact.mjs` performs, and for the same
- * reason: the labels are the identity, and only the bytes can be asked.
+ * Read by pulling the tag for the release platform and inspecting what arrived
+ * — the same operation `verify-artifact.mjs` performs, and for the same reason:
+ * only the bytes can say which image the tag resolves to.
  */
 function remoteImageIdentity(repository, tag, platform) {
   /*
@@ -371,17 +357,14 @@ function remoteImageIdentity(repository, tag, platform) {
    *
    * The tag is what was asked about, and the platform narrows the manifest list
    * to the entry this product is published as — an index holds the image, its
-   * attestation, and possibly several architectures. Pulling by the config
-   * digest would not work at all: a config blob is not a manifest and the
-   * registry answers HEAD for it with an error, which reads as "the labels could
-   * not be read" for an image that is perfectly fine.
+   * attestation, and possibly several architectures. The pull output replaces
+   * the local tag, so the inspection that follows reads the registry's image.
    */
   const platformArgs = typeof platform === 'string' && platform !== '' ? ['--platform', platform] : []
   const pulled = tryDocker(['pull', ...platformArgs, tag])
   if (!pulled.ok) return { ok: false, why: pulled.why }
 
-  const inspectTag = platform ? `${tag}` : tag
-  const inspected = tryDocker(['image', 'inspect', inspectTag, '--format', '{{json .}}'])
+  const inspected = tryDocker(['image', 'inspect', tag, '--format', '{{json .}}'])
   if (!inspected.ok) return { ok: false, why: inspected.why }
 
   let image
@@ -393,69 +376,23 @@ function remoteImageIdentity(repository, tag, platform) {
 
   return {
     ok: true,
+    imageId: image?.Id,
     revision: image?.Config?.Labels?.['org.opencontainers.image.revision'],
     platform: `${image?.Os ?? 'unknown'}/${image?.Architecture ?? 'unknown'}`,
   }
 }
 
-/** The same two values on the local image the plan would push. */
+/** The same three values on the local image the plan would push. */
 function localImageIdentity(localTag) {
   const inspected = tryDocker(['image', 'inspect', localTag, '--format', '{{json .}}'])
-  if (!inspected.ok) return { revision: undefined, platform: 'unknown/unknown' }
+  if (!inspected.ok) return { imageId: undefined, revision: undefined, platform: 'unknown/unknown' }
 
   const image = JSON.parse(inspected.value)
   return {
+    imageId: image?.Id,
     revision: image?.Config?.Labels?.['org.opencontainers.image.revision'],
     platform: `${image?.Os ?? 'unknown'}/${image?.Architecture ?? 'unknown'}`,
   }
-}
-
-/**
- * The config digest behind a registry manifest, read through the daemon.
- *
- * `docker manifest inspect --verbose` prints the platform manifests, and for a
- * single-platform image the config is in the manifest the registry served. The
- * daemon is used rather than the HTTP client so the registry's own digest — not
- * a reconstructed one — is what comes back.
- */
-async function remoteConfigDigest(tag) {
-  const result = tryDocker(['manifest', 'inspect', '--verbose', tag])
-  if (!result.ok) throw new Error(result.why)
-
-  const parsed = JSON.parse(result.value)
-  const entries = Array.isArray(parsed) ? parsed : [parsed]
-
-  for (const entry of entries) {
-    /*
-     * The config digest is `OCIManifest.config.digest` — not `Descriptor.digest`.
-     *
-     * `Descriptor.digest` is the *manifest* digest: a hash of the document that
-     * names the config and the layers. Comparing it to a local image ID (the
-     * config digest) never matches, and the mismatch reads as "the registry
-     * already has a different build", which is what made a re-publish of the
-     * same images refuse with two hex strings a reader cannot tell apart.
-     *
-     * A build with provenance attestations pushes an index rather than a bare
-     * manifest, so what `--verbose` returns per entry is the platform manifest.
-     * Its `config.digest` is the value a local `docker image inspect --format
-     * '{{.Id}}'` reports, which is what the comparison is about.
-     */
-    const config = entry?.OCIManifest?.config?.digest ?? entry?.SchemaV2Manifest?.config?.digest
-    if (typeof config === 'string' && /^sha256:[0-9a-f]{64}$/.test(config)) {
-      /*
-       * Skip the attestation entry: buildkit pushes it as a second manifest
-       * whose config is not an image, and its presence would make the answer
-       * depend on the order the registry lists them.
-       */
-      if (entry?.Descriptor?.platform?.architecture === 'unknown') continue
-      return {
-        ok: true,
-        digest: config,
-        platform: `${entry.Descriptor.platform.os}/${entry.Descriptor.platform.architecture}`,
-      }
-    }
-  }
-  return { ok: false, why: 'the manifest carries no config digest' }
 }
 
 /**
@@ -746,7 +683,7 @@ async function main() {
       lockfileSha256,
       status: plan.action === 'PUSH' ? 'NOT_STARTED' : 'REUSED',
       manifestDigest: plan.state.manifestDigest ?? null,
-      configDigest: plan.action === 'REUSE' ? plan.remoteConfigDigest ?? null : null,
+      configDigest: plan.action === 'REUSE' ? plan.remoteImageId ?? null : null,
       platform: preflight.products.find(entry => entry.product === plan.product)?.platform,
       supportedPlatforms: preflight.products.find(entry => entry.product === plan.product)?.supportedPlatforms,
       pulledByDigest: false,
@@ -836,7 +773,7 @@ async function main() {
      */
     const pushed =
       plan.action === 'REUSE'
-        ? { ok: true, digest: plan.state.manifestDigest, configDigest: plan.remoteConfigDigest }
+        ? { ok: true, digest: plan.state.manifestDigest, configDigest: plan.remoteImageId }
         : pushProduct({ ...plan, platform: entry.platform })
 
     if (!pushed.ok) {

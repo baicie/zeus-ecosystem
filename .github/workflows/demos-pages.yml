@@ -99,13 +99,18 @@ jobs:
           node scripts/release/admin-demo-snapshot.mjs \
             --out temp/demos/demo-snapshot.json
 
+      # `pnpm --filter exec` runs with the workspace as its cwd, so `--out` is
+      # resolved against `apps/ai-workbench`, not the repository root. The
+      # absolute path is the caller saying where it means; a relative one lands
+      # in the workspace and the assembly step then copies a file that is not
+      # there.
       - name: Record the AI session
         run: |
           set -euo pipefail
           mkdir -p temp/demos
           NODE_OPTIONS=--experimental-sqlite pnpm --filter @zeus-ecosystem/ai-workbench \
             exec tsx scripts/release/ai-demo-recording.ts \
-            --out temp/demos/ai-demo-recording.json \
+            --out "${GITHUB_WORKSPACE}/temp/demos/ai-demo-recording.json" \
             --ui-commit "${{ github.sha }}" \
             --core-commit "${{ github.sha }}"
 

@@ -177,7 +177,20 @@ jobs:
         env:
           TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
           TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
-        run: printf '%s' "$TCR_PASSWORD" | docker login ccr.ccs.tencentyun.com --username "$TCR_USERNAME" --password-stdin
+        run: |
+          set -euo pipefail
+          # TCR's edge is occasionally slow from GitHub-hosted runners. A
+          # registry timeout is not a credential failure; retry the login
+          # rather than failing the deployment on the first bad minute.
+          for attempt in 1 2 3; do
+            if printf '%s' "$TCR_PASSWORD" | docker login ccr.ccs.tencentyun.com --username "$TCR_USERNAME" --password-stdin; then
+              exit 0
+            fi
+            echo "TCR login attempt $attempt failed; retrying"
+            sleep $((attempt * 10))
+          done
+          echo "::error::TCR login failed after three attempts"
+          exit 1
       - name: Build, push and verify the image
         run: |
           node scripts/release/demo-build.mjs \

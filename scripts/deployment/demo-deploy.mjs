@@ -31,6 +31,17 @@ const DIGEST = /^sha256:[0-9a-f]{64}$/
 
 const STATE_ROOT = process.env.ZEUS_DEMO_STATE_ROOT ?? '/home/ubuntu/.zeus/deploy-state/demo'
 const RUNTIME_ENV = process.env.ZEUS_DEMO_RUNTIME_ENV ?? '/home/ubuntu/.zeus/deploy-state/runtime.env'
+const TEST_MODE = process.env.ZEUS_DEMO_TEST_MODE === '1'
+
+/*
+ * The rollback simulation runs the same file on a throw-away project and
+ * port. The overrides are only readable when the caller explicitly sets
+ * `ZEUS_DEMO_TEST_MODE=1`; a stray environment variable in production cannot
+ * redirect a real deployment to another container or compose project.
+ */
+function testOverride(name, fallback) {
+  return TEST_MODE && process.env[name] ? process.env[name] : fallback
+}
 
 const UNITS = {
   playground: {
@@ -183,7 +194,7 @@ function readState(unit) {
 }
 
 function publicUrlFor(unit) {
-  return UNITS[unit].publicUrl
+  return testOverride('ZEUS_DEMO_TEST_PUBLIC_URL', UNITS[unit].publicUrl)
 }
 
 function deploymentInfoPath(unit) {
@@ -295,8 +306,10 @@ async function waitForHealthy(config, container, expected, expectedStatuses, tim
 }
 
 function composeUp(config, runtime, reference, publicDirectory) {
-  const composeFile = resolve(config.compose)
+  const composeFile = resolve(testOverride('ZEUS_DEMO_TEST_COMPOSE', config.compose))
   if (!existsSync(composeFile)) throw new Error(`${composeFile} is missing`)
+  const project = testOverride('ZEUS_DEMO_TEST_PROJECT', config.project)
+  const service = testOverride('ZEUS_DEMO_TEST_SERVICE', config.service)
 
   const environment = {
     ...process.env,
@@ -304,12 +317,12 @@ function composeUp(config, runtime, reference, publicDirectory) {
     [config.deployInfoEnv]: publicDirectory,
   }
 
-  log(`compose up ${config.project}/${config.service} -> ${reference}`)
+  log(`compose up ${project}/${service} -> ${reference}`)
   docker(
     [
       'compose',
       '-p',
-      config.project,
+      project,
       '-f',
       composeFile,
       '--env-file',
@@ -317,7 +330,7 @@ function composeUp(config, runtime, reference, publicDirectory) {
       'up',
       '-d',
       '--no-deps',
-      config.service,
+      service,
     ],
     { cwd: process.cwd(), env: environment, stdio: 'inherit' },
   )
@@ -341,8 +354,14 @@ function containerConfig(unit, runtime) {
   const declaration = UNITS[unit]
   return {
     ...declaration,
-    container: runtime[declaration.containerEnv] ?? declaration.defaultContainer,
-    port: Number(runtime[declaration.portEnv] ?? declaration.defaultPort),
+    container: testOverride(
+      'ZEUS_DEMO_TEST_CONTAINER',
+      runtime[declaration.containerEnv] ?? declaration.defaultContainer,
+    ),
+    port: Number(
+      testOverride('ZEUS_DEMO_TEST_PORT', runtime[declaration.portEnv] ?? declaration.defaultPort),
+    ),
+    healthPath: testOverride('ZEUS_DEMO_TEST_HEALTH_PATH', declaration.healthPath),
     deployInfoEnv:
       unit === 'playground'
         ? 'ZEUS_PLAYGROUND_DEPLOY_INFO_DIR'

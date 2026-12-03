@@ -988,7 +988,14 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
   const eventsFile = `${prefix}.events.log`
   const samplesFile = `${prefix}.availability.jsonl`
   const watcher = startEvents(eventsFile)
-  const finishObserving = await observeCase({ endpoints, adminContainer, file: samplesFile })
+  let finishObserving
+  try {
+    finishObserving = await observeCase({ endpoints, adminContainer, file: samplesFile })
+  } catch (error) {
+    await watcher.stop()
+    downAll({ run, images, basePort, dataRoot, outDir })
+    throw error
+  }
 
   try {
     /*

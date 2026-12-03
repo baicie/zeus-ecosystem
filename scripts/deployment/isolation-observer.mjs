@@ -15,6 +15,7 @@ try {
   db.exec('PRAGMA busy_timeout=2000')
   if (mode === 'ensure') {
     db.exec('CREATE TABLE IF NOT EXISTS matrix_writes(sequence INTEGER PRIMARY KEY)')
+    console.log(JSON.stringify({ ensured: true }))
   } else if (mode === 'write') {
     const row = db.prepare('SELECT count(*) AS n FROM matrix_writes').get()
     const sequence = Number(row.n) + 1

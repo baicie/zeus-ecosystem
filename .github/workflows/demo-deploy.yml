@@ -921,8 +921,8 @@ jobs:
           jq '.units' temp/demo-recheck/stale.json > temp/demo-recheck/stale-units.json
           jq --slurpfile stale temp/demo-recheck/stale-units.json \
             '. - $stale[0]' temp/demo-scope/units.json > temp/demo-recheck/deploy-units.json
-          echo "staleUnits=$(cat temp/demo-recheck/stale-units.json)" >> "$GITHUB_OUTPUT"
-          echo "deployUnits=$(cat temp/demo-recheck/deploy-units.json)" >> "$GITHUB_OUTPUT"
+          echo "staleUnits=$(jq -c . temp/demo-recheck/stale-units.json)" >> "$GITHUB_OUTPUT"
+          echo "deployUnits=$(jq -c . temp/demo-recheck/deploy-units.json)" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Source recheck"

@@ -176,7 +176,8 @@
     "hardLimitSeconds": 600,
     "note": "Measured from GitHub run createdAt to updatedAt. The concurrent newer run includes queue time."
   },
-  "deferred": [
+  "outOfScopeForDemoNote": "These items are not R27 deliverables and do not block DEMO. They are not automatically carried into BETA or PRODUCTION; those stages require a new decision.",
+  "outOfScopeForDemo": [
     "48-hour continuous observation",
     "A2 historical bundle adoption proof",
     "formal Evidence Bundle",

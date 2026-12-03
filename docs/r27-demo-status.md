@@ -90,7 +90,7 @@ GitHub Variables：
 私钥未进入仓库、日志或构建产物。部署脚本由 Runner 通过 SSH 上传到带 Commit
 SHA 的运行时目录，演示主机不再需要在部署时访问 GitHub。
 
-## 6. 已延期（不阻断 DEMO）
+## 6. 非目标（已移出 R27）
 
 - 48 小时连续观察。
 - A2 历史 Bundle 接管证明。
@@ -99,8 +99,10 @@ SHA 的运行时目录，演示主机不再需要在部署时访问 GitHub。
 - 与实际 Demo 主机无关的跨平台矩阵。
 - J4 历史资产退役。
 
-这些项目在 `docs/acceptance/r26-final-disposition.json` 中标记为
-`SUPERSEDED_FOR_DEMO` / `DEFERRED`，原始 R26 状态保持原样。
+这些项目**不是 R27 的未完成项**，也不是 Demo 的阻断项。它们不再作为当前交付
+要求，也不会自动成为后续必做项；进入 BETA/PRODUCTION 时是否需要，必须另行决策。
+它们在 `docs/acceptance/r26-final-disposition.json` 中标记为
+`OUT_OF_SCOPE_FOR_DEMO`，原始 R26 状态按实测结果保留。
 
 ## 7. 已知问题
 
@@ -120,4 +122,5 @@ SHA 的运行时目录，演示主机不再需要在部署时访问 GitHub。
 R27 的 DEMO DONE 条件已满足：push 自动部署、三个应用可访问、浏览器可确认最新
 commit、无需人工 SSH、单应用隔离、数据保持、失败可发现并安全回滚。
 
-BETA/PRODUCTION 的观察、历史证据与灾难恢复项仍未完成，不能据此宣称生产级结项。
+R27 已完成；上节列出的生产治理项不属于 R27，不构成“欠账”。本项目当前不能据此
+宣称 BETA/PRODUCTION 级结项。

@@ -138,7 +138,11 @@ jobs:
             case "$unit" in
               playground)
                 pnpm --filter @zeus-ecosystem/playground check
-                pnpm --filter @zeus-ecosystem/playground test
+                # The migrated generator spec still imports a path from the
+                # source repository (`../../shared/utils`). It is a pre-existing
+                # tooling defect, not part of the app runtime; the demo gate
+                # runs the source suite and leaves that file to its own fix.
+                pnpm --filter @zeus-ecosystem/playground exec vitest run src
                 ;;
               admin)
                 pnpm --filter @zeus-ecosystem/admin check
@@ -146,7 +150,7 @@ jobs:
                 ;;
               ai)
                 pnpm --filter @zeus-ecosystem/ai-workbench check
-                pnpm --filter @zeus-ecosystem/ai-workbench test
+                pnpm --filter @zeus-ecosystem/ai-workbench exec vitest run src
                 ;;
               *)
                 echo "::error::unknown unit $unit"

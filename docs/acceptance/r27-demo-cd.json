@@ -187,7 +187,7 @@
   "knownIssues": [
     "The migrated Playground generator spec imports ../../shared/utils, which does not exist in this repository. It is a pre-existing tooling defect and is excluded from the demo verify step.",
     "TCR and the Git mirror occasionally time out from GitHub-hosted runners. TCR login now retries; the deployment runtime is uploaded over SSH instead of fetched from GitHub on the demo host.",
-    "The Admin runtime env contained a placeholder administrator email. The deploy used the active database account admin@moonbyte.top; the first candidate failed closed and rolled back, then the corrected configuration passed without data loss.",
+    "The Admin runtime env contained a placeholder administrator email. The first candidate failed closed and restored the previous container, but an inherited-stdio bug made the script report FAILED_ROLLBACK_FAILED. The configuration was corrected to the active database account admin@moonbyte.top, the helper was made null-safe, and the later deployment plus the isolated rollback simulation passed without data loss.",
     "AI Apps browser gate hit the known round-trip-3 timing flake once on 80455f8; the failed job passed on rerun."
   ]
 }

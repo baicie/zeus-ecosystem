@@ -108,8 +108,10 @@ SHA 的运行时目录，演示主机不再需要在部署时访问 GitHub。
   只运行应用源码测试。该问题不修复、不伪装为通过。
 - TCR 与 GitHub 到演示主机偶发网络超时。已加入 TCR 登录重试，并改为 SSH 上传
   运行时包；一次真实 GitHub 拉取失败记录在 R27 过程记录中。
-- Admin 运行环境原先使用占位管理员邮箱；候选版本因此 fail closed 并回滚。修正为
-  数据库中的 `admin@moonbyte.top` 后部署成功，数据库未变化。
+- Admin 运行环境原先使用占位管理员邮箱；候选版本因此 fail closed。实际回滚恢复了
+  旧容器，但当时的辅助函数把继承 stdio 的空返回值当成错误，状态误报为
+  `FAILED_ROLLBACK_FAILED`。修正邮箱为数据库中的 `admin@moonbyte.top`、修复
+  null 处理后，正式部署与隔离回滚均通过，数据库未变化。
 - `80455f8` 的 AI Apps 工作流首次运行触发 R26 已记录的 P0 浏览器时序 flake；
   重跑失败 Job 后通过。
 

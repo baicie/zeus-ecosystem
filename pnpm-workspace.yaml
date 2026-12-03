@@ -8,7 +8,7 @@
 # The catalog is pnpm's own mechanism for this, so no new tooling is
 # introduced: every workspace names `catalog:` and the version is decided here.
 catalog:
-  '@playwright/test': 1.65.1
+  '@playwright/test': 1.65.2
 
 packages:
   - 'apps/*'

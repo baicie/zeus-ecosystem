@@ -1,13 +1,13 @@
 {
   "schema": "zeus.ecosystem.lifecycle-status/v1",
-  "generatedAt": "2026-12-02T21:54:36.592Z",
-  "toolingCommit": "24f75f2eb11fb62e1964a08ce6bfdb94bdb06860",
+  "generatedAt": "2026-12-03T02:57:30.699Z",
+  "toolingCommit": "a0baab60ef105cb346192d507c8aed5494b346fd",
   "lifecycleComplete": false,
   "statuses": [
     {
       "status": "ENGINEERING_COMPLETE",
       "verdict": "PASS",
-      "detail": "659/659 tests, exit 0, CURRENT",
+      "detail": "669/669 tests, exit 0, CURRENT",
       "evidence": [
         "temp/release/unit-tests.json"
       ]
@@ -15,7 +15,7 @@
     {
       "status": "PRODUCT_ACCEPTED",
       "verdict": "PASS",
-      "detail": "product dimensions PASS (CURRENT)",
+      "detail": "product dimensions PASS (EQUIVALENT)",
       "evidence": [
         "temp/release-candidate.json"
       ]
@@ -23,7 +23,7 @@
     {
       "status": "DEPLOYMENT_ISOLATION_PASS",
       "verdict": "PASS",
-      "detail": "18/18 cases, tooling CURRENT (24f75f2eb11f)",
+      "detail": "18/18 cases, tooling CURRENT (a0baab60ef10)",
       "evidence": [
         "docs/acceptance/deployment-isolation.json"
       ]
@@ -47,7 +47,7 @@
     {
       "status": "PRODUCTION_ACCEPTED",
       "verdict": "FAIL",
-      "detail": "adoption records do not name their committed journal: playground: adopted 6a967fbbb3b7 journal acb377e051f6; admin: adopted 181036857884 journal 87fc8d39eb4c; ai: adopted e68e8a4344a5 journal 446c19edf52f",
+      "detail": "playground: adopted candidate differs from the COMMITTED journal; admin: adopted candidate differs from the COMMITTED journal; ai: adopted candidate differs from the COMMITTED journal",
       "evidence": [
         "temp/deploy/production/adoption",
         "temp/deploy/production/observation.json"
@@ -56,7 +56,7 @@
     {
       "status": "OBSERVATION_COMPLETE",
       "verdict": "IN_PROGRESS",
-      "detail": "12.6h of 48h observed for all units (playground 13.8h, admin 13.4h, ai 12.6h)",
+      "detail": "17.4h of 48h observed for all units (playground 18.5h, admin 18.1h, ai 17.4h)",
       "evidence": [
         "temp/deploy/production/observation.json"
       ]

@@ -289,6 +289,7 @@ function BuildBadge() {
   const [build, setBuild] = createSignal<{
     commit?: string
     applicationVersion?: string
+    deploymentId?: string
   } | null>(null)
 
   void fetch('/deploy/deployment-info.json', { cache: 'no-store' })
@@ -301,6 +302,7 @@ function BuildBadge() {
       <span
         class="pg-build"
         data-testid="build-badge"
+        data-deployment-id={build()!.deploymentId ?? ''}
         title={`Build ${build()!.commit ?? 'unknown'}`}
       >
         {build()!.applicationVersion ?? 'dev'} · {build()!.commit?.slice(0, 7) ?? 'unknown'}

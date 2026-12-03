@@ -1,0 +1,47 @@
+{
+  "schema": "zeus.ecosystem.r27-demo-rollback-summary/v1",
+  "generatedAt": "2026-12-03T08:21:15Z",
+  "status": "PASS",
+  "runId": 47062921556,
+  "runUrl": "https://github.com/baicie/zeus-ecosystem/actions/runs/47062921556",
+  "commit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+  "isolation": {
+    "project": "zeus-r27-sim",
+    "container": "zeus-r27-rollback-sim",
+    "port": 19080,
+    "registry": "127.0.0.1:5050",
+    "stateRoot": "/home/runner/work/_temp/zeus-r27-rollback-sim/state"
+  },
+  "baseline": {
+    "commit": "1111111111111111111111111111111111111111",
+    "digest": "sha256:1dc8636e87158bcf22beac3c7dec07b39572fee5f0d67a4a490a80d426cdd66e"
+  },
+  "candidate": {
+    "commit": "2222222222222222222222222222222222222222",
+    "digest": "sha256:179e2aab57f0673dd19e64534a2f24cbf399fcaaf64bd27cd34d6614707092cf"
+  },
+  "checks": {
+    "candidateFailed": true,
+    "candidateStatus": true,
+    "rollbackReported": true,
+    "finalRevisionIsPrevious": true,
+    "finalBuildInfoIsPrevious": true,
+    "finalDeploymentStatus": true,
+    "finalDeploymentCommit": true,
+    "failedCommitRecorded": true,
+    "failureLogRetained": true
+  },
+  "final": {
+    "revision": "1111111111111111111111111111111111111111",
+    "buildInfoCommit": "1111111111111111111111111111111111111111",
+    "deploymentStatus": "rolled_back",
+    "failedCommit": "2222222222222222222222222222222222222222",
+    "failureLogBytes": 27659
+  },
+  "deployment": {
+    "firstStatus": "SUCCESS",
+    "secondStatus": "FAILED_ROLLED_BACK",
+    "rollbackOk": true
+  },
+  "rawReport": "temp/demo-rollback/report.json"
+}

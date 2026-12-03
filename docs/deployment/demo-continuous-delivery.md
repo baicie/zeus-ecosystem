@@ -33,7 +33,8 @@ git push main
        -> TCR push (tag = commit SHA)
        -> digest 回读与 revision/build-info 校验
   -> Demo deploy / Deploy
-       SSH -> 主机 flock
+       SSH 上传带 Commit SHA 的运行时包（compose + 部署脚本）
+       -> 主机 flock
        -> 记录当前镜像 digest
        -> docker pull <repo>@<digest>
        -> docker compose up -d --no-deps <service>
@@ -106,6 +107,10 @@ curl -fsS 'https://playground.moonbyte.top:8443/deploy/deployment-info.json' | j
 Cloudflare/Caddy 可能对静态资源提供缓存，因此验收以带查询串的
 `deployment-info.json` 与 `build-info.json` 为准。
 
+Playground 顶栏还显示 `version · short-commit` 徽标，`aria-label` 携带完整
+commit，`data-deployment-id` 携带部署 run id。Admin 与 AI 使用同一
+`/deploy/deployment-info.json` 端点。
+
 ## 6. 健康检查与回滚
 
 部署成功不能只用 `docker ps` 的 `running` 判断。脚本依次检查：
@@ -161,3 +166,19 @@ ZEUS_BYOK_CONNECT_SRC=https://gw.moonbyte.top:8443
 目标链路耗时 3–5 分钟，硬上限约 10 分钟。真实耗时以
 `demo-deploy` 工作流 run 与部署结果 JSON 的 `durationSeconds` 为准；未达到时
 如实记录，不把目标写成结果。
+
+R27 实测：单应用 2m31s–3m01s，三个应用共享依赖 4m39s，三个应用 + 部署引擎
+更新 4m15s。完整记录见 `docs/acceptance/r27-demo-cd.json`。
+
+## 11. 实际验收
+
+R27 Demo 验收已完成，证据：
+
+- `docs/acceptance/r27-demo-cd.json`
+- `docs/acceptance/r27-demo-rollback.json`
+- `docs/acceptance/r27-admin-persistence.json`
+- `docs/acceptance/r27-browser-persistence.json`
+- `docs/r27-demo-status.md`
+
+R26 生产治理项的真实状态与延期结论：
+`docs/acceptance/r26-final-disposition.json`。

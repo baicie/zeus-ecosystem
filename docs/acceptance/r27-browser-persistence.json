@@ -1,0 +1,26 @@
+{
+  "schema": "zeus.ecosystem.r27-persistence-check/v1",
+  "generatedAt": "2026-12-03T08:21:15Z",
+  "product": "ai-workbench",
+  "origin": "https://ai.moonbyte.top:8443",
+  "probe": {
+    "localStorageKey": "zeus.r27.persistence",
+    "indexedDbDatabase": "zeus-r27-probe",
+    "objectStore": "kv",
+    "key": "probe"
+  },
+  "crossedDeployment": {
+    "runId": 47060975295,
+    "fromCommit": "99a797340b8209b6e05f8d76086e136eaef0ba9e",
+    "toCommit": "57424859e0257288ab423c5aa1dab25b23571c0c",
+    "deploymentTime": "2026-12-03T07:50:35.010Z"
+  },
+  "before": "before-1796283991037",
+  "after": {
+    "localStorage": "before-1796283991037",
+    "indexedDb": "before-1796283991037"
+  },
+  "match": true,
+  "result": "PASS",
+  "note": "Written in a Chromium context before the AI deployment, then read from the same origin after the deployment. The origin did not change."
+}

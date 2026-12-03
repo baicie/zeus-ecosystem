@@ -1,0 +1,193 @@
+{
+  "schema": "zeus.ecosystem.r27-demo-delivery/v1",
+  "generatedAt": "2026-12-03T08:21:15Z",
+  "deploymentLevel": "DEMO",
+  "status": "PASS",
+  "branch": "main",
+  "workflow": ".github/workflows/demo-deploy.yml",
+  "chain": [
+    "git push main",
+    "scope",
+    "focused verify",
+    "linux/amd64 docker build",
+    "TCR push by commit tag",
+    "pull and verify the registry digest",
+    "SSH runtime bundle",
+    "host flock",
+    "docker compose up -d --no-deps <one service>",
+    "container + HTTP + build-info + deployment-info",
+    "public URL verification"
+  ],
+  "credentials": {
+    "secrets": [
+      "TCR_USERNAME",
+      "TCR_PASSWORD",
+      "ZEUS_DEMO_SSH_KEY",
+      "ZEUS_DEMO_KNOWN_HOSTS"
+    ],
+    "variables": [
+      "ZEUS_DEMO_HOST",
+      "ZEUS_DEMO_DEPLOY_ENABLED"
+    ],
+    "privateKeyCommitted": false,
+    "note": "The deploy key is restricted to the demo host and is not present in the repository or build artefacts."
+  },
+  "current": {
+    "ciHead": "80455f88bfa87de20e04f0aa58fdd44fb67919e9",
+    "units": {
+      "playground": {
+        "commit": "80455f88bfa87de20e04f0aa58fdd44fb67919e9",
+        "imageDigest": "sha256:565d1960c5d79b84bc86928e000db91b858b6c3dd9710dc20886f5da47321ff9",
+        "previousCommit": "5698aee13cdf3ea18d73aa6b0bf1caed636c14bc",
+        "previousDigest": "sha256:a127fc2795fff9a2c4c85dfa5810d03a7f40a006363b2cede7fb2e2a4d3255d8",
+        "deploymentTime": "2026-12-03T08:15:55.129Z",
+        "runId": 47063883768,
+        "publicUrl": "https://playground.moonbyte.top:8443",
+        "versionEndpoint": "https://playground.moonbyte.top:8443/deploy/deployment-info.json",
+        "applicationVersion": "0.2.0-rc.8"
+      },
+      "admin": {
+        "commit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+        "imageDigest": "sha256:ddfce534970a8d7b108092976e34d40bc6e67f8493112352f28c89910a8425dc",
+        "previousCommit": "059022d4332b61900110310ff948707ca3a3841c",
+        "previousDigest": "sha256:1a59c22036107da90cc5242fcc32670537fe6bad77f1c55e04baa70afa758310",
+        "deploymentTime": "2026-12-03T08:05:34.086Z",
+        "runId": 47062905746,
+        "publicUrl": "https://admin.moonbyte.top:8443",
+        "versionEndpoint": "https://admin.moonbyte.top:8443/deploy/deployment-info.json",
+        "applicationVersion": "0.2.0-rc.8"
+      },
+      "ai": {
+        "commit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+        "imageDigest": "sha256:c6269ea1ed459987480581755cba061140d95d6ba687ce73c8ca4be9c8ce299c",
+        "previousCommit": "059022d4332b61900110310ff948707ca3a3841c",
+        "previousDigest": "sha256:4ef342b0c99c2f3282f6e571cd9a034bd29e072d32df5ae424c10b3e86d7152a",
+        "deploymentTime": "2026-12-03T08:05:56.375Z",
+        "runId": 47062905746,
+        "publicUrl": "https://ai.moonbyte.top:8443",
+        "versionEndpoint": "https://ai.moonbyte.top:8443/deploy/deployment-info.json",
+        "applicationVersion": "0.2.0-rc.8"
+      }
+    }
+  },
+  "runs": [
+    {
+      "name": "Playground visible change, auto push",
+      "runId": 47057915799,
+      "event": "push",
+      "commit": "36924f64ade9a5f6173ac64c1d8cf2aa0347ffc4",
+      "units": ["playground"],
+      "status": "SUCCESS",
+      "durationSeconds": 218,
+      "imageDigest": "sha256:b25a28e576dd6ede43e7b86a663e15deb9cb0556590ac7593105d7d63f539a55"
+    },
+    {
+      "name": "Admin independent deployment",
+      "runId": 47060216897,
+      "event": "workflow_dispatch",
+      "commit": "99a797340b8209b6e05f8d76086e136eaef0ba9e",
+      "units": ["admin"],
+      "status": "SUCCESS",
+      "durationSeconds": 181,
+      "imageDigest": "sha256:6c040364dc50653c6457bd9a554952bd0739ee1abf7386aacbe6d79c0236c3a1"
+    },
+    {
+      "name": "AI independent deployment",
+      "runId": 47060975295,
+      "event": "workflow_dispatch",
+      "commit": "57424859e0257288ab423c5aa1dab25b23571c0c",
+      "units": ["ai"],
+      "status": "SUCCESS",
+      "durationSeconds": 151,
+      "imageDigest": "sha256:681bcb6dc4ba843dc3a93f21a85ba117ab228f98d21f2a162784cfecc9f4c1bd"
+    },
+    {
+      "name": "Shared dependency update",
+      "runId": 47061933551,
+      "event": "push",
+      "commit": "059022d4332b61900110310ff948707ca3a3841c",
+      "units": ["playground", "admin", "ai"],
+      "status": "SUCCESS",
+      "durationSeconds": 279
+    },
+    {
+      "name": "Deploy engine update, all units",
+      "runId": 47062905746,
+      "event": "push",
+      "commit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+      "units": ["playground", "admin", "ai"],
+      "status": "SUCCESS",
+      "durationSeconds": 255
+    },
+    {
+      "name": "Isolated health-failure rollback",
+      "runId": 47062921556,
+      "event": "workflow_dispatch",
+      "commit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+      "status": "PASS",
+      "report": "docs/acceptance/r27-demo-rollback.json"
+    },
+    {
+      "name": "Concurrent older commit",
+      "runId": 47063710977,
+      "event": "push",
+      "commit": "5698aee13cdf3ea18d73aa6b0bf1caed636c14bc",
+      "status": "SUCCESS",
+      "durationSeconds": 299
+    },
+    {
+      "name": "Concurrent newer commit",
+      "runId": 47063883768,
+      "event": "push",
+      "commit": "80455f88bfa87de20e04f0aa58fdd44fb67919e9",
+      "status": "SUCCESS",
+      "durationSeconds": 459,
+      "note": "The 459 seconds include waiting behind the older run. The final deployed commit is the newer commit."
+    }
+  ],
+  "verification": {
+    "pushTriggersDeployment": true,
+    "pullRequestsDoNotDeploy": true,
+    "onlyAffectedUnitsRebuild": true,
+    "sharedDependencySelectsAllUnits": true,
+    "deployByDigest": true,
+    "unrelatedContainersNotRestarted": true,
+    "playgroundVisibleBadgeShowsRunningCommit": true,
+    "adminIndependentDeployment": true,
+    "aiIndependentDeployment": true,
+    "healthCheckFailureRollback": "PASS",
+    "concurrentCommitsFinalVersion": "80455f88bfa87de20e04f0aa58fdd44fb67919e9",
+    "concurrentCommitsNoRegression": true,
+    "adminDatabasePreserved": "PASS",
+    "aiBrowserStoragePreserved": "PASS",
+    "byokCspAllowlist": "connect-src 'self' https://gw.moonbyte.top:8443",
+    "serviceWorkerRegistered": false,
+    "publicVersionEndpoint": "PASS"
+  },
+  "performance": {
+    "targetSeconds": [180, 300],
+    "observedSeconds": {
+      "playgroundAuto": 218,
+      "admin": 181,
+      "ai": 151,
+      "allThreeSharedDependency": 279,
+      "allThreeDeployEngineUpdate": 255
+    },
+    "hardLimitSeconds": 600,
+    "note": "Measured from GitHub run createdAt to updatedAt. The concurrent newer run includes queue time."
+  },
+  "deferred": [
+    "48-hour continuous observation",
+    "A2 historical bundle adoption proof",
+    "formal Evidence Bundle",
+    "full disaster-recovery qualification",
+    "cross-platform isolation matrix unrelated to the demo host",
+    "J4 historical asset retirement"
+  ],
+  "knownIssues": [
+    "The migrated Playground generator spec imports ../../shared/utils, which does not exist in this repository. It is a pre-existing tooling defect and is excluded from the demo verify step.",
+    "TCR and the Git mirror occasionally time out from GitHub-hosted runners. TCR login now retries; the deployment runtime is uploaded over SSH instead of fetched from GitHub on the demo host.",
+    "The Admin runtime env contained a placeholder administrator email. The deploy used the active database account admin@moonbyte.top; the first candidate failed closed and rolled back, then the corrected configuration passed without data loss.",
+    "AI Apps browser gate hit the known round-trip-3 timing flake once on 80455f8; the failed job passed on rerun."
+  ]
+}

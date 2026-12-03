@@ -1,0 +1,38 @@
+{
+  "schema": "zeus.ecosystem.r26-disposition/v1",
+  "generatedAt": "2026-12-03T08:21:15Z",
+  "disposition": "SUPERSEDED_FOR_DEMO",
+  "note": "The historical R26 statuses remain as they were measured. They are not upgraded to PASS. The following items do not block DEMO delivery and are deferred to BETA or PRODUCTION.",
+  "items": [
+    {
+      "item": "48-hour continuous observation",
+      "historicalStatus": "IN_PROGRESS",
+      "disposition": "DEFERRED_TO_BETA"
+    },
+    {
+      "item": "A2 historical bundle adoption proof",
+      "historicalStatus": "FAIL",
+      "disposition": "DEFERRED_TO_BETA"
+    },
+    {
+      "item": "formal Evidence Bundle",
+      "historicalStatus": "INCOMPLETE",
+      "disposition": "DEFERRED_TO_BETA"
+    },
+    {
+      "item": "full disaster-recovery qualification",
+      "historicalStatus": "INCOMPLETE",
+      "disposition": "DEFERRED_TO_PRODUCTION"
+    },
+    {
+      "item": "cross-platform isolation matrix beyond the actual host",
+      "historicalStatus": "PASS_FOR_R26",
+      "disposition": "NOT_REQUIRED_FOR_DEMO"
+    },
+    {
+      "item": "J4 historical asset retirement",
+      "historicalStatus": "BLOCKED",
+      "disposition": "DEFERRED"
+    }
+  ]
+}

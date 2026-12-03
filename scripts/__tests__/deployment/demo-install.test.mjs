@@ -10,6 +10,7 @@ import {
   candidateOverrides,
   collectManagedDependencies,
   installationProblems,
+  mergeWorkspacePeerRules,
   mergeWorkspaceOverrides,
   prepareInstall,
   unexpectedManagedPins,
@@ -151,6 +152,46 @@ test('a conflicting workspace override is refused rather than hidden', () => {
         { '@zeus-js/zeus': 'file:./.demo-candidates/core/zeus.tgz' },
       ),
     /already overrides/,
+  )
+})
+
+test('candidate Core peer rules append without disturbing workspace settings', () => {
+  const result = mergeWorkspacePeerRules(
+    `packages:\n  - 'apps/*'\n`,
+    { '@zeus-js/zeus': '0.2.0-rc.9' },
+  )
+
+  assert.match(result, /^peerDependencyRules:$/m)
+  assert.match(result, /^ {2}allowedVersions:$/m)
+  assert.match(result, /^ {4}"@zeus-js\/zeus": "0\.2\.0-rc\.9"$/m)
+})
+
+test('candidate Core peer rules merge into an existing allowedVersions block', () => {
+  const result = mergeWorkspacePeerRules(
+    `peerDependencyRules:
+  allowedVersions:
+    react: "19"
+  ignoreMissing:
+    - "@zeus-web/old"
+`,
+    { '@zeus-js/zeus': '0.2.0-rc.9' },
+  )
+
+  assert.match(result, /react: "19"/)
+  assert.match(result, /"@zeus-js\/zeus": "0\.2\.0-rc\.9"/)
+  assert.match(result, /ignoreMissing:/)
+  assert.equal(result.match(/^peerDependencyRules:$/gm)?.length, 1)
+  assert.equal(result.match(/^ {2}allowedVersions:$/gm)?.length, 1)
+})
+
+test('a conflicting existing peer rule is refused rather than hidden', () => {
+  assert.throws(
+    () =>
+      mergeWorkspacePeerRules(
+        `peerDependencyRules:\n  allowedVersions:\n    "@zeus-js/zeus": "0.2.0-rc.8"\n`,
+        { '@zeus-js/zeus': '0.2.0-rc.9' },
+      ),
+    /already allows/,
   )
 })
 

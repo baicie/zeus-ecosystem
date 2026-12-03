@@ -123,6 +123,121 @@ export function mergeWorkspaceOverrides(source, overrides) {
   return lines.join(newline)
 }
 
+/**
+ * Allows the candidate Core runtime to satisfy peers declared by workspace
+ * importers that are not part of the selected unit.
+ *
+ * `pnpm install --lockfile-only` still resolves every workspace importer even
+ * with `--filter`. Playground has no UI candidate overrides, so Admin's
+ * published `@zeus-web/*` packages would otherwise fail the whole install
+ * because their peer range names the previous Core version. The exception is
+ * narrow: it names only the candidate Core version and leaves every other peer
+ * check strict.
+ */
+export function mergeWorkspacePeerRules(source, allowedVersions) {
+  const keys = Object.keys(allowedVersions).sort()
+  if (keys.length === 0) return source
+
+  const newline = source.includes('\r\n') ? '\r\n' : '\n'
+  const lines = source.split(/\r?\n/)
+  const start = lines.findIndex(line =>
+    /^peerDependencyRules:\s*(?:#.*)?$/.test(line),
+  )
+
+  if (start === -1) {
+    const trimmed = source.endsWith(newline)
+      ? source.slice(0, -newline.length)
+      : source
+    return [
+      trimmed,
+      'peerDependencyRules:',
+      '  allowedVersions:',
+      ...keys.map(
+        key => `    ${yamlQuote(key)}: ${yamlQuote(allowedVersions[key])}`,
+      ),
+      '',
+    ].join(newline)
+  }
+
+  let end = start + 1
+  while (end < lines.length) {
+    const line = lines[end]
+    if (
+      line !== '' &&
+      !line.startsWith(' ') &&
+      !line.startsWith('\t') &&
+      !line.startsWith('#')
+    ) {
+      break
+    }
+    end += 1
+  }
+
+  const allowed = lines.findIndex(
+    (line, index) =>
+      index > start &&
+      index < end &&
+      /^ {2}allowedVersions:\s*(?:#.*)?$/.test(line),
+  )
+  if (allowed === -1) {
+    lines.splice(
+      start + 1,
+      0,
+      '  allowedVersions:',
+      ...keys.map(
+        key => `    ${yamlQuote(key)}: ${yamlQuote(allowedVersions[key])}`,
+      ),
+    )
+    return lines.join(newline)
+  }
+
+  let allowedEnd = allowed + 1
+  while (allowedEnd < end) {
+    const line = lines[allowedEnd]
+    if (
+      line !== '' &&
+      !line.startsWith('    ') &&
+      !line.startsWith('\t\t') &&
+      !line.startsWith('#')
+    ) {
+      break
+    }
+    allowedEnd += 1
+  }
+
+  let insertAt = allowed + 1
+  for (let index = allowed + 1; index < allowedEnd; index += 1) {
+    if (lines[index].trim() !== '') insertAt = index + 1
+  }
+
+  for (const key of keys) {
+    const pattern = new RegExp(`^\\s{4}${escapeRegex(yamlQuote(key))}\\s*:\\s*(.*)$`)
+    const existing = lines
+      .slice(allowed + 1, allowedEnd)
+      .map((line, offset) => ({ line, index: allowed + 1 + offset }))
+      .find(entry => pattern.test(entry.line))
+
+    if (existing) {
+      const match = existing.line.match(pattern)
+      const raw = (match?.[1] ?? '').trim()
+      const value = raw.replace(/^(['"])(.*)\1$/, '$2')
+      if (value !== allowedVersions[key]) {
+        throw new Error(
+          `pnpm-workspace.yaml already allows ${key} ${value} as a peer; candidate needs ${allowedVersions[key]}`,
+        )
+      }
+      continue
+    }
+
+    lines.splice(insertAt, 0, `    ${yamlQuote(key)}: ${yamlQuote(allowedVersions[key])}`)
+    insertAt += 1
+    allowedEnd += 1
+    end += 1
+  }
+
+  return lines.join(newline)
+}
+
 function packageVersionMap(packages) {
   return new Map(packages.map(entry => [entry.name, entry.version]))
 }
@@ -262,7 +377,14 @@ export function prepareInstall({
 
   const workspaceFile = join(root, 'pnpm-workspace.yaml')
   const workspace = readFileSync(workspaceFile, 'utf8')
-  writeFileSync(workspaceFile, mergeWorkspaceOverrides(workspace, overrides))
+  let candidateWorkspace = mergeWorkspaceOverrides(workspace, overrides)
+  const candidateCoreVersion = versions.get('@zeus-js/zeus')
+  if (unit === 'playground' && candidateCoreVersion) {
+    candidateWorkspace = mergeWorkspacePeerRules(candidateWorkspace, {
+      '@zeus-js/zeus': candidateCoreVersion,
+    })
+  }
+  writeFileSync(workspaceFile, candidateWorkspace)
 
   const appFile = join(root, UNIT_APP[unit])
   const appPackage = readJson(appFile)

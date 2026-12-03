@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 
 import { writeJsonAtomic } from './journal.mjs'
 import { observeBrowser } from './observation-browser.mjs'
-import { OBSERVATION_FILE, observationProgress, readObservationJournals, sampleProblems } from './observation-window.mjs'
+import { OBSERVATION_FILE, browserProblems, healthProblems, observationProgress, readObservationJournals } from './observation-window.mjs'
 import { readTopology } from './production-topology.mjs'
 import { acquireDeploymentLock } from './transaction.mjs'
 
@@ -40,6 +40,22 @@ db.close()
 `))
 }
 
+function measureEndpoints() {
+  const targets = {
+    playground: layout.products['native-lab'],
+    admin: layout.products.admin,
+    ai: layout.products['ai-workbench'],
+  }
+  return Object.fromEntries(Object.entries(targets).map(([unit, url]) => {
+    try {
+      const code = ssh(`curl --noproxy '*' -k -s -o /dev/null -w '%{http_code}' --max-time 15 '${url}'`)
+      return [unit, Number(code)]
+    } catch {
+      return [unit, null]
+    }
+  }))
+}
+
 async function collect(document, journals) {
   const measurementErrors = []
   async function measure(label, action, fallback) {
@@ -48,16 +64,18 @@ async function collect(document, journals) {
   }
   const containers = await measure('containers', measureContainers, [])
   const database = await measure('admin database', () => measureAdmin(journals.admin.updatedAt), {})
+  const endpoints = measureEndpoints()
+  const endpointErrors = Object.entries(endpoints).filter(([, status]) => status === null).map(([unit]) => unit)
   const browser = await measure('browser', () => observeBrowser(layout, topology.host.measuredOn), null)
-  const endpoints = Object.fromEntries(document.units.map(({ unit }) => [unit, browser?.[unit]?.http ?? null]))
-  const invalid = measurementErrors.length > 0
+  const invalid = measurementErrors.length > 0 || endpointErrors.length > 0
   const sample = {
     at: new Date().toISOString(), containers, endpoints, adminIntegrity: database.integrity ?? null,
     loginAudit: { since: journals.admin.updatedAt, successful: database.successfulLogins ?? null, denied: database.deniedLogins ?? null },
     browser, valid: !invalid, anomalies: [],
+    ...(endpointErrors.length ? { endpointErrors } : {}),
     ...(invalid ? { measurementErrors } : {}),
   }
-  if (!invalid) sample.anomalies = sampleProblems(sample, document.units)
+  sample.anomalies = [...healthProblems(sample, document.units), ...browserProblems(sample, document.units)]
   document.samples.push(sample)
   if (invalid) {
     document.measurementFailures = [...(document.measurementFailures ?? []), { at: sample.at, problems: measurementErrors }]
@@ -93,6 +111,8 @@ async function main() {
       const starts = before.units.map(unit => Date.parse(unit.committedAt))
       document.startedAt = new Date(Math.min(...starts)).toISOString()
       document.startedAtNote = 'Earliest COMMITTED journal timestamp. Each unit has its own committedAt and 48-hour window.'
+      document.expectedIntervalMs ??= 3_600_000
+      document.maximumAllowedGapMs ??= document.expectedIntervalMs * 3
       const sample = await collect(document, journals)
       const progress = observationProgress(document, Date.now(), journals)
       document.status = progress.complete ? 'COMPLETE' : 'IN_PROGRESS'

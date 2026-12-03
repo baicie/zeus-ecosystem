@@ -89,6 +89,19 @@ describe('isolating the tooling commit from later commits', () => {
     }
   })
 
+  test('an observation-only change does not invalidate the deployment engine', () => {
+    const root = repository()
+    try {
+      const recorded = git(root, 'rev-parse', 'HEAD')
+      commit(root, 'scripts/deployment/observation-window.mjs', 'export const interval = 1\n')
+      const verdict = deploymentToolingVerdict({ root, recorded })
+      assert.equal(verdict.state, 'EQUIVALENT')
+      assert.deepEqual(verdict.changed, [])
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
   test('a missing commit is UNKNOWN, not equivalent', () => {
     const root = repository()
     try {
@@ -247,6 +260,9 @@ describe('the observation window is per unit', () => {
     startedAt: '2026-12-02T08:04:36Z',
     units, anomalies: [], samples: [sample('2026-12-02T10:00:00Z'), sample(deadline)],
   }
+  const fullTimeline = () => Array.from({ length: 49 }, (_, index) =>
+    sample(new Date(Date.parse('2026-12-02T09:15:59.374Z') + index * 3_600_000).toISOString()),
+  )
   const progress = (document, evidence = journals) =>
     observationProgress(document, Date.parse('2026-12-05T00:00:00Z'), evidence)
 
@@ -259,10 +275,21 @@ describe('the observation window is per unit', () => {
   })
 
   test('actual samples on both sides of the boundary close an open observation', () => {
-    const result = progress({ ...observation, status: 'IN_PROGRESS' })
+    const result = progress({ ...observation, status: 'IN_PROGRESS', samples: fullTimeline() })
     assert.equal(result.complete, true)
     assert.equal(result.elapsedHours, 48)
     assert.equal(result.observedThrough, deadline)
+  })
+
+  test('coverage start can move the completion boundary beyond the journal deadline', () => {
+    const result = progress({
+      ...observation,
+      coverageStartAt: '2026-12-03T01:30:14.834Z',
+      samples: fullTimeline(),
+    })
+    assert.equal(result.complete, false)
+    assert.equal(result.earliestCompletion, '2026-12-05T01:30:14.834Z')
+    assert.equal(result.coverage.coverageStartAt, '2026-12-03T01:30:14.834Z')
   })
 
   test('a closed flag, wall clock or single late sample cannot certify a window', () => {
@@ -275,17 +302,26 @@ describe('the observation window is per unit', () => {
 
   test('a failed browser measurement is retained but does not count as production downtime', () => {
     const invalid = {
-      ...sample('2026-12-03T10:00:00Z'), endpoints: { playground: null, admin: null, ai: null },
+      ...fullTimeline()[2], endpoints: { playground: 200, admin: 200, ai: 200 },
       browser: null, valid: false, measurementErrors: ['browser: measurement unavailable'], anomalies: [],
     }
-    const mixed = progress({ ...observation, samples: [observation.samples[0], invalid, sample(deadline)] })
+    const mixedSamples = fullTimeline()
+    mixedSamples[2] = invalid
+    const mixed = progress({ ...observation, samples: mixedSamples })
     assert.equal(mixed.complete, true)
     assert.equal(mixed.observedThrough, deadline)
     const failedBoundary = {
-      ...sample(deadline), endpoints: { playground: null, admin: null, ai: null },
+      ...fullTimeline().at(-1), endpoints: { playground: 200, admin: 200, ai: 200 },
       browser: null, valid: false, measurementErrors: ['browser: measurement unavailable'], anomalies: [],
     }
-    assert.equal(progress({ ...observation, samples: [observation.samples[0], failedBoundary] }).complete, false)
+    assert.equal(progress({ ...observation, samples: [...fullTimeline().slice(0, -1), failedBoundary] }).complete, false)
+    const unavailable = {
+      ...fullTimeline()[2], endpoints: { playground: null, admin: null, ai: null },
+      browser: null, valid: false, measurementErrors: ['browser: measurement unavailable'], anomalies: [],
+    }
+    const unavailableTimeline = fullTimeline()
+    unavailableTimeline[2] = unavailable
+    assert.equal(progress({ ...observation, samples: unavailableTimeline }).complete, true)
   })
 
   test('the exact units and matching committed image journals are required', () => {
@@ -309,24 +345,25 @@ describe('the observation window is per unit', () => {
   })
 
   test('old samples may omit IDs, but a change between two measured IDs is drift', () => {
-    const legacy = { ...observation.samples[0], browser: undefined, loginAudit: undefined }
+    const timeline = fullTimeline()
+    const legacy = { ...timeline[0], browser: undefined, loginAudit: undefined }
     legacy.containers = legacy.containers.map(({ id, ...container }) => container)
-    const real = sample('2026-12-03T10:00:00Z')
     const unpinned = units.map(({ containerId, ...unit }) => unit)
-    const input = { ...observation, units: unpinned, samples: [legacy, real, sample(deadline)] }
+    const input = { ...observation, units: unpinned, samples: [legacy, ...timeline.slice(1)] }
     assert.equal(progress(input).complete, true)
     input.samples.at(-1).containers[0].id = 'f'.repeat(64)
     assert.equal(progress(input).complete, false)
   })
 
   test('legacy HTTP samples remain in the history and cannot certify missing browser measurements', () => {
-    const early = { ...observation.samples[0], browser: undefined }
-    const late = { ...sample(deadline), browser: undefined }
-    assert.equal(progress({ ...observation, samples: [early, late] }).complete, false)
-    assert.equal(progress({ ...observation, samples: [early, observation.samples[0], sample(deadline)] }).complete, false)
+    const timeline = fullTimeline()
+    const early = { ...timeline[0], browser: undefined }
+    const late = { ...timeline.at(-1), browser: undefined }
+    assert.equal(progress({ ...observation, samples: [early, ...timeline.slice(1, -1), late] }).complete, false)
+    assert.equal(progress({ ...observation, samples: timeline }).complete, true)
     const during = sample('2026-12-03T10:00:00Z')
-    assert.equal(progress({ ...observation, samples: [early, during, sample(deadline)] }).complete, true)
-    const missingAi = { ...sample(deadline), browser: { ...during.browser, ai: {} } }
-    assert.equal(progress({ ...observation, samples: [during, missingAi] }).complete, false)
+    assert.equal(progress({ ...observation, samples: [early, ...timeline.slice(1, -1), during, late] }).complete, false)
+    const missingAi = { ...timeline.at(-1), browser: { ...timeline.at(-1).browser, ai: {} } }
+    assert.equal(progress({ ...observation, samples: [...timeline.slice(0, -1), missingAi] }).complete, false)
   })
 })

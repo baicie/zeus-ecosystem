@@ -1013,7 +1013,7 @@ jobs:
 
           for unit in $(jq -r '.[]' <<< "$DEPLOY_UNITS"); do
             artifact="artifacts/demo-image-$unit/$unit.json"
-            if [ -z "$artifact" ]; then
+            if [ ! -f "$artifact" ]; then
               echo "::error::no build artifact for $unit"
               failed=1
               continue

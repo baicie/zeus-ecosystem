@@ -695,6 +695,12 @@ jobs:
         with:
           node-version: '24.16.0'
           package-manager-cache: false
+      - name: Print selected matrix
+        run: |
+          echo "mode=${{ needs.scope.outputs.mode }}"
+          echo "any=${{ needs.scope.outputs.any }}"
+          echo "units=${{ needs.scope.outputs.units }}"
+          echo "matrix=${{ needs.scope.outputs.matrix }}"
       - name: Merge manifests
         env:
           CORE_SHA: ${{ needs.snapshot.outputs.core }}

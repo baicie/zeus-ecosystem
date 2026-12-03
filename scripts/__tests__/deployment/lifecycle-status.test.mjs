@@ -134,6 +134,10 @@ function cleanMatrix() {
         foreignContainerEvents: [],
         foreignDataMutations: [],
         foreignServicesAvailable: true,
+        dockerEventCount: 6, targetVerified: true, sentinelUnchanged: true,
+        availability: { samples: 3, failures: 0, writes: unit === 'admin' ? null : 3 },
+        observationFiles: Object.fromEntries(['events.log', 'resources.json', 'availability.jsonl'].map(suffix =>
+          [`${unit}-${scenario}.${suffix}`, `sha256:${'a'.repeat(64)}`])),
       })
     }
   }

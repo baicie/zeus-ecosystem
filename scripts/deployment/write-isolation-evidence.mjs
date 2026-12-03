@@ -9,6 +9,7 @@
  * evidence: every field comes from the matrix or from the files it names.
  */
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
@@ -60,10 +61,11 @@ function main() {
     process.exitCode = 2
     return
   }
-  if (matrix.passed !== true) {
-    console.error('REFUSED: the matrix report did not pass')
-    process.exitCode = 2
-    return
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
+  const scopeHash = scopePolicyDigest(readFileSync(scopeFile).toString())
+  if (matrix.toolingCommit !== head || matrix.scopePolicySha256 !== scopeHash ||
+      !matrix.candidateImages || matrix.candidateId !== `sha256:${createHash('sha256').update(JSON.stringify(matrix.candidateImages)).digest('hex')}`) {
+    throw new Error('matrix tooling, scope or candidate images differ from the run identity')
   }
   if (matrix.cases?.length !== 18) {
     console.error(`REFUSED: the matrix report has ${matrix.cases?.length ?? 0} cases; the contract is 18`)
@@ -92,16 +94,30 @@ function main() {
     matrixReport: matrix,
     candidateId: matrix.candidateId,
     toolingCommit: matrix.toolingCommit,
-    scopePolicySha256: scopePolicyDigest(readFileSync(scopeFile).toString()),
+    scopePolicySha256: scopeHash,
     productionComposeMeasured,
     measuredAt: new Date().toISOString(),
   })
+  for (const row of matrix.cases) {
+    for (const suffix of ['events.log', 'availability.jsonl', 'resources.json']) {
+      const name = `${row.unit}-${row.scenario}.${suffix}`
+      const file = path.join(path.dirname(matrixFile), name)
+      if (!existsSync(file) || sha256OfFile(file) !== row.observationFiles?.[name]) {
+        report.problems.push(`missing or mismatched observation file ${name}`)
+      }
+    }
+  }
+  if (matrix.passed !== true || report.problems.length) {
+    report.passed = false
+    report.dimensions.DEPLOYMENT_ISOLATION = 'FAIL'
+    report.dimensions.PRODUCTION_TOPOLOGY_COMPATIBILITY = 'FAIL'
+  }
+  writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 })
   if (!report.passed) {
     console.error(`REFUSED: the report re-derives as FAILED: ${report.problems.join('; ')}`)
     process.exitCode = 1
     return
   }
-  writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 })
   console.log(`PASS ${path.relative(ROOT, outFile)}`)
   console.log(`  tooling:  ${report.toolingCommit}`)
   console.log(`  candidate:${report.candidateId}`)

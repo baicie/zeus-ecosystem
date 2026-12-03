@@ -53,6 +53,10 @@ function cleanCase(unit) {
       foreignContainerEvents: [],
       foreignDataMutations: [],
       foreignServicesAvailable: true,
+      dockerEventCount: 6, targetVerified: true, sentinelUnchanged: true,
+      availability: { samples: 3, failures: 0, writes: unit === 'admin' ? null : 3 },
+      observationFiles: Object.fromEntries(['events.log', 'resources.json', 'availability.jsonl'].map(suffix =>
+        [`${unit}-${scenario}.${suffix}`, `sha256:${'a'.repeat(64)}`])),
     }
   })
 }
@@ -82,6 +86,14 @@ describe('the ways a report can be useless while looking complete', () => {
     const result = deploymentIsolationPasses(report([]))
     assert.equal(result.passed, false)
     assert.ok(result.problems.some(problem => problem.includes('no cases')))
+  })
+
+  test('final HTTP health and empty mutation lists cannot replace observations taken during a transaction', () => {
+    for (const change of [{ availability: null }, { dockerEventCount: 0 }, { observationFiles: {} }, { sentinelUnchanged: false }, { targetVerified: false }]) {
+      const cases = UNITS.flatMap(cleanCase)
+      Object.assign(cases[0], change)
+      assert.equal(deploymentIsolationPasses(report(cases)).passed, false)
+    }
   })
 
   test('a unit missing entirely', () => {

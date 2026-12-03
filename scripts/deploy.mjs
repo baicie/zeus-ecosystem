@@ -78,6 +78,7 @@ import {
   readJournal,
   readPreviousState,
   sha256FileOrUndefined,
+  sha256Text,
   transactionDirectory,
 } from './deployment/journal.mjs'
 import {
@@ -127,7 +128,10 @@ import {
 import { candidateIdentity } from './release/release-candidate.mjs'
 import { productsForDeploymentUnit } from './release/product-release-identity.mjs'
 import { isUsableRollbackTarget } from './deployment/production-image-identity.mjs'
-import { adoptionRecord, readAdoption, writeAdoption } from './deployment/production-adoption.mjs'
+import {
+  adoptionProofProblem, adoptionRecord, committedAdoptionRecord, readAdoption, restoreCommittedAdoption,
+  runningMatchesReceipt, transactionProofFiles, writeAdoption,
+} from './deployment/production-adoption.mjs'
 import { adoptionState, mayDeploy } from './deployment/adoption-state.mjs'
 import { sourceVerdict } from './release/product-source.mjs'
 import { checkPlanUnit, readTopology, validateTopology } from './deployment/production-topology.mjs'
@@ -2483,7 +2487,8 @@ async function stageProduction(values) {
   }
 
   const planFile = resolve(values.plan)
-  const planSha = sha256OfFile(planFile)
+  const planBytes = readFileSync(planFile)
+  const planSha = sha256Text(planBytes)
   /*
    * `sha256:` is optional on the command line.
    *
@@ -2500,7 +2505,7 @@ async function stageProduction(values) {
         'it changed after approval',
     )
   }
-  const approvedPlan = readApprovedPlan(planFile)
+  const approvedPlan = readApprovedPlan(planFile, planBytes)
 
   const out = resolve(values.out ?? defaultOutput('production'))
   mkdirSync(out, { recursive: true })
@@ -2692,7 +2697,8 @@ async function stageProduction(values) {
     )
   }
   const evidenceFile = resolve(values.evidence)
-  const evidenceSha = sha256OfFile(evidenceFile)
+  const evidenceBytes = readFileSync(evidenceFile)
+  const evidenceSha = sha256Text(evidenceBytes)
   if (evidenceSha !== approvedPlan.releaseEvidenceSha256) {
     return fail(
       `the evidence file is ${evidenceSha}, the plan was approved against ` +
@@ -2701,7 +2707,7 @@ async function stageProduction(values) {
   }
   let bundle
   try {
-    bundle = JSON.parse(readFileSync(evidenceFile, 'utf8'))
+    bundle = JSON.parse(evidenceBytes)
   } catch (error) {
     return fail(`the evidence file is not JSON: ${error.message}`)
   }
@@ -2795,6 +2801,8 @@ async function stageProduction(values) {
    * the transaction should use.
    */
   let adoptionDecision
+  let supersedesRecordSha256
+  const configDigests = {}
   const prepareDeployment = productionUnit === 'full-stack'
     ? undefined
     : ({ deployId }) => {
@@ -2807,6 +2815,12 @@ async function stageProduction(values) {
         )
         const adoption = readAdoption({ root, unit: productionUnit })
         const journals = listJournals(stateDirectory).filter(journal => journal.deploymentUnit === productionUnit)
+        const latest = journals.find(entry => entry.phase === 'COMMITTED')
+        if (latest?.adoption && latest.planSha256 === planSha) {
+          // A retry can only materialize the receipt that this exact plan already committed.
+          restoreCommittedAdoption({ root, unit: productionUnit, journal: latest, containers, current: adoption })
+          return { alreadyCommitted: latest.deployId }
+        }
         const state = adoptionState({
           unit: productionUnit,
           adoption,
@@ -2820,7 +2834,20 @@ async function stageProduction(values) {
             `the ${productionUnit} unit is ${state.state}; refusing to deploy against it: ${state.why}`,
           )
         }
+        if (state.state === 'ADOPTED') {
+          const journal = journals.find(entry => entry.phase === 'COMMITTED')
+          const problem = adoptionProofProblem({ unit: productionUnit, record: adoption, journal, ...transactionProofFiles(journal) })
+          if (problem) throw new Error(`${productionUnit}: ${problem}`)
+          if (!runningMatchesReceipt(adoption, containers)) {
+            throw new Error(`${productionUnit}: current containers differ from the committed observation`)
+          }
+        }
         adoptionDecision = state
+        if (adoption) supersedesRecordSha256 = sha256Text(JSON.stringify(adoption))
+        for (const product of plannedProducts) {
+          configDigests[product] = publishedConfigDigest(images[product].image, images[product].platform)
+          if (!configDigests[product]) throw new Error(`${product}: cannot verify the registry config before deployment`)
+        }
 
         /*
          * A legacy project's compose file is not the template this repository
@@ -2871,8 +2898,8 @@ async function stageProduction(values) {
     images,
   })
 
-  const report = await runDeploymentTransaction(
-    productionTransactionOptions({
+  const report = await runDeploymentTransaction({
+    ...productionTransactionOptions({
       values,
       out,
       pair,
@@ -2886,122 +2913,51 @@ async function stageProduction(values) {
       prepareDeployment,
       provenanceFile,
     }),
-  )
+    releaseEvidence: { bytes: evidenceBytes, sha256: evidenceSha },
+    planSha256: planSha,
+    captureAdoption: productionUnit === 'full-stack' ? undefined : captureAdoption,
+    onCommitted: productionUnit === 'full-stack' ? undefined : ({ deployId }) => {
+      const file = join(transactionDirectory(stateDirectory, deployId), 'journal.json')
+      const journal = { ...readJournal(stateDirectory, deployId), file }
+      writeAdoption({ root, record: committedAdoptionRecord(journal) })
+      console.log(`  adopted:    ${productionUnit} (${deployId})`)
+    },
+  })
 
   write(join(out, 'transaction.json'), report)
   console.log(`${report.status} ${out}`)
-
-  /*
-   * ## The adoption is written by the thing that touched production
-   *
-   * `production-authorization` reads `temp/deploy/production/<unit>/adopted.json`
-   * — the digests that are actually running, written by the run that put them
-   * there. The module existed from the start and nothing called it, so the one
-   * dimension that gates a release had no writer: a unit could be adopted and
-   * the reader would still report it as untouched.
-   *
-   * Only a committed unit transaction writes it. A rollback means the unit runs
-   * what it ran before, which is a different history and is not an adoption.
-   */
-  if (productionUnit !== 'full-stack' && report.status === 'PASS') {
-    /*
-     * The adoption is a measurement of what is running, not a copy of the plan.
-     *
-     * It used to take the planned digests. Those can be right while the record
-     * is still unexplainable: all three production records from 2026-12-02 carry
-     * the plan's candidate while their journals carry the transaction's. So the
-     * record now reads the containers again, binds the per-transaction
-     * acceptance copy and the COMMITTED journal, and records the config digest
-     * behind each manifest.
-     */
-    const containers = inspectProductionContainers({ unit: topology.units[productionUnit], products: plannedProducts })
-    const running = Object.fromEntries(
-      containers
-        .filter(container => container.present !== false && typeof container.configDigest === 'string')
-        .map(container => [container.serviceId, container.configDigest]),
-    )
-    const configDigests = Object.fromEntries(
-      plannedProducts
-        .map(product => [
-          product,
-          publishedConfigDigest(images[product]?.image, images[product]?.platform),
-        ])
-        .filter(([, digest]) => typeof digest === 'string'),
-    )
-    const journal = readJournal(stateDirectory, report.deployId)
-    const acceptanceFile = report.acceptance?.transactionFile
-    const acceptance =
-      typeof acceptanceFile === 'string' && existsSync(acceptanceFile)
-        ? { decision: report.acceptance.decision, sha256: sha256OfFile(acceptanceFile) }
-        : undefined
-    const composeProject = containers.find(container => typeof container.composeProject === 'string')?.composeProject
-
-    const missing = []
-    if (Object.keys(running).length !== plannedProducts.length) missing.push('running container digests')
-    if (Object.keys(configDigests).length !== plannedProducts.length) missing.push('registry config digests')
-    if (journal?.phase !== 'COMMITTED') missing.push('COMMITTED journal')
-    if (!acceptance) missing.push('per-transaction acceptance record')
-    if (!composeProject) missing.push('running compose project')
-
-    if (missing.length > 0) {
-      console.error(`  adoption:   not recorded — could not read ${missing.join(', ')}`)
-      process.exitCode = 1
-    }
-    else {
-      const built = adoptionRecord({
-        unit: productionUnit,
-        composeProject,
-        products: running,
-        configDigests,
-        journal: {
-          deployId: report.deployId,
-          phase: journal.phase,
-          sha256: sha256OfFile(join(transactionDirectory(stateDirectory, report.deployId), 'journal.json')),
-        },
-        acceptance,
-        observed: {
-          at: new Date().toISOString(),
-          containers: containers.map(container => ({
-            serviceId: container.serviceId,
-            containerId: container.containerId,
-            containerName: container.containerName,
-            imageId: container.configDigest,
-            composeProject: container.composeProject,
-            startedAt: container.startedAt,
-          })),
-        },
-        /*
-         * The candidate the transaction ran, not the plan's.
-         *
-         * The journal derives its candidate from what the run resolved; the plan
-         * carries `candidateIdentity`'s, and the two are different numbers. The
-         * adoption names what production is running, so it must agree with the
-         * journal it came from — otherwise no reader can match the record to the
-         * transaction that produced it.
-         */
-        candidateId: report.candidateId ?? approvedPlan.candidateId,
-        evidenceSha256: sha256OfFile(evidenceFile),
-        ecosystemCommit: approvedPlan.ecosystemCommit,
-        mode: adoptionDecision?.state === 'ADOPTED' ? 'continuous-deployment' : 'legacy-adoption',
-      })
-      if (built.ok) {
-        writeAdoption({ root, record: built.record })
-        console.log(`  adopted:    ${productionUnit} at ${Object.values(running).join(', ')}`)
-      }
-      else {
-        /*
-         * A record that cannot be built is reported, not skipped: a deployment
-         * that did not write its adoption leaves the next release reading this
-         * unit as untouched.
-         */
-        console.error(`  adoption:   not recorded — ${built.problems.join('; ')}`)
-        process.exitCode = 1
-      }
-    }
-  }
-
   if (report.status !== 'PASS' && report.status !== 'ALREADY_DEPLOYED') process.exitCode = 1
   return report
+
+  // Freeze the accepted runtime in the same journal transition that commits it.
+  function captureAdoption({ deployId, candidateId, acceptance }) {
+    const unit = topology.units[productionUnit]
+    const containers = inspectProductionContainers({ unit, products: plannedProducts })
+    const products = {}
+    for (const container of containers) {
+      const product = container.serviceId
+      const manifest = images[product]?.imageDigest
+      if (!manifest || !container.wasRunning || container.health !== 'healthy' ||
+          container.composeProject !== unit.composeProject ||
+          ![manifest, configDigests[product]].includes(container.configDigest)) {
+        throw new Error(`${product}: cannot bind the accepted running container to its approved image and project`)
+      }
+      products[product] = manifest
+    }
+    const built = adoptionRecord({
+      unit: productionUnit, products, configDigests, candidateId, composeProject: unit.composeProject,
+      evidenceSha256: evidenceSha, ecosystemCommit: approvedPlan.ecosystemCommit,
+      mode: adoptionDecision.state === 'ADOPTED' ? 'continuous-deployment' : 'legacy-adoption',
+      acceptance: { decision: acceptance.decision, sha256: sha256OfFile(acceptance.transactionFile) },
+      observed: {
+        at: new Date().toISOString(),
+        containers: containers.map(({ serviceId, containerId, containerName, configDigest, composeProject, startedAt }) =>
+          ({ serviceId, containerId, containerName, imageId: configDigest, composeProject, startedAt })),
+      },
+    })
+    if (!built.ok) throw new Error(`${deployId}: ${built.problems.join('; ')}`)
+    return supersedesRecordSha256 ? { ...built.record, supersedesRecordSha256 } : built.record
+  }
 }
 
 /**
@@ -3025,7 +2981,7 @@ function publishedConfigDigest(reference, platform) {
     const entry = entries.find(candidate => {
       const value = candidate?.Descriptor?.platform ?? candidate?.platform
       return value && `${value.os}/${value.architecture}` === platform
-    }) ?? (entries.length === 1 ? entries[0] : undefined)
+    }) ?? (entries.length === 1 && !(entries[0]?.Descriptor?.platform ?? entries[0]?.platform) ? entries[0] : undefined)
     const digest =
       entry?.OCIManifest?.config?.digest ??
       entry?.SchemaV2Manifest?.config?.digest

@@ -161,6 +161,18 @@ export function sha256FileOrUndefined(file) {
  */
 export function createJournal(options) {
   const now = new Date().toISOString()
+  const directory = transactionDirectory(options.stateDir, options.deployId)
+  const evidence = options.releaseEvidence
+  if (evidence) {
+    if (sha256Text(evidence.bytes) !== evidence.sha256) {
+      throw new Error('release evidence differs from the approved digest')
+    }
+    // Keep the approved byte representation, including whitespace. The shared input may be replaced.
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 })
+    fs.writeFileSync(path.join(directory, 'release-evidence.json'), evidence.bytes, {
+      flag: 'wx', mode: 0o600, flush: true,
+    })
+  }
   const journal = {
     schema: JOURNAL_SCHEMA,
     deployId: options.deployId,
@@ -169,6 +181,7 @@ export function createJournal(options) {
     sourceCommit: options.coreCommit,
     uiCommit: options.uiCommit,
     candidateId: options.candidateId,
+    ...(evidence ? { releaseEvidenceSha256: evidence.sha256 } : {}),
     planSha256: options.planSha256,
     layoutSha256: options.layoutSha256,
     composeSha256: options.composeSha256,

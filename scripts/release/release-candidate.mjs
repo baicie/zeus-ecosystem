@@ -46,6 +46,8 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 
 import { withGateIdentity } from './gate-identity.mjs'
+import { unitAdoptionProof } from '../deployment/production-adoption.mjs'
+import { ADOPTION_ORDER } from '../deployment/production-topology.mjs'
 import { candidateIdentity } from './candidate-identity.mjs'
 import { sourceVerdict } from './product-source.mjs'
 
@@ -1748,57 +1750,20 @@ export function buildCandidate(root, options = {}) {
  * itself.
  */
 function readProductionReadiness(root, identity) {
-  const directory = join(root, 'temp', 'deploy', 'production')
-  const units = ['playground', 'admin', 'ai']
-
-  const adopted = []
-  const missing = []
-
-  for (const unit of units) {
-    const record = readJson(join(directory, unit, 'adopted.json'))
-    if (!record || record.schema !== 'zeus.ecosystem.production-adoption/v1') {
-      missing.push(unit)
-      continue
-    }
-    /*
-     * The record names the images it deployed. A unit adopted at other images
-     * is not this candidate's, which is a different fact from "not adopted" and
-     * needs a different action — redeploy that unit, rather than obtain access.
-     */
-    const deployed = record.products ?? {}
-    const current = Object.entries(deployed).every(([product, digest]) => identity.images?.[product] === digest)
-    adopted.push({ unit, current, record })
+  const receipts = ADOPTION_ORDER.map(unit => unitAdoptionProof(root, unit))
+  if (receipts.every(({ problem }) => problem === 'missing adoption record')) {
+    return { verdict: 'BLOCKED', detail: 'no production unit has a recorded adoption' }
   }
-
-  if (adopted.length === 0) {
-    return {
-      verdict: 'BLOCKED',
-      detail:
-        'no production unit has been adopted; there is no record that this repository can deploy to production',
+  const issues = []
+  for (const { unit, record, problem } of receipts) {
+    if (problem) issues.push(`${unit}: ${problem}`)
+    else if (Object.entries(record.products).some(([product, digest]) => identity.images?.[product] !== digest)) {
+      issues.push(`${unit}: running other images`)
     }
   }
-
-  if (missing.length > 0) {
-    return {
-      verdict: 'INCOMPLETE',
-      detail: `adopted: ${adopted.map(entry => entry.unit).join(', ')}; not yet adopted: ${missing.join(', ')}`,
-    }
-  }
-
-  const stale = adopted.filter(entry => !entry.current)
-  if (stale.length > 0) {
-    return {
-      verdict: 'INCOMPLETE',
-      detail: `adopted at other images: ${stale.map(entry => entry.unit).join(', ')}; this candidate is not deployed`,
-    }
-  }
-
-  return {
-    verdict: 'PASS',
-    detail: `all three units are running this candidate: ${adopted
-      .map(entry => `${entry.unit} at ${String(entry.record.adoptedAt ?? '').slice(0, 19)}`)
-      .join(', ')}`,
-  }
+  return issues.length
+    ? { verdict: 'INCOMPLETE', detail: issues.join('; ') }
+    : { verdict: 'PASS', detail: 'all three verified unit receipts match the candidate images' }
 }
 
 /**

@@ -89,6 +89,7 @@ export function adoptionState({ unit, adoption, journals = [], running, why }) {
    * readable rather than becoming silently invalid.
    */
   const latestCommitted = committed[0]
+  if (!latestCommitted) return { state: 'UNKNOWN', why: 'the adoption has no COMMITTED journal', unit }
   if (
     typeof adoption.candidateId === 'string' &&
     typeof latestCommitted?.candidateId === 'string' &&
@@ -117,7 +118,9 @@ export function adoptionState({ unit, adoption, journals = [], running, why }) {
      * comparison is the deployment's own — `assertPlanIsCurrent` accepts the
      * config or the manifest digest for exactly this reason.
      */
-    if (actual !== recorded) drifted.push(`${product}: adopted ${String(recorded).slice(7, 19)}, running ${String(actual).slice(7, 19)}`)
+    if (actual !== recorded && actual !== adoption.configDigests?.[product]) {
+      drifted.push(`${product}: adopted ${String(recorded).slice(7, 19)}, running ${String(actual).slice(7, 19)}`)
+    }
   }
   for (const product of Object.keys(running)) {
     if (!(product in products)) drifted.push(`${product}: running and not in the adoption`)

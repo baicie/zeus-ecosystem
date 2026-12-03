@@ -150,7 +150,7 @@ jobs:
                 ;;
               ai)
                 pnpm --filter @zeus-ecosystem/ai-workbench check
-                pnpm --filter @zeus-ecosystem/ai-workbench exec vitest run src
+                pnpm --filter @zeus-ecosystem/ai-workbench test
                 ;;
               *)
                 echo "::error::unknown unit $unit"

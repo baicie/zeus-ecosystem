@@ -103,6 +103,7 @@ export function PlaygroundShell() {
 
 function TopBar() {
   // The shared demo build keeps its environment label visible in the header.
+  // The label is part of the demo identity, not a product rename.
   return (
     <header class="pg-toolbar">
       <div class="pg-brand">

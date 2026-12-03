@@ -1,6 +1,6 @@
 {
   "schema": "zeus.ecosystem.cross-repository-demo-implementation/v1",
-  "generatedAt": "2026-12-03T15:45:00Z",
+  "generatedAt": "2026-12-03T16:26:00Z",
   "status": "IMPLEMENTED_LIVE_CANDIDATE_DEPLOYED",
   "configured": {
     "githubApp": {
@@ -189,11 +189,18 @@
       "candidateInitializationScope": "all three units selected because the legacy deployment-info has no Core/UI source identities",
       "installationTokenWorkflowRead": true,
       "note": "Read-only checks against the live public endpoints and GitHub API. No deployment was triggered."
+    },
+    "ecosystemFullCheckAfterChanges": {
+      "command": "pnpm check",
+      "node": "v22.23.3",
+      "tests": 743,
+      "passed": 743,
+      "failed": 0
     }
   },
   "pendingLiveAcceptance": [
     "Semantic range propagation: a real Core runtime/compiler change, a real UI Admin/AI package change, and an ecosystem app-only change.",
-    "Full fault rehearsal through the automatic entry: duplicate events, missed notification followed by the sweep, docs-only push while another unit is pending, and an old run finishing after a newer candidate.",
+    "Remaining fault rehearsal through the automatic entry: a missed notification followed by the sweep, a docs-only push while another unit is pending, and an old run finishing after a newer candidate.",
     "A live health-failure rollback; the isolated rollback simulation already passes and is recorded above."
   ],
   "implementationCommits": {
@@ -281,6 +288,32 @@
       "allBuildInfoSourceModeCandidate": true,
       "allContainersHealthy": true,
       "playgroundUiCommitNull": true
+    }
+  },
+  "deliveryControlVerification": {
+    "docsOnlyPush": {
+      "runId": 47144623466,
+      "conclusion": "success",
+      "units": [],
+      "note": "A docs/acceptance-only commit selected no unit; every candidate build and deploy job was skipped."
+    },
+    "duplicateDispatch": {
+      "runIds": [
+        47145016459,
+        47145036718
+      ],
+      "conclusion": "success",
+      "units": [],
+      "note": "Two consecutive units=auto dispatches both found no change; neither built or restarted a container."
+    },
+    "staleCandidate": {
+      "runId": 47113173316,
+      "deployUnits": [],
+      "note": "The post-build source recheck observed a newer workflow definition and skipped all host commits."
+    },
+    "scheduledSweepObservation": {
+      "observed": false,
+      "note": "No schedule event had appeared by 16:25Z; GitHub may delay scheduled events. The same units=auto entry was exercised by manual dispatch."
     }
   }
 }

@@ -26,6 +26,7 @@ ENV ZEUS_APP_COMMIT=${ZEUS_APP_COMMIT}
 
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json .npmrc ./
 COPY apps/admin/package.json apps/admin/package.json
+COPY .demo-candidates ./.demo-candidates
 
 RUN pnpm install --frozen-lockfile --filter @zeus-ecosystem/admin...
 
@@ -58,9 +59,13 @@ RUN cd apps/admin \
 FROM node:24.18.0-bookworm-slim AS runtime
 
 ARG ZEUS_APP_COMMIT
+ARG ZEUS_DEMO_CANDIDATE_ID
+ARG ZEUS_DEMO_SOURCE=published
 LABEL org.opencontainers.image.revision="$ZEUS_APP_COMMIT" \
   org.opencontainers.image.source="https://github.com/baicie/zeus-ecosystem" \
-  org.opencontainers.image.title="zeus-admin"
+  org.opencontainers.image.title="zeus-admin" \
+  io.zeus.demo.candidate="$ZEUS_DEMO_CANDIDATE_ID" \
+  io.zeus.demo.source="$ZEUS_DEMO_SOURCE"
 
 WORKDIR /app
 ENV NODE_ENV=production

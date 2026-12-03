@@ -1,0 +1,202 @@
+{
+  "schema": "zeus.ecosystem.cross-repository-demo-implementation/v1",
+  "generatedAt": "2026-12-03T12:56:33Z",
+  "status": "IMPLEMENTED_PENDING_LIVE",
+  "configured": {
+    "githubApp": {
+      "slug": "zeus-demo-dispatcher",
+      "appId": 6041190,
+      "installationId": 188617350,
+      "permissions": {
+        "actions": "write",
+        "metadata": "read"
+      },
+      "repositories": [
+        "baicie/zeus-ecosystem"
+      ],
+      "coreUiAppIdVariable": "ZEUS_DEMO_DISPATCH_APP_ID",
+      "coreUiPrivateKeySecret": "ZEUS_DEMO_DISPATCH_APP_PRIVATE_KEY",
+      "installationTokenVerified": true
+    },
+    "sourceMode": "candidate"
+  },
+  "sourceBaselines": {
+    "core": "836171b8cd1e11d6c418353d25fbe1ba1a3761ed",
+    "ui": "b84eca3eadf53f7272b13004988e7307256a9e02",
+    "ecosystem": "1874c4a991d1de7554543ce7a88f0868c27b2049"
+  },
+  "implemented": {
+    "coreCandidate": {
+      "script": "scripts/check/prepare-demo-candidates.ts",
+      "profile": "fixed group minus non-Linux-x64 native packages, plus vite-plugin, compiler-wasm and devtools-consumer",
+      "manifest": "zeus.demo-core-candidate/v1"
+    },
+    "uiCandidate": {
+      "script": "scripts/commands/prepare-demo-candidates.ts",
+      "profile": "selected Admin/AI consumer dependency closure",
+      "installRoot": "root build toolchain plus the selected closure; docs/lint/release-only devDependencies are pruned",
+      "manifest": "zeus.demo-ui-candidate/v1"
+    },
+    "ecosystem": {
+      "workflow": ".github/workflows/demo-deploy.yml",
+      "snapshot": "three fixed main branches resolved by the receiver",
+      "baseline": "public deployment-info, host state and running container digest",
+      "scope": "last successful ecosystem/Core/UI snapshot to current mains",
+      "install": "temporary pnpm overrides, regenerated lockfile, used-package source verification",
+      "identity": "candidateId over source, manifest, lockfile, Dockerfile, build arguments and base image digests",
+      "host": "expected candidate/digest, lastSuccessful/lastAttempt, idempotent success, rollback preservation",
+      "recheck": "post-build source staleness before host commit",
+      "cache": "candidate artefacts by full SHA, Rust and pnpm stores, BuildKit GHA layers",
+      "notifications": "Core/UI main workflows plus non-hourly ecosystem sweep"
+    }
+  },
+  "verification": {
+    "toolchain": {
+      "node": "v24.16.0",
+      "pnpm": "10.33.4"
+    },
+    "ecosystemFullCheck": {
+      "command": "pnpm check",
+      "tests": 740,
+      "passed": 740,
+      "failed": 0
+    },
+    "coreTargetedTests": {
+      "command": "pnpm exec vitest --run scripts/check/__tests__/prepare-demo-candidates.spec.ts scripts/release/__tests__/create-zeus-candidate.spec.ts",
+      "tests": 22,
+      "passed": 22
+    },
+    "uiTargetedTests": {
+      "command": "pnpm exec vitest --run scripts/commands/__tests__/prepare-demo-candidates.spec.ts",
+      "tests": 15,
+      "passed": 15
+    },
+    "workflowLint": {
+      "command": "actionlint .github/workflows/demo-deploy.yml",
+      "passed": true
+    },
+    "localCandidateInstall": {
+      "unit": "admin",
+      "uiCandidateBuild": {
+        "packages": 27,
+        "consumers": 1,
+        "builtAndPacked": true,
+        "node": "v24.16.0"
+      },
+      "uiCandidateBuildAllConsumers": {
+        "packages": 31,
+        "consumers": 2,
+        "builtAndPacked": true,
+        "node": "v24.16.0"
+      },
+      "candidatePackages": 50,
+      "corePackages": 23,
+      "uiPackages": 27,
+      "verifiedUsedPackages": 46,
+      "lockfileSha256": "fba93d6ca994897ce1bb938767d81a5ee0e2aafb5ba0877b98eed08adab45c9f",
+      "candidateId": "sha256:8006cdc78d7f9df976aef08d6a6c697d23b80995465791485a228f66ebded86d",
+      "allUsedManagedPackagesResolvedFromDemoCandidates": true,
+      "singleRuntimePath": true,
+      "frozenInstall": true,
+      "adminTypecheck": true,
+      "adminViteProductionBuild": true,
+      "adminBuildNode": "v24.16.0",
+      "adminBuildInfo": {
+        "schema": "zeus.build-info/v1",
+        "sourceMode": "candidate",
+        "candidateId": "sha256:8006cdc78d7f9df976aef08d6a6c697d23b80995465791485a228f66ebded86d",
+        "artifactDigest": "sha256:058d127e352692f3aeef11e5f863039b9bb3ab5cddd5551df87852996c24fd54",
+        "fileCount": 68
+      },
+      "adminDockerImage": {
+        "platform": "linux/amd64",
+        "localTag": "zeus-demo-candidate-admin:demo-8006cdc78d7f9df976aef08d6a6c697d23b80995465791485a228f66ebded86d",
+        "buildSucceeded": true,
+        "containerHealth": "healthy",
+        "servedBuildInfoCandidateId": "sha256:8006cdc78d7f9df976aef08d6a6c697d23b80995465791485a228f66ebded86d",
+        "note": "Built locally with Docker Desktop on linux/amd64 and run once for /api/health and /build-info.json verification. The local Core fixture did not contain a source-built linux native package, so the Bookworm Vite build resolved the same-version published linux package; CI uses the candidate native tarball."
+      },
+      "playgroundCandidate": {
+        "candidatePackages": 25,
+        "verifiedUsedPackages": 18,
+        "lockfileSha256": "4060aecfa4ba19df3e58aa72395f4718738c8e6f670b3fc59f751b88b6e60d3b",
+        "candidateId": "sha256:8f589887d6268ef1ed7372ccdd7f88d7f493d8d9d354ba5f01854b59df537ed9",
+        "wasmEngineContract": {
+          "verdict": "PASS",
+          "capabilities": 15,
+          "failed": 0
+        },
+        "dockerImage": {
+          "platform": "linux/amd64",
+          "health": "healthy",
+          "uiIdentity": null,
+          "artifactDigest": "sha256:df456c8f88c5c35c5188ab8b9f4bc87726082cccb269294718e24cbc8e7e32bf",
+          "wasmAsset": "assets/zeus-compiler-C99dSJ1y.wasm",
+          "sandboxCsp": "sandbox allow-scripts; frame-ancestors https://playground.moonbyte.top:8443"
+        }
+      },
+      "aiCandidate": {
+        "candidatePackages": 54,
+        "verifiedUsedPackages": 12,
+        "lockfileSha256": "3aa5e35d5123bb79986a57cf735ad469091d332f07f495361138a6ff142f3dc7",
+        "candidateId": "sha256:e97b7f8884107a64326fed211981e8aaff7a767004cafd87ba898595e3ae544d",
+        "applicationTests": {
+          "files": 3,
+          "tests": 16,
+          "passed": true
+        },
+        "dockerImage": {
+          "platform": "linux/amd64",
+          "health": "healthy",
+          "artifactDigest": "sha256:a2bba981a0d3f043ffac65f4985cb8b7d46aecef2903e2b36aed99e1ac347187",
+          "connectSrc": "connect-src 'self'"
+        }
+      },
+      "rollbackSimulation": {
+        "status": "PASS",
+        "checks": 9,
+        "baselineDigest": "sha256:33126ab52afcadf706d283afafd068a5540a407ce2d63a043571cad7d61c661c",
+        "failedCandidateDigest": "sha256:660500d95ceccf3beb3d84db29db28e2eee17192f41279e46583c8367bff305b",
+        "finalStatus": "rolled_back",
+        "finalRevisionRestored": true,
+        "finalBuildInfoRestored": true,
+        "failedCommitRecorded": true,
+        "failureLogBytes": 27657,
+        "note": "Ran the repository rollback simulation in an isolated local registry/project on linux/amd64. The healthy baseline deployed, the bad candidate failed, and the previous digest was restored and verified."
+      },
+      "buildInfoCandidateContractSmoke": true,
+      "candidateIdentitySmoke": true,
+      "note": "The UI closure was built and packed from the current UI checkout; Core tarballs were assembled from installed published packages plus the fixed-group packages required by the UI workspace, with a darwin native package injected only so macOS can execute the same candidate workflow. Hash-verified native platform tarballs are extracted before pnpm installs them through directory overrides, avoiding pnpm's broken optional file: link. Admin was then typechecked and built with Vite against those candidates. CI uses the linux-x64 native package and Bookworm image. This is not evidence of a real Core/UI main snapshot or a live deployment."
+    },
+    "liveReadOnly": {
+      "publicBaselines": {
+        "playground": {
+          "status": "KNOWN",
+          "appCommit": "80455f88bfa87de20e04f0aa58fdd44fb67919e9",
+          "imageDigest": "sha256:565d1960c5d79b84bc86928e000db91b858b6c3dd9710dc20886f5da47321ff9"
+        },
+        "admin": {
+          "status": "KNOWN",
+          "appCommit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+          "imageDigest": "sha256:ddfce534970a8d7b108092976e34d40bc6e67f8493112352f28c89910a8425dc"
+        },
+        "ai": {
+          "status": "KNOWN",
+          "appCommit": "32626c1d727924d8d653d7f34e59f18a21c6b99c",
+          "imageDigest": "sha256:c6269ea1ed459987480581755cba061140d95d6ba687ce73c8ca4be9c8ce299c"
+        }
+      },
+      "candidateInitializationScope": "all three units selected because the legacy deployment-info has no Core/UI source identities",
+      "installationTokenWorkflowRead": true,
+      "note": "Read-only checks against the live public endpoints and GitHub API. No deployment was triggered."
+    }
+  },
+  "pendingLiveAcceptance": [
+    "Commit and push the implementation to the three main branches.",
+    "Run the first candidate deployment with units=all and initialize each host baseline.",
+    "Trigger one real Core main update consumed by a deployed runtime or compiler path.",
+    "Trigger one real UI main update consumed by Admin or AI and verify Playground keeps ui=null.",
+    "Trigger one real ecosystem app-only update and verify only that container restarts.",
+    "Rehearse duplicate events, a missed notification, a docs-only push during a pending run, and an old run finishing after a newer candidate."
+  ]
+}

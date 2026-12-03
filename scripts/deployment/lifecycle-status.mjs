@@ -60,6 +60,24 @@ export const DEPLOYMENT_TOOLING_PATHS = Object.freeze([
   'pnpm-lock.yaml',
 ])
 
+/**
+ * Evidence readers and observation probes do not execute a deployment.
+ *
+ * They read the deployment engine's output, so changing them must not
+ * invalidate the isolation matrix that measured the engine. Tests are in the
+ * same category: they assert behavior but are not part of the shipped
+ * transaction.
+ */
+export const DEPLOYMENT_TOOLING_EXCLUSIONS = Object.freeze([
+  'scripts/__tests__/',
+  'scripts/deployment/lifecycle-status.mjs',
+  'scripts/deployment/observe.mjs',
+  'scripts/deployment/observation-browser.mjs',
+  'scripts/deployment/observation-window.mjs',
+  'scripts/deployment/historical-adoption-assessment.mjs',
+  'scripts/deployment/production-baseline.mjs',
+])
+
 export function deploymentToolingVerdict({ root = ROOT, recorded, headCommit }) {
   if (typeof recorded !== 'string' || !/^[0-9a-f]{40}$/.test(recorded)) {
     return { state: 'UNSTAMPED', changed: [], why: 'the report names no tooling commit' }
@@ -93,6 +111,8 @@ export function deploymentToolingVerdict({ root = ROOT, recorded, headCommit }) 
     )
       .split('\n')
       .filter(Boolean)
+      .filter(file => !DEPLOYMENT_TOOLING_EXCLUSIONS.some(prefix =>
+        file === prefix || file.startsWith(prefix)))
   } catch (error) {
     return {
       state: 'UNKNOWN',

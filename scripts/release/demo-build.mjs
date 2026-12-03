@@ -34,11 +34,12 @@ const UNIT_PRODUCT = {
 }
 
 function docker(args, options = {}) {
-  return execFileSync('docker', args, {
+  const output = execFileSync('docker', args, {
     encoding: 'utf8',
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     ...options,
-  }).trim()
+  })
+  return typeof output === 'string' ? output.trim() : ''
 }
 
 export function registryRepository(product, environment = process.env) {

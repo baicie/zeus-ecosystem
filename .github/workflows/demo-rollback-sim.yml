@@ -1,0 +1,39 @@
+# Isolated rollback proof for the demo deployment path.
+#
+# This runs on a GitHub-hosted runner, not the demo host. It starts its own
+# registry, compose project, container, port and state directory, and never
+# reads a production secret or names a production container.
+name: Demo rollback simulation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: demo-rollback-sim-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    name: Health failure / rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Run the isolated rollback
+        run: node scripts/deployment/demo-rollback-sim.mjs
+      - name: Preserve the report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demo-rollback-simulation
+          path: temp/demo-rollback/report.json
+          if-no-files-found: error

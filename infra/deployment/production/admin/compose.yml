@@ -65,6 +65,11 @@ services:
       - /tmp
     volumes:
       - ${ZEUS_ADMIN_DATA_DIR:-/home/ubuntu/zeus-admin/data}:/data
+      # R27: a browser-readable deployment identity. Admin serves it from its
+      # static root, so `/deploy/deployment-info.json` reports the commit,
+      # build time, deployment time and image digest the running process came
+      # from without turning the version claim into an API with auth.
+      - ${ZEUS_ADMIN_DEPLOY_INFO_DIR:-/home/ubuntu/.zeus/deploy-state/demo/admin/public}:/app/dist/deploy:ro
     security_opt:
       - no-new-privileges:true
     mem_limit: 384m

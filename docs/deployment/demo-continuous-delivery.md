@@ -1,0 +1,163 @@
+# Demo 持续交付（R27）
+
+## 1. 当前部署等级
+
+Zeus 当前是 Demo，不是商业化生产系统。部署等级固定为：
+
+| 等级 | 目标 | 当前是否采用 |
+| --- | --- | --- |
+| `DEMO` | 提交后自动构建、发布、部署，开发者尽快在浏览器看到最新代码 | **是** |
+| `BETA` | 更严格的兼容性、回滚与观察要求 | 否，延期 |
+| `PRODUCTION` | 灾难恢复、证据包、长周期观察、正式发布授权 | 否，延期 |
+
+R26.Final 的生产级治理能力仍然保留在仓库中，但**不再是 Demo 部署的强制门禁**。
+它们没有被标记为 PASS，只是按真实状态归档并延期：
+
+- 48 小时连续观察：延期到 BETA/PRODUCTION。
+- A2 历史 Bundle 接管记录：保留 `FAIL`/`INCOMPLETE` 事实，延期。
+- Evidence Bundle、完整灾难恢复资格、跨平台隔离矩阵：延期。
+- J4 历史资产退役与清理：延期，历史数据继续保留。
+- 生产 registry 发布授权：Demo 只需要 TCR 推送权限，不采用 R26 的正式发布审批链。
+
+任何“未完成”项都不会因为等级调整变成“已完成”。等级调整只改变它是否阻断
+Demo 部署。
+
+## 2. 自动部署链路
+
+```text
+git push main
+  -> Demo deploy / Scope
+  -> Demo deploy / Verify
+  -> Demo deploy / Build <unit>
+       linux/amd64 Docker build
+       -> TCR push (tag = commit SHA)
+       -> digest 回读与 revision/build-info 校验
+  -> Demo deploy / Deploy
+       SSH -> 主机 flock
+       -> 记录当前镜像 digest
+       -> docker pull <repo>@<digest>
+       -> docker compose up -d --no-deps <service>
+       -> 容器健康 + HTTP 首页 + /build-info.json + /deploy/deployment-info.json
+       -> 失败时恢复上一成功 digest
+  -> 公共 URL 版本校验
+```
+
+工作流：`.github/workflows/demo-deploy.yml`
+
+部署分支：`main`
+
+PR 不部署。`workflow_dispatch` 可指定 `auto`、`all` 或逗号分隔的
+`playground,admin,ai`。
+
+## 3. 影响范围
+
+`scripts/deployment/demo-scope.mjs` 按文件路径选择部署单元：
+
+| 变更 | 部署单元 |
+| --- | --- |
+| `apps/playground/**` | Playground |
+| `apps/admin/**` | Admin |
+| `apps/ai-workbench/**` | AI |
+| `pnpm-lock.yaml`、根 `package.json`、`pnpm-workspace.yaml` | 全部 |
+| `infra/contracts/published-pair.json`、`products.json` | 全部 |
+| `scripts/release/build-info.mjs`、构建/部署工具 | 全部 |
+| `docs/**`、`scripts/__tests__/**`、`.github/**` | 不部署 |
+| 无法识别的路径 | 全部（fail-safe） |
+
+选择“全部”是安全方向：多重建一个应用的成本远低于生产停在旧代码而工作流显示绿色。
+
+## 4. 凭据
+
+工作流复用现有 TCR 只读/推送账号，并新增一组专用 Demo 部署密钥。
+
+| 名称 | 类型 | 用途 |
+| --- | --- | --- |
+| `TCR_USERNAME` | Secret | TCR 登录 |
+| `TCR_PASSWORD` | Secret | TCR 登录 |
+| `ZEUS_DEMO_SSH_KEY` | Secret | GitHub Actions 登录 Demo 主机 |
+| `ZEUS_DEMO_KNOWN_HOSTS` | Secret | 固定主机公钥，禁止首次连接信任 |
+| `ZEUS_DEMO_HOST` | Variable | `ubuntu@82.156.234.84` |
+| `ZEUS_DEMO_DEPLOY_ENABLED` | Variable | 设为 `true` 后 push 自动部署 |
+
+私钥只存在于 GitHub Actions Secret 和主机 `authorized_keys` 对应的公钥中；
+仓库、日志与构建产物不含私钥。`ZEUS_DEMO_DEPLOY_ENABLED` 是一次性开关，
+不是每次部署的人工审批。
+
+## 5. 版本可见性
+
+三个应用都提供：
+
+```text
+GET /build-info.json                构建身份（commit、builtAt、version、artifactDigest）
+GET /deploy/deployment-info.json   部署身份（commit、buildTime、deploymentTime、imageDigest）
+```
+
+`deployment-info.json` 的 schema 为
+`zeus.ecosystem.deployment-info/v1`，由主机部署脚本在容器启动前写入、健康检查后
+补齐最终值。它通过只读 bind mount 进入容器，不写入镜像，也不依赖数据库。
+
+浏览器验证示例：
+
+```bash
+curl -fsS 'https://playground.moonbyte.top:8443/deploy/deployment-info.json' | jq
+```
+
+三个应用均未注册 Service Worker；部署脚本和验证请求都使用 `no-cache`。
+Cloudflare/Caddy 可能对静态资源提供缓存，因此验收以带查询串的
+`deployment-info.json` 与 `build-info.json` 为准。
+
+## 6. 健康检查与回滚
+
+部署成功不能只用 `docker ps` 的 `running` 判断。脚本依次检查：
+
+1. 容器 `running` 且 Docker health 为 `healthy`。
+2. 应用首页返回 2xx。
+3. 应用健康端点返回 2xx。
+4. `/build-info.json` 的 app commit 等于候选 commit。
+5. `/deploy/deployment-info.json` 的 commit 等于候选 commit，状态为 `success`。
+6. 公共 URL 的 `deployment-info.json` 返回同一 commit。
+
+失败时：
+
+- 保留 `docker logs --tail 300` 到
+  `/home/ubuntu/.zeus/deploy-state/demo/<unit>/logs/`。
+- 若存在上一成功 digest，自动恢复该 digest 并重新做同一组健康与版本检查。
+- 回滚失败时状态为 `FAILED_ROLLBACK_FAILED`，不会误报成功。
+- 数据库结构变更且无法安全回退时，请求必须携带 `rollbackAllowed: false`，
+  脚本会停止而不是盲目回滚。
+
+当前三个 Demo 应用的普通代码部署不包含不可逆数据库迁移。
+
+## 7. 并发与版本倒退
+
+- 工作流并发组固定为 `demo-deploy-refs/heads/main`，`cancel-in-progress: false`。
+- GitHub 对同一并发组只保留一个 pending run；新提交替换旧的 pending run。
+- 主机使用 `flock` 串行化实际部署。
+- 主机状态记录 `runId`；低于已记录值的 run 被拒绝。
+- 部署始终按 digest，不按可变 tag；旧 run 即使重新执行也不能覆盖新镜像。
+
+## 8. 数据保护
+
+- 只对选中的 compose service 执行 `up -d --no-deps`。
+- 不执行 `docker compose down`、`down -v`、全局 prune 或镜像清理。
+- Admin 的 `/home/ubuntu/zeus-admin/data` 继续 bind mount 到 `/data`。
+- 历史 AI Host 容器、镜像、SQLite、Workspace 不在本链路中触碰。
+- 部署前记录 Admin 数据库行数/完整性检查，部署后复核。
+
+## 9. BYOK CSP
+
+AI Workbench 的 CSP 由 `ZEUS_BYOK_CONNECT_SRC` 控制，默认 `connect-src 'self'`。
+Demo 只允许项目自己的受控 Gateway Origin：
+
+```text
+ZEUS_BYOK_CONNECT_SRC=https://gw.moonbyte.top:8443
+```
+
+不关闭 CSP，不使用 `*`，不无条件放行外部连接。新增 Gateway 必须明确加入该
+白名单并重新部署 AI 单元。
+
+## 10. 性能目标
+
+目标链路耗时 3–5 分钟，硬上限约 10 分钟。真实耗时以
+`demo-deploy` 工作流 run 与部署结果 JSON 的 `durationSeconds` 为准；未达到时
+如实记录，不把目标写成结果。

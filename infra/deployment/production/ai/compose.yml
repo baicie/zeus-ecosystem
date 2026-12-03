@@ -80,6 +80,11 @@ services:
       - /var/run
       - /tmp
       - /etc/nginx/conf.d
+    volumes:
+      # R27: the deployment identity served at /deploy/deployment-info.json.
+      # The directory is written by the demo deploy script on the host and is
+      # read-only inside the container.
+      - ${ZEUS_AI_WORKBENCH_DEPLOY_INFO_DIR:-/home/ubuntu/.zeus/deploy-state/demo/ai/public}:/usr/share/nginx/html/deploy:ro
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m

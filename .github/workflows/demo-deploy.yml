@@ -696,11 +696,13 @@ jobs:
           node-version: '24.16.0'
           package-manager-cache: false
       - name: Print selected matrix
+        env:
+          MATRIX: ${{ needs.scope.outputs.matrix }}
+          UNITS: ${{ needs.scope.outputs.units }}
+          ANY: ${{ needs.scope.outputs.any }}
+          MODE: ${{ needs.scope.outputs.mode }}
         run: |
-          echo "mode=${{ needs.scope.outputs.mode }}"
-          echo "any=${{ needs.scope.outputs.any }}"
-          echo "units=${{ needs.scope.outputs.units }}"
-          echo "matrix=${{ needs.scope.outputs.matrix }}"
+          printf 'mode=%s\nany=%s\nunits=%s\nmatrix=%s\n' "$MODE" "$ANY" "$UNITS" "$MATRIX"
       - name: Merge manifests
         env:
           CORE_SHA: ${{ needs.snapshot.outputs.core }}

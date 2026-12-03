@@ -1,0 +1,354 @@
+# Demo continuous delivery.
+#
+# Push to `main` -> scope -> focused checks -> linux/amd64 image -> TCR ->
+# one-service compose deploy -> health and version verification.
+#
+# ## What this is not
+#
+# It is not the R26 release transaction. There is no 48-hour observation, no
+# evidence bundle, no production environment approval and no global rollback.
+# Those capabilities remain in the repository; they are simply not on the demo
+# critical path.
+#
+# ## The two properties that make it safe
+#
+# * A commit is deployed by registry digest, never by tag. The digest is
+#   recorded in the host state and becomes the next rollback target.
+# * Deployments for one unit are serialized by the workflow concurrency group
+#   and again by the host's `flock`. A newer run makes an older queued run
+#   stale; the host refuses a run id lower than the one it already recorded.
+name: Demo deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      units:
+        description: 'auto, all, or comma-separated: playground,admin,ai'
+        required: true
+        default: auto
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  # `cancel-in-progress: false` is deliberate: a deploy already touching the
+  # host is allowed to finish, and GitHub keeps at most one pending run in the
+  # group. A newer push replaces the older pending one, so the last commit is
+  # what runs next.
+  group: demo-deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+  ZEUS_PRIMARY_REGISTRY_HOST: ccr.ccs.tencentyun.com
+  ZEUS_PRIMARY_NAMESPACE: zeus123
+  ZEUS_BUILD_PLATFORM: linux/amd64
+  VITE_ZEUS_SANDBOX_URL: https://panel.moonbyte.top:8443/zeus-sandbox/sandbox.html
+  VITE_ZEUS_SANDBOX_ORIGIN: https://panel.moonbyte.top:8443
+  VITE_ZEUS_PLAYGROUND_HOST_ORIGINS: https://playground.moonbyte.top:8443
+
+jobs:
+  scope:
+    name: Scope
+    # Automatic deployments need one explicit switch. The switch is a repository
+    # variable, not a per-run approval: after it is set, every push to main
+    # deploys without a human.
+    if: github.event_name == 'workflow_dispatch' || vars.ZEUS_DEMO_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      units: ${{ steps.scope.outputs.units }}
+      matrix: ${{ steps.scope.outputs.matrix }}
+      any: ${{ steps.scope.outputs.any }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide what changed
+        id: scope
+        env:
+          INPUT_UNITS: ${{ inputs.units }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          HEAD: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p temp/demo
+
+          if [ -n "${INPUT_UNITS:-}" ] && [ "$INPUT_UNITS" != "auto" ]; then
+            node scripts/deployment/demo-scope.mjs --force "$INPUT_UNITS" --out temp/demo/scope.json
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            node scripts/deployment/demo-scope.mjs --base "HEAD^" --head "$HEAD" --out temp/demo/scope.json
+          else
+            node scripts/deployment/demo-scope.mjs --base "$BEFORE" --head "$HEAD" --out temp/demo/scope.json
+          fi
+
+          {
+            echo "units=$(jq -c '.units' temp/demo/scope.json)"
+            echo "matrix=$(jq -c '.matrix' temp/demo/scope.json)"
+            echo "any=$(jq -r '(.units | length) > 0' temp/demo/scope.json)"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Demo scope"
+            echo
+            echo '| unit | product | public URL |'
+            echo '| --- | --- | --- |'
+            jq -r '.matrix[] | "| \(.unit) | \(.product) | \(.publicUrl) |"' temp/demo/scope.json
+            echo
+            echo "Files considered: $(jq -r '.files | length' temp/demo/scope.json)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demo-scope
+          path: temp/demo/scope.json
+          if-no-files-found: error
+
+  verify:
+    name: Verify
+    needs: scope
+    if: needs.scope.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10.33.4
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Focused application checks
+        env:
+          UNITS: ${{ needs.scope.outputs.units }}
+        run: |
+          set -euo pipefail
+          for unit in $(jq -r '.[]' <<< "$UNITS"); do
+            case "$unit" in
+              playground)
+                pnpm --filter @zeus-ecosystem/playground check
+                pnpm --filter @zeus-ecosystem/playground test
+                ;;
+              admin)
+                pnpm --filter @zeus-ecosystem/admin check
+                pnpm --filter @zeus-ecosystem/admin test:server
+                ;;
+              ai)
+                pnpm --filter @zeus-ecosystem/ai-workbench check
+                pnpm --filter @zeus-ecosystem/ai-workbench test
+                ;;
+              *)
+                echo "::error::unknown unit $unit"
+                exit 1
+                ;;
+            esac
+          done
+
+  build:
+    name: Build / ${{ matrix.unit }}
+    needs: [scope, verify]
+    if: needs.scope.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.scope.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Log in to TCR
+        env:
+          TCR_USERNAME: ${{ secrets.TCR_USERNAME }}
+          TCR_PASSWORD: ${{ secrets.TCR_PASSWORD }}
+        run: printf '%s' "$TCR_PASSWORD" | docker login ccr.ccs.tencentyun.com --username "$TCR_USERNAME" --password-stdin
+      - name: Build, push and verify the image
+        run: |
+          node scripts/release/demo-build.mjs \
+            --unit "${{ matrix.unit }}" \
+            --commit "${{ github.sha }}" \
+            --run-id "${{ github.run_id }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
+            --out "temp/demo-build/${{ matrix.unit }}.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: demo-image-${{ matrix.unit }}
+          path: temp/demo-build/${{ matrix.unit }}.json
+          if-no-files-found: error
+
+  deploy:
+    name: Deploy
+    needs: [scope, build]
+    if: needs.scope.outputs.any == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ZEUS_DEMO_HOST: ${{ vars.ZEUS_DEMO_HOST }}
+      ZEUS_DEMO_SSH_KEY: ${{ secrets.ZEUS_DEMO_SSH_KEY }}
+      ZEUS_DEMO_KNOWN_HOSTS: ${{ secrets.ZEUS_DEMO_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: artifacts
+      - name: Install the deployment key
+        run: |
+          set -euo pipefail
+          if [ -z "${ZEUS_DEMO_HOST:-}" ] || [ -z "${ZEUS_DEMO_SSH_KEY:-}" ] || [ -z "${ZEUS_DEMO_KNOWN_HOSTS:-}" ]; then
+            echo "::error::ZEUS_DEMO_HOST variable and the two SSH secrets are required"
+            exit 1
+          fi
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          printf '%s\n' "$ZEUS_DEMO_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$ZEUS_DEMO_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+      - name: Capture the containers that must not restart
+        run: |
+          set -euo pipefail
+          ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/id_ed25519" "$ZEUS_DEMO_HOST" \
+            'for c in zeus-playground zeus-admin zeus-ai-workbench; do docker inspect "$c" --format "{{.Name}} {{.State.StartedAt}}"; done' \
+            | sed 's#^/##' > temp/started-before.txt
+          cat temp/started-before.txt
+      - name: Deploy each unit
+        env:
+          UNITS: ${{ needs.scope.outputs.units }}
+          COMMIT: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p temp/demo-deploy
+          failed=0
+
+          for unit in $(jq -r '.[]' <<< "$UNITS"); do
+            artifact=$(find artifacts -type f -name "$unit.json" | head -1)
+            if [ -z "$artifact" ]; then
+              echo "::error::no build artifact for $unit"
+              failed=1
+              continue
+            fi
+
+            ARTIFACT="$artifact" RUN_URL="$RUN_URL" node - <<'NODE' > "temp/demo-deploy/$unit.request.json"
+          const fs = require('node:fs')
+          const artifact = JSON.parse(fs.readFileSync(process.env.ARTIFACT, 'utf8'))
+          const request = {
+            schema: 'zeus.ecosystem.demo-deploy-request/v1',
+            unit: artifact.unit,
+            product: artifact.product,
+            commit: artifact.commit,
+            imageReference: artifact.imageReference,
+            digest: artifact.imageDigest,
+            runId: Number(process.env.GITHUB_RUN_ID),
+            runUrl: process.env.RUN_URL,
+            build: artifact.buildInfo ?? {},
+            rollbackAllowed: true,
+          }
+          process.stdout.write(`${JSON.stringify(request)}\n`)
+          NODE
+
+            case "$unit" in
+              playground) public_url="https://playground.moonbyte.top:8443" ;;
+              admin) public_url="https://admin.moonbyte.top:8443" ;;
+              ai) public_url="https://ai.moonbyte.top:8443" ;;
+            esac
+
+            echo "::group::Deploy $unit"
+            if ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/id_ed25519" "$ZEUS_DEMO_HOST" \
+              "set -euo pipefail
+               cd /home/ubuntu/zeus-eco
+               test -z \"\$(git status --porcelain)\"
+               git fetch --quiet origin main
+               git checkout --quiet --detach $COMMIT
+               mkdir -p /home/ubuntu/.zeus/deploy-state/demo
+               flock -w 600 /home/ubuntu/.zeus/deploy-state/demo/deploy.lock \
+                 node scripts/deployment/demo-deploy.mjs deploy" \
+              < "temp/demo-deploy/$unit.request.json" \
+              > "temp/demo-deploy/$unit.result.json" \
+              2> "temp/demo-deploy/$unit.log"; then
+              :
+            else
+              failed=1
+            fi
+            tail -n 80 "temp/demo-deploy/$unit.log" || true
+            echo "::endgroup::"
+
+            if ! jq -e --arg commit "$COMMIT" '.status == "SUCCESS" and .commit == $commit' \
+              "temp/demo-deploy/$unit.result.json" >/dev/null 2>&1; then
+              echo "::error::$unit did not deploy successfully"
+              failed=1
+              continue
+            fi
+
+            if ! curl -fsS --max-time 20 "$public_url/deploy/deployment-info.json?verify=$GITHUB_RUN_ID" \
+              | jq -e --arg commit "$COMMIT" '.status == "success" and .commit == $commit' >/dev/null; then
+              echo "::error::$unit public deployment-info does not report $COMMIT"
+              failed=1
+            fi
+          done
+
+          exit "$failed"
+      - name: Confirm unrelated containers were not restarted
+        if: always()
+        env:
+          UNITS: ${{ needs.scope.outputs.units }}
+        run: |
+          set -euo pipefail
+          ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/id_ed25519" "$ZEUS_DEMO_HOST" \
+            'for c in zeus-playground zeus-admin zeus-ai-workbench; do docker inspect "$c" --format "{{.Name}} {{.State.StartedAt}}"; done' \
+            | sed 's#^/##' > temp/started-after.txt
+
+          cat temp/started-after.txt
+          selected=$(jq -r 'map(select(. == "playground" or . == "admin" or . == "ai"))[]' <<< "$UNITS")
+          failed=0
+          while read -r name started_before; do
+            key=${name#zeus-}
+            case "$key" in
+              playground|admin) unit="$key" ;;
+              ai-workbench) unit="ai" ;;
+              *) unit="$key" ;;
+            esac
+            if grep -qx "$unit" <<< "$selected"; then
+              continue
+            fi
+            started_after=$(awk -v name="$name" '$1 == name { print $2 }' temp/started-after.txt)
+            if [ "$started_before" != "$started_after" ]; then
+              echo "::error::$name restarted during a deployment that did not select $unit"
+              failed=1
+            fi
+          done < temp/started-before.txt
+          exit "$failed"
+      - name: Deployment summary
+        if: always()
+        run: |
+          {
+            echo "### Demo deployment"
+            echo
+            echo "| unit | status | commit | digest | seconds |"
+            echo "| --- | --- | --- | --- | --- |"
+            for file in temp/demo-deploy/*.result.json; do
+              [ -f "$file" ] || continue
+              jq -r '[.unit, .status, (.commit // "")[0:12], (.imageDigest // "")[0:19], (.durationSeconds // "")] | @tsv' "$file" \
+                | awk -F '\t' '{ printf "| %s | %s | `%s` | `%s` | %s |\n", $1, $2, $3, $4, $5 }'
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: demo-deploy-results
+          path: temp/demo-deploy
+          if-no-files-found: warn

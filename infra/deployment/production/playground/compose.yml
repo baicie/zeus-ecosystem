@@ -56,6 +56,13 @@ services:
       # an image that mounts its config over this path, and required by one that
       # renders into it.
       - /etc/nginx/conf.d
+    volumes:
+      # R27: the deployment's own identity, served beside the app at
+      # /deploy/deployment-info.json. The source is a host directory the
+      # deploy script owns; the container sees it read-only. It is not baked
+      # into the image because the deployment time and digest do not exist
+      # until the image has been pushed and started.
+      - ${ZEUS_PLAYGROUND_DEPLOY_INFO_DIR:-/home/ubuntu/.zeus/deploy-state/demo/playground/public}:/usr/share/nginx/html/deploy:ro
     security_opt:
       - no-new-privileges:true
     mem_limit: 256m

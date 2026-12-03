@@ -118,4 +118,4 @@ EXPOSE 80 81
 # reports `health check: timeout` sixty seconds later. The other three apps
 # declare one; this one did not.
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-  CMD exit 1
+  CMD wget -q --spider http://127.0.0.1/ || exit 1

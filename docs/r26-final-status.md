@@ -1,6 +1,6 @@
 # R26.Final 结项状态
 
-**截至** 2026-12-03 10:57 CST（2026-12-03 02:57 UTC）
+**截至** 2026-12-03 12:32 CST（2026-12-03 04:32 UTC）
 **结论** **未完成，不能标记结项。**
 
 工程整改、十八场景隔离、AI BYOK 跨版本、AI 当前版本 E3、单元级发布代码、
@@ -16,7 +16,7 @@ J4 历史资产保留条件。
 | --- | --- | --- |
 | `zeus` | `836171b8cd1e11d6c418353d25fbe1ba1a3761ed` | 本轮未修改 |
 | `zeus-ui` | `b84eca3eadf53f7272b13004988e7307256a9e02` | 本轮未修改 |
-| `zeus-ecosystem` | `a0baab60ef105cb346192d507c8aed5494b346fd` | 工具链；最终证据提交仅改 docs/acceptance |
+| `zeus-ecosystem` | `3eb1893fc43202f612ddb3894de1950b52a1da00` | 工具链；最终证据提交仅改 docs/acceptance |
 
 `zeus-ecosystem` 本轮新增：
 
@@ -52,6 +52,8 @@ snapshot 全部存在且 sha256 与 previous-deployment composeSha256 一致。
   “计划 candidate”和“事务实际 COMMITTED candidate”之间。
 - Playground/Admin 的 `evidenceSha256` 在 deploy/state 树中找不到对应文件；AI 的
   evidence 存在且 hash 匹配。
+- 对整台生产主机 `/home/ubuntu` 的 5,673 个文件做了只读 SHA-256 搜索，仍未找到
+  Playground `91de215a…` 与 Admin `d5430b3f…` 的原始证据文件。
 - 三份 `adopted.json` 均没有 journal 绑定字段。
 
 这是历史接管记录的真实缺陷，不是可以通过改写生产记录消除的问题。当前健康生产
@@ -67,10 +69,14 @@ Workspace 存在、事故前写入时间早于事故，只能降低疑虑，不�
 
 - 起点：playground `2026-12-02T08:05:09.779Z`、admin `2026-12-02T08:30:43.118Z`、
   ai `2026-12-02T09:15:59.374Z`（各自 COMMITTED Journal 的 `updatedAt`）
-- 已观察：全单元最小值 17.36h / 48h（第 13 个样本，`2026-12-03T02:37:18.466Z`）
+- 已观察：全单元最小值 19.20h / 48h（第 18 个样本，`2026-12-03T04:27:59.489Z`）
 - 最早完成：`2026-12-04T09:15:59.374Z`（最晚单元满 48h）
-- 样本：三端点 HTTP 200，Admin DB `ok`，零重启，零异常；每个样本同时记录
+- 样本：三端点 HTTP 200，Admin DB `ok`，零重启，零产品异常；每个样本同时记录
   Playground 编译/preview/CSP、Admin 登录页/API、AI BYOK/vault/会话和浏览器错误
+
+第 14、15 个样本的浏览器工具被系统缓存清理破坏，记录为 `MEASUREMENT_UNAVAILABLE`
+且不参与观察时长；外部 curl 同时确认三站点均 200、三容器均 healthy。重装
+Playwright Chromium 后第 16 个样本恢复，后续样本正常。
 
 `OBSERVATION_COMPLETE=IN_PROGRESS`。不能用文档时间或当前健康状态代替观察期。
 
@@ -104,7 +110,7 @@ image ID，而是按发布平台真实拉取 tag，比较远端镜像与本地�
 
 ## 4. 十八场景隔离（C）
 
-最终矩阵：`r26final9`，tooling `a0baab60ef10`，平台 host `darwin/arm64`、
+最终矩阵：`r26final11`，tooling `3eb1893fc432`，平台 host `darwin/arm64`、
 Docker `linux/arm64`，**18/18 PASS**。
 
 | 场景 | playground | admin | ai |
@@ -132,13 +138,15 @@ Docker `linux/arm64`，**18/18 PASS**。
   `target=PASS, recovery=NOT_APPLICABLE`。
 
 正式证据：`docs/acceptance/deployment-isolation.json`，18 cases、0 problem、
-tooling `a0baab6`、`DEPLOYMENT_ISOLATION=PASS`、
+tooling `3eb1893`、`DEPLOYMENT_ISOLATION=PASS`、
 `PRODUCTION_TOPOLOGY_COMPATIBILITY=PASS`。原始报告：
-`temp/deploy/isolation-r26-final9/isolation-matrix.json`。
+`temp/deploy/isolation-r26-final11/isolation-matrix.json`。
 
-`r26final8` 没有作为正式证据：首次把 Admin 连续写入放在宿主机、通过 Docker
-Desktop 共享挂载访问 SQLite，污染了隔离测试库；随后改为在 Admin 容器内写入并
-重新运行 `r26final9`。这次失败保留在 `temp/deploy/isolation-r26-final8.log`。
+本轮使用了从 `b7fd3a4` 构建的 base 与当前 `3eb1893` 构建的 next，均为
+`linux/arm64`，base/next 容器内容不同。`r26final8` 没有作为正式证据：首次把
+Admin 连续写入放在宿主机、通过 Docker Desktop 共享挂载访问 SQLite，污染了隔离
+测试库；随后改为在 Admin 容器内写入并重新运行。`r26final9` 是修复后的过渡报告，
+`r26final11` 是最终工具链上的报告。
 
 **平台限制：** 这是 macOS arm64 上的 linux/arm64 真实 Docker 运行，不是 Linux
 AMD64 主机；E3 另由独立 Linux AMD64 CI 主机完成。隔离矩阵报告没有冒充跨平台。
@@ -224,45 +232,53 @@ schema `zeus.ecosystem.ai-rehearsal/v1`，`passed=true`：
 
 | 状态 | 判定 | 依据 |
 | --- | --- | --- |
-| ENGINEERING_COMPLETE | PASS | 669/669 tests，exit 0 |
+| ENGINEERING_COMPLETE | PASS | 665/665 tests，exit 0 |
 | PRODUCT_ACCEPTED | PASS | browser-gates、visual、cross-version、persistence-contract 全 PASS |
-| DEPLOYMENT_ISOLATION_PASS | PASS | 18/18 cases，tooling `a0baab6` |
+| DEPLOYMENT_ISOLATION_PASS | PASS | 18/18 cases，tooling `3eb1893` |
 | DEPLOYMENT_REHEARSED | PASS | simulate PASS，LOCAL_VALIDATED |
 | DELIVERY_READY | INCOMPLETE | release-evidence bundle STALE；无生产 registry 发布 |
 | PRODUCTION_ACCEPTED | FAIL | 三份 adopted candidateId 与 Journal 漂移 |
-| OBSERVATION_COMPLETE | IN_PROGRESS | 17.36h / 48h（全单元最小值） |
+| OBSERVATION_COMPLETE | IN_PROGRESS | 19.20h / 48h（全单元最小值） |
 | LEGACY_REMOVED | BLOCKED | J4 保留条件未满足 |
 
-工程测试报告：`temp/release/unit-tests.json`，669 passed、0 failed、0 skipped，
+工程测试报告：`temp/release/unit-tests.json`，665 passed、0 failed、0 skipped，
 报告在最终代码 HEAD 上重跑。产品候选：`temp/release-candidate.json`，仍有
 `image-delivery` 与 `production-authorization` 未 PASS；`DELIVERY_READY` 同时
 记录 release-evidence bundle 对当前工具链 STALE。
 
 ## 8. CI 与证据
 
-本轮新增工具链提交尚未推送，最终 HEAD 的 CI 结果待推送后补记。最近已完成的
-`24f75f2` 上五个 Workflow 均 success：
-Repository policy、App images、Published consumer、Published Core consumer smoke、
-AI Apps。`BYOK Restore E3` 在 `0b99364` 上 success（run `46966250025`）。
+工具链提交 `3eb1893` 已推送。该 HEAD 上五个 Workflow 均 success：
+
+- Repository policy：`47035524139`
+- App images：`47035524138`
+- AI Apps：`47035524141`
+- Published Core consumer smoke：`47035524171`
+- Published consumer：`47035524135`
+
+更早的 `0362d3b` 上五个 Workflow 也 success；首次 Published consumer 运行
+`47024087412` 在 `Install browsers` 卡住并取消，随后同 HEAD 重跑
+`47027897365` success。取消记录保留为基础设施异常，不写成产品失败。
+`BYOK Restore E3` 在 `0b99364` 上 success（run `46966250025`）。
 
 正式或可复核证据：
 
-- `docs/acceptance/deployment-isolation.json`：18/18，tooling `a0baab6`
+- `docs/acceptance/deployment-isolation.json`：18/18，tooling `3eb1893`
 - `docs/acceptance/r26-final-lifecycle.json`：八态，当前 HEAD
 - `docs/acceptance/r26-final-release-rehearsal.json`：隔离 registry 发布演练
-- `temp/release/unit-tests.json`：669/669
+- `temp/release/unit-tests.json`：665/665
 - `temp/r26-final-production-recheck.json`：生产只读复核
 - `temp/deploy/production/ai/restore.json`：E3 `QUALIFIED`
 - `temp/rehearsal/byok-cross-version-2026-12-02T20-34-31-909Z-18481.json`：
   BYOK 跨版本
-- `temp/deploy/isolation-r26-final9/isolation-matrix.json`：最终矩阵原始报告
-- `temp/deploy/production/observation.json`：13 个观察样本
+- `temp/deploy/isolation-r26-final11/isolation-matrix.json`：最终矩阵原始报告
+- `temp/deploy/production/observation.json`：18 个观察样本
 
 ## 9. 剩余阻断与结论
 
 | 阻断 | 为什么现在不能关闭 |
 | --- | --- |
-| 观察期 | 全单元最小 17.36h / 48h，最早 2026-12-04T09:15:59Z 才满 |
+| 观察期 | 全单元最小 19.20h / 48h，最早 2026-12-04T09:15:59Z 才满 |
 | A2 接管记录 | candidateId 漂移、两份 evidence 缺失、无 journal 绑定；不得伪造或静默改写 |
 | 生产 BYOK | CSP 无外部 Gateway origin；无商业 Provider 凭据，LIVE_BLOCKED |
 | 生产发布 | 无生产 primary registry 配置/授权，DELIVERY_READY 未完成 |

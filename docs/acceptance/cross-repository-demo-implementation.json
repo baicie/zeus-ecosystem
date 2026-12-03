@@ -1,6 +1,6 @@
 {
   "schema": "zeus.ecosystem.cross-repository-demo-implementation/v1",
-  "generatedAt": "2026-12-03T16:26:00Z",
+  "generatedAt": "2026-12-03T20:10:00Z",
   "status": "IMPLEMENTED_LIVE_CANDIDATE_DEPLOYED",
   "configured": {
     "githubApp": {
@@ -199,9 +199,8 @@
     }
   },
   "pendingLiveAcceptance": [
-    "Semantic range propagation: a real Core runtime/compiler change, a real UI Admin/AI package change, and an ecosystem app-only change.",
-    "Remaining fault rehearsal through the automatic entry: a missed notification followed by the sweep, a docs-only push while another unit is pending, and an old run finishing after a newer candidate.",
-    "A live health-failure rollback; the isolated rollback simulation already passes and is recorded above."
+    "Admin database and AI browser data comparison after a real failed candidate; the live rollback itself passed on Playground and the isolated rollback simulation passed.",
+    "A scheduled sweep event observed directly. The sweep-equivalent units=auto auto entry has passed; GitHub has not yet emitted a schedule event in this repository."
   ],
   "implementationCommits": {
     "core": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
@@ -288,6 +287,60 @@
       "allBuildInfoSourceModeCandidate": true,
       "allContainersHealthy": true,
       "playgroundUiCommitNull": true
+    },
+    "latestCandidateDelivery": {
+      "runId": 47180634254,
+      "completedAt": "2026-12-03T19:14:45Z",
+      "sourceSnapshots": {
+        "ecosystem": "2198eb6868b8ecf8fc422b54f2fd8ed6b2ffa035",
+        "core": "4645cd00d5041a6c1bb4f66abc8c87dfefb8976a",
+        "ui": "dd9d1646cf3caf3d953fe20370038e4206d35906"
+      },
+      "scope": {
+        "units": [
+          "playground",
+          "admin",
+          "ai"
+        ],
+        "reasons": {
+          "playground": [
+            "core:packages/core/runtime-dom/src/dom.ts"
+          ],
+          "admin": [
+            "core:packages/core/runtime-dom/src/dom.ts",
+            "ui:packages/primitives/button/src/button.tsx"
+          ],
+          "ai": [
+            "core:packages/core/runtime-dom/src/dom.ts"
+          ]
+        }
+      },
+      "deployments": {
+        "playground": {
+          "candidateId": "sha256:94ad441d7872d418047caefc816ee1c5fd625e9202005569b2643652bb987d80",
+          "imageDigest": "sha256:37a066ee9ca81831800be344a09bf7e4e78153a8cbbfe4bf9f8489beadb09db7",
+          "appCommit": "2198eb6868b8ecf8fc422b54f2fd8ed6b2ffa035",
+          "coreCommit": "4645cd00d5041a6c1bb4f66abc8c87dfefb8976a",
+          "uiCommit": null,
+          "health": "healthy"
+        },
+        "admin": {
+          "candidateId": "sha256:e828c5e1bda297a1b41ea6febc93a0f12c43e6974fed4cdccf2004208780de10",
+          "imageDigest": "sha256:081d6a4ed5dcb340875cb03a0a4d4d324ec9d547cee224d15ac04a1f2ecc79c5",
+          "appCommit": "2198eb6868b8ecf8fc422b54f2fd8ed6b2ffa035",
+          "coreCommit": "4645cd00d5041a6c1bb4f66abc8c87dfefb8976a",
+          "uiCommit": "dd9d1646cf3caf3d953fe20370038e4206d35906",
+          "health": "healthy"
+        },
+        "ai": {
+          "candidateId": "sha256:47649508461fb811ade4b9486887e9651512331faa30fe876f235a5a7b2a0229",
+          "imageDigest": "sha256:7bc76688b830f9e98dfbe564b99f1864d6ae5e44a489ddef7086299082d0729b",
+          "appCommit": "2198eb6868b8ecf8fc422b54f2fd8ed6b2ffa035",
+          "coreCommit": "4645cd00d5041a6c1bb4f66abc8c87dfefb8976a",
+          "uiCommit": "dd9d1646cf3caf3d953fe20370038e4206d35906",
+          "health": "healthy"
+        }
+      }
     }
   },
   "deliveryControlVerification": {
@@ -314,6 +367,76 @@
     "scheduledSweepObservation": {
       "observed": false,
       "note": "No schedule event had appeared by 16:25Z; GitHub may delay scheduled events. The same units=auto entry was exercised by manual dispatch."
+    },
+    "singleAppVisibleChange": {
+      "runId": 47168374686,
+      "unit": "playground",
+      "visibleText": "Zeus Playground · Demo",
+      "playgroundDeploymentTime": "2026-12-03T18:07:22.670Z",
+      "adminDeploymentTimeUnchanged": "2026-12-03T15:43:33.922Z",
+      "aiDeploymentTimeUnchanged": "2026-12-03T14:38:59.657Z",
+      "otherContainersRestarted": false
+    },
+    "missedNotification": {
+      "coreCommit": "4645cd00d5041a6c1bb4f66abc8c87dfefb8976a",
+      "coreNotifyWorkflowDisabled": true,
+      "coreNotifyRunForCommit": null,
+      "recoveryRunId": 47180634254,
+      "recoveryEntry": "workflow_dispatch units=auto",
+      "conclusion": "success",
+      "note": "The Core runtime commit produced no Notify Demo run; the manual sweep-equivalent auto run resolved it and delivered all three units."
+    },
+    "docsOnlyDuringPending": {
+      "pendingRunId": 47180634254,
+      "docsOnlyRunId": 47181405502,
+      "pendingRunConclusion": "success",
+      "docsOnlyUnits": [],
+      "note": "A docs-only push arrived while the three-unit candidate run was building; the older run still deployed all units and the docs-only run selected none."
+    },
+    "rangePropagation": {
+      "runId": 47180634254,
+      "playground": "Core runtime only",
+      "admin": "Core runtime + UI button",
+      "ai": "Core runtime only",
+      "playgroundUiCommit": null
+    },
+    "oldNewCandidateRace": {
+      "oldRunId": 47183840401,
+      "oldBuiltCommit": "a2d11d98",
+      "newerRelevantCommit": "194edbc5",
+      "staleUnits": [
+        "playground"
+      ],
+      "deployUnits": [],
+      "publicCommitAfterOldRun": "2198eb6868b8ecf8fc422b54f2fd8ed6b2ffa035",
+      "newerRunId": 47184273044,
+      "newerDeployedCommit": "194edbc509a33bf4c300480f97990c64d6974d8a",
+      "conclusion": "PASS"
+    },
+    "rollbackRehearsal": {
+      "failedRunId": 47188231491,
+      "failedCommit": "154313001b0edc927c90982ac1e645758cd659f1",
+      "failedCandidateId": "sha256:37ab9cc64307c98e26e1aa3757a40f2595f0b4805105e3b84e6fa05bfe43e443",
+      "restoredCommit": "7b10167020b0857601daea6a3deffbf8486add9a",
+      "restoredCandidateId": "sha256:ef483c0e47a58f2d6000e780d42c54b496e65d4fee3c7eda82f0b18b58fc2567",
+      "status": "rolled_back",
+      "homepageHttpStatusAfterRollback": 200,
+      "finalHealthyRunId": 47190186437,
+      "finalHealthyCommit": "177b37130cbf4b1cdbebebe099f796dc5a2952cc",
+      "finalHealthyCandidateId": "sha256:86b96b1cd2271de3ebcb8fbfa0ea69b275126ddbdbe9c20bdd1fba0e0a54ac2f",
+      "finalHealth": "healthy"
     }
+  },
+  "endpointVerification": {
+    "checkedAt": "2026-12-03T20:10:00Z",
+    "cacheBusting": true,
+    "allDeploymentInfoStatusSuccess": true,
+    "allBuildInfoSourceModeCandidate": true,
+    "allContainersHealthy": true,
+    "playgroundUiCommitNull": true,
+    "coreCommit": "4645cd00d5041a6c1bb4f66abc8c87dfefb8976a",
+    "uiCommit": "dd9d1646cf3caf3d953fe20370038e4206d35906",
+    "playgroundCandidateId": "sha256:86b96b1cd2271de3ebcb8fbfa0ea69b275126ddbdbe9c20bdd1fba0e0a54ac2f",
+    "playgroundCommit": "177b37130cbf4b1cdbebebe099f796dc5a2952cc"
   }
 }

@@ -1,0 +1,83 @@
+{
+  "schema": "zeus.retention-inventory/v1",
+  "generatedAt": "2026-12-03T05:48:49.681Z",
+  "policy": {
+    "observationComplete": false,
+    "cleanupEligible": false,
+    "rule": "Retain historical AI Host runtime, data, recovery and private configuration until the observation window, restore-package review and deletion authorization are satisfied."
+  },
+  "assets": [
+    {
+      "id": "ai-host-container",
+      "class": "LEGACY_RUNTIME_RETAINED",
+      "path": "/zeus-ai-host",
+      "status": "stopped",
+      "delete": false
+    },
+    {
+      "id": "ai-host-image",
+      "class": "LEGACY_RECOVERY_ARCHIVED",
+      "reference": "ccr.ccs.tencentyun.com/zeus123/zeus-ai-host@sha256:dc55742708938a6935b49af41d8ad0bf612cf5017e3768f8e527668204fd2574",
+      "manifestDigest": "sha256:dc55742708938a6935b49af41d8ad0bf612cf5017e3768f8e527668204fd2574",
+      "delete": false
+    },
+    {
+      "id": "ai-host-sqlite",
+      "class": "LEGACY_DATA_RETAINED_BY_POLICY",
+      "path": "/home/ubuntu/zeus-ai/data/ai-host.sqlite",
+      "sha256": "sha256:bea8d9d3e516f635ba428630d375d9c97a8242095c65a93e31857cabd39c39b5",
+      "delete": false
+    },
+    {
+      "id": "ai-sqlite",
+      "class": "LEGACY_DATA_RETAINED_BY_POLICY",
+      "path": "/home/ubuntu/zeus-ai/data/ai.sqlite",
+      "sha256": "sha256:c52094879273586a152914940293f1479304f128c3aca26779205322721c3cd7",
+      "delete": false
+    },
+    {
+      "id": "ai-host-workspace",
+      "class": "LEGACY_DATA_RETAINED_BY_POLICY",
+      "path": "/home/ubuntu/zeus-ai/data/workspace",
+      "entries": [
+        "public-replay"
+      ],
+      "delete": false
+    },
+    {
+      "id": "ai-host-compose",
+      "class": "LEGACY_RECOVERY_ARCHIVED",
+      "path": "/home/ubuntu/zeus-ai/docker-compose.deploy.yml",
+      "sha256": "sha256:1d2048323ba2c0f17d0e601a9956bb2d11f594fe363b584ba487e3424dc75851",
+      "delete": false
+    },
+    {
+      "id": "ai-host-previous-snapshot",
+      "class": "LEGACY_RECOVERY_ARCHIVED",
+      "path": "/home/ubuntu/.zeus/deploy-state/previous/ai/docker-compose.deploy.ai.snapshot.yml",
+      "sha256": "sha256:1d2048323ba2c0f17d0e601a9956bb2d11f594fe363b584ba487e3424dc75851",
+      "delete": false
+    },
+    {
+      "id": "ai-host-private-config",
+      "class": "LEGACY_PRIVATE_CONFIG_RETAINED",
+      "paths": {
+        "/home/ubuntu/zeus-ai/host.env": "sha256:f161323904e15545cbcb3ac95b9e5ecedd509b8fc5c64fab7e09feef7817e3be",
+        "/home/ubuntu/zeus-ai/workbench.env": "sha256:51d03e34dd230967cbaed266cb895fe5b0d7274b4c0aba6f3dfb5cb40ff6377e"
+      },
+      "delete": false
+    },
+    {
+      "id": "ai-host-source",
+      "class": "REFERENCE_IMPLEMENTATION_RETAINED",
+      "path": "apps/ai-host",
+      "delete": false
+    }
+  ],
+  "decisions": {
+    "runtimeRemoval": "NOT_AUTHORIZED",
+    "dataDeletion": "NOT_AUTHORIZED",
+    "recoveryArchiveRemoval": "NOT_AUTHORIZED",
+    "legacyRemoved": "BLOCKED"
+  }
+}

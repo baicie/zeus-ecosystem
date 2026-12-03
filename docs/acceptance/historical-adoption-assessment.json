@@ -1,0 +1,117 @@
+{
+  "schema": "zeus.historical-adoption-assessment/v1",
+  "assessedAt": "2026-12-03T05:49:16.666Z",
+  "toolingCommit": "cb7f569c6862343005644d05262f1527b4ef3ad1",
+  "search": {
+    "productionHost": {
+      "scannedFiles": 5673,
+      "coveredPaths": [
+        "/home/ubuntu"
+      ],
+      "result": "NO_MATCH_FOR_PLAYGROUND_OR_ADMIN_EVIDENCE",
+      "evidence": "temp/r26-final-recheck/evidence-search-20261203T032500Z.json"
+    },
+    "githubActionsArtifacts": {
+      "examined": "2026-12-02 evidence artifacts around the adoption window",
+      "result": "NO_MATCH_FOR_PLAYGROUND_OR_ADMIN_EVIDENCE",
+      "note": "ZIPs contain product delivery evidence and SBOMs, not the missing release-evidence bundles."
+    },
+    "localDeliveryPackages": {
+      "examined": [
+        "workspace/git-code",
+        "workspace/tests/zeus",
+        "Downloads archive names"
+      ],
+      "result": "NO_MATCH_FOR_PLAYGROUND_OR_ADMIN_EVIDENCE"
+    },
+    "localEvidenceCandidates": "bounded known paths only",
+    "status": "HISTORICAL_EVIDENCE_UNAVAILABLE"
+  },
+  "rootCause": {
+    "oldCode": {
+      "commit": "b7fd3a40412c76dd0723c3edf2e82a190a42f9e1",
+      "adoptionUsesApprovedPlan": true,
+      "transactionUsesJournalFormula": true
+    },
+    "fact": "The historical receipt copied approvedPlan.candidateId; the journal was derived by the transaction from core, UI, layout, compose and image digests.",
+    "reproducibleJournalFormula": "sha256([sourceCommit, uiCommit, layoutSha256, composeSha256, sorted(images key=digest)].join(\"\\n\"))",
+    "boundary": "The two candidate IDs name different evidence domains, so a historical receipt cannot be promoted by mutating one field."
+  },
+  "units": [
+    {
+      "unit": "playground",
+      "historicalRecordSha256": "sha256:4a1bf35f4b81da8a7548da9aaf216e7676adb2c803911d6e1b421a286cd3a98d",
+      "historicalJournalSha256": "sha256:622d2ebe7ed0e56711717d7849d47ef24b10ff30a3997edc79c8cf96b74a76a0",
+      "recordedCandidateId": "sha256:6a967fbbb3b7bbd94ab053be1fbbc79338d9a7b2fd41baa1b1d90c0260334e61",
+      "journalCandidateId": "sha256:acb377e051f60e7bcb0822f011f0648e3385af5c387b711cf258a3acb2011f13",
+      "recomputedJournalCandidateId": "sha256:acb377e051f60e7bcb0822f011f0648e3385af5c387b711cf258a3acb2011f13",
+      "recomputedPlanCandidateId": null,
+      "evidenceAvailability": "UNAVAILABLE",
+      "evidencePath": null,
+      "evidenceSha256": null,
+      "journalBindingPresent": false,
+      "products": {
+        "playground": "sha256:562a804b817420ae56aadbc651c7e105e1fa36b9bd7860b8e687316ffc9d1777"
+      },
+      "journalImages": {
+        "playground": "sha256:562a804b817420ae56aadbc651c7e105e1fa36b9bd7860b8e687316ffc9d1777"
+      },
+      "problems": [
+        "recorded and journal candidate IDs differ",
+        "historical receipt has no journal binding",
+        "original release evidence is unavailable"
+      ],
+      "verdict": "HISTORICAL_PROOF_INCOMPLETE"
+    },
+    {
+      "unit": "admin",
+      "historicalRecordSha256": "sha256:c9c69d8fcfd395b26f7a0a33d8d1d3b90a0fb05898e65fe4d8f60722c9846a59",
+      "historicalJournalSha256": "sha256:650f765274a1225627d4627983fa7511ce564896ce5c632fecbfd5b63def97d3",
+      "recordedCandidateId": "sha256:181036857884d3a2fa5b3a4d170eb038399155759d94e39331c02debdbf4cef5",
+      "journalCandidateId": "sha256:87fc8d39eb4c9ac0430b590dfc054930fc8e8c1c8297edf145edc19bb6b41ade",
+      "recomputedJournalCandidateId": "sha256:87fc8d39eb4c9ac0430b590dfc054930fc8e8c1c8297edf145edc19bb6b41ade",
+      "recomputedPlanCandidateId": null,
+      "evidenceAvailability": "UNAVAILABLE",
+      "evidencePath": null,
+      "evidenceSha256": null,
+      "journalBindingPresent": false,
+      "products": {
+        "admin": "sha256:02232023b09f50bd86290fa1e1b2f5e344ec7026897a96e2027b1a4da960d860"
+      },
+      "journalImages": {
+        "admin": "sha256:02232023b09f50bd86290fa1e1b2f5e344ec7026897a96e2027b1a4da960d860"
+      },
+      "problems": [
+        "recorded and journal candidate IDs differ",
+        "historical receipt has no journal binding",
+        "original release evidence is unavailable"
+      ],
+      "verdict": "HISTORICAL_PROOF_INCOMPLETE"
+    },
+    {
+      "unit": "ai",
+      "historicalRecordSha256": "sha256:75e1ad26cb3de3dd68a132f0a3883d700fbc3e5bb1381e09b2fe940ae66e77f8",
+      "historicalJournalSha256": "sha256:25e605507142cc72f49ae91a61a38a76a466508bcfb97e631d5ff56d377fc38b",
+      "recordedCandidateId": "sha256:e68e8a4344a5c64e62b11e04e0d8428f03d8a07b1807b631a1abfa4c64cf3b04",
+      "journalCandidateId": "sha256:446c19edf52f47c40fc6effedebc4193f5a053a849ab4af7002faeb85238e1c5",
+      "recomputedJournalCandidateId": "sha256:446c19edf52f47c40fc6effedebc4193f5a053a849ab4af7002faeb85238e1c5",
+      "recomputedPlanCandidateId": "sha256:e68e8a4344a5c64e62b11e04e0d8428f03d8a07b1807b631a1abfa4c64cf3b04",
+      "evidenceAvailability": "AVAILABLE",
+      "evidencePath": "temp/deploy/evidence/release-evidence.json",
+      "evidenceSha256": "sha256:07093fe8dbd7ebf78a929e57d5e1f5eeb9469faec95f0824f9ce3fba2125751c",
+      "journalBindingPresent": false,
+      "products": {
+        "ai-workbench": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24"
+      },
+      "journalImages": {
+        "workbench": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24"
+      },
+      "problems": [
+        "recorded and journal candidate IDs differ",
+        "historical receipt has no journal binding"
+      ],
+      "verdict": "HISTORICAL_PROOF_INCOMPLETE"
+    }
+  ],
+  "verdict": "HISTORICAL_PROOF_INCOMPLETE"
+}

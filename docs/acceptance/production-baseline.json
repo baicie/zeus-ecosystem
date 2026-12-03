@@ -1,0 +1,141 @@
+{
+  "schema": "zeus.production-baseline/v1",
+  "observedAt": "2026-12-03T05:47:03.682Z",
+  "sourceObservationAt": "2026-12-03T05:32:01.929Z",
+  "readOnly": true,
+  "historicalAssessmentSha256": "sha256:be51bf957ad7c4483272af8b85be09358b3f33f68a04a5c92c3d9b81bf6c99a0",
+  "topologySha256": "sha256:4bb7ef94bbf7b595a5b9b780bb0e4d358c4bf9bdd4c23b8971a4dd014832c165",
+  "units": {
+    "playground": {
+      "unit": "playground",
+      "observedAt": "2026-12-03T05:32:01.929Z",
+      "topologySha256": "sha256:4bb7ef94bbf7b595a5b9b780bb0e4d358c4bf9bdd4c23b8971a4dd014832c165",
+      "composeSha256": "sha256:0abc605b6d2e74043d079374b6cda885282cf42dd4d46b6b83760b647921d589",
+      "scopeSha256": "sha256:bfbeda7b2158f23738bcb6fca9ad2fe860eb6ac93d9044dc2595d257e6cd9233",
+      "images": [
+        {
+          "productId": "playground",
+          "registryReference": "ccr.ccs.tencentyun.com/zeus123/playground@sha256:562a804b817420ae56aadbc651c7e105e1fa36b9bd7860b8e687316ffc9d1777",
+          "manifestDigest": "sha256:562a804b817420ae56aadbc651c7e105e1fa36b9bd7860b8e687316ffc9d1777",
+          "platformManifestDigest": "sha256:87ce19a4b1621e0b2ad92efea0d392af21f5bc6471c50ddbfdeda17fcb75ed97",
+          "configDigest": "sha256:f931de59a12003873185a4afc0150a37eb3088b664e7e7157feb5cbe0c0aeb0c",
+          "platform": "linux/amd64",
+          "sourceRevision": "f283147ea1f93175a70a5406b08443bac76ba5b1"
+        }
+      ],
+      "containers": [
+        {
+          "containerId": "c28c2789e98660b47004fb4dc78dff57ed4e0b86e1b67049a473dd6de238df75",
+          "composeProject": "zeus-playground",
+          "composeService": "playground",
+          "startedAt": "2026-12-02T08:04:36.073921842Z",
+          "running": true,
+          "health": "healthy",
+          "restartCount": 0
+        }
+      ],
+      "evidence": {
+        "registryVerificationSha256": "sha256:d8568a3c3730075d2b55bdbd2ecd758ca2aa8e7946d21f9a0ea819ad184ce8d1",
+        "onlineAcceptanceSha256": null,
+        "runtimeInspectionSha256": "sha256:0d6b2d45aa83be5276caf0043de8279b4a361cec0a89d1eb49b73d3691b43100",
+        "restoreEvidenceSha256": "sha256:b06d5ab092df0f6a8f35b5a6a82a556f964f61c157f3787ac285ec0f11d9e602",
+        "historicalAssessmentSha256": "sha256:be51bf957ad7c4483272af8b85be09358b3f33f68a04a5c92c3d9b81bf6c99a0"
+      },
+      "restore": {
+        "status": "SNAPSHOT_VERIFIED_NOT_EXERCISED",
+        "path": "/home/ubuntu/.zeus/deploy-state/previous/playground/docker-compose.deploy.playground.snapshot.yml",
+        "sha256": "sha256:b06d5ab092df0f6a8f35b5a6a82a556f964f61c157f3787ac285ec0f11d9e602"
+      },
+      "problems": [],
+      "verdict": "VERIFIED_CURRENT_BASELINE"
+    },
+    "admin": {
+      "unit": "admin",
+      "observedAt": "2026-12-03T05:32:01.929Z",
+      "topologySha256": "sha256:4bb7ef94bbf7b595a5b9b780bb0e4d358c4bf9bdd4c23b8971a4dd014832c165",
+      "composeSha256": "sha256:c11e62379b0d48f7e1618895a082d96cd7d3c08572cae51dc2717a185776408e",
+      "scopeSha256": "sha256:8dbb592aaab126552690c91438cf395e4378a60e433042b1877a4274e3e005d7",
+      "images": [
+        {
+          "productId": "admin",
+          "registryReference": "ccr.ccs.tencentyun.com/zeus123/admin@sha256:02232023b09f50bd86290fa1e1b2f5e344ec7026897a96e2027b1a4da960d860",
+          "manifestDigest": "sha256:02232023b09f50bd86290fa1e1b2f5e344ec7026897a96e2027b1a4da960d860",
+          "platformManifestDigest": "sha256:30f550ddc164cea2db9cf6d81c7f3a92e74415157577e79c21e072b5f12fd5dd",
+          "configDigest": "sha256:0415b2ca806d782781c93a9edadbea9af87619e88955ee460b3e5d129b799b32",
+          "platform": "linux/amd64",
+          "sourceRevision": "f283147ea1f93175a70a5406b08443bac76ba5b1"
+        }
+      ],
+      "containers": [
+        {
+          "containerId": "98fe1b6b28ca672b3f58f5b33806f30cfab6f2eb87e1eee70f88fee908978698",
+          "composeProject": "zeus-admin",
+          "composeService": "admin",
+          "startedAt": "2026-12-02T08:30:40.933420716Z",
+          "running": true,
+          "health": "healthy",
+          "restartCount": 0
+        }
+      ],
+      "evidence": {
+        "registryVerificationSha256": "sha256:dcd9cc6b435ed1555c21aae2fb739ca6e86b72a32ad00822cd1536d1abff8011",
+        "onlineAcceptanceSha256": null,
+        "runtimeInspectionSha256": "sha256:e763c80e15fa76b87e512870ef7c37bda4c0c101e8ff65aa157657e8b1a2d673",
+        "restoreEvidenceSha256": "sha256:e6e471dd3b189d114c8da2d48ba24df12c05d8f607a8121281e225570bd0acf0",
+        "historicalAssessmentSha256": "sha256:be51bf957ad7c4483272af8b85be09358b3f33f68a04a5c92c3d9b81bf6c99a0"
+      },
+      "restore": {
+        "status": "SNAPSHOT_VERIFIED_NOT_EXERCISED",
+        "path": "/home/ubuntu/.zeus/deploy-state/previous/admin/docker-compose.deploy.admin.snapshot.yml",
+        "sha256": "sha256:e6e471dd3b189d114c8da2d48ba24df12c05d8f607a8121281e225570bd0acf0"
+      },
+      "problems": [],
+      "verdict": "VERIFIED_CURRENT_BASELINE"
+    },
+    "ai": {
+      "unit": "ai",
+      "observedAt": "2026-12-03T05:32:01.929Z",
+      "topologySha256": "sha256:4bb7ef94bbf7b595a5b9b780bb0e4d358c4bf9bdd4c23b8971a4dd014832c165",
+      "composeSha256": "sha256:18885b50a757ef75e582c33c866a10d9f6c7995608fb2c978fa6c76214b8ada4",
+      "scopeSha256": "sha256:c8bdb8065c84e4b2b2d4cb2e5792c451054df42ee81e60117ea7f9542f757b93",
+      "images": [
+        {
+          "productId": "ai-workbench",
+          "registryReference": "ccr.ccs.tencentyun.com/zeus123/ai-workbench@sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
+          "manifestDigest": "sha256:5a3ba00c2d07f0f5be3518a9a8e8e9c5b904416831f8a2801ddb97ebccc89d24",
+          "platformManifestDigest": "sha256:eb2f7e297db0150e3f37079d027b03dc6d09d018ca8c493a46694e34b56eb165",
+          "configDigest": "sha256:8dd9c0cd820f92f2dd39ae43b7a785445ceaddba045e37f46e6d742746818727",
+          "platform": "linux/amd64",
+          "sourceRevision": "b7fd3a40412c76dd0723c3edf2e82a190a42f9e1"
+        }
+      ],
+      "containers": [
+        {
+          "containerId": "55bfb6459a280982c3eb85e2e83e8fb9e303bc437890ea30dda7470b066e25f3",
+          "composeProject": "zeus-ai-workbench",
+          "composeService": "ai-workbench",
+          "startedAt": "2026-12-02T09:15:50.668839878Z",
+          "running": true,
+          "health": "healthy",
+          "restartCount": 0
+        }
+      ],
+      "evidence": {
+        "registryVerificationSha256": "sha256:04b0eb6548cc7ffada2ba4cd6f0fa17d3fb54da603e8b3314c7b16988241c8a0",
+        "onlineAcceptanceSha256": null,
+        "runtimeInspectionSha256": "sha256:6ac2c6297996f76702aa83040ca8489dd584f8943ea508a244fd90e25bcdc052",
+        "restoreEvidenceSha256": "sha256:428725ef53ed38ca0bb36f42bcb9b9d172b265d691eb3659256d9aea0318dd07",
+        "historicalAssessmentSha256": "sha256:be51bf957ad7c4483272af8b85be09358b3f33f68a04a5c92c3d9b81bf6c99a0"
+      },
+      "restore": {
+        "status": "E3_QUALIFIED",
+        "path": "temp/deploy/production/ai/restore.json",
+        "sha256": "sha256:428725ef53ed38ca0bb36f42bcb9b9d172b265d691eb3659256d9aea0318dd07"
+      },
+      "problems": [],
+      "verdict": "VERIFIED_CURRENT_BASELINE"
+    }
+  },
+  "verdict": "VERIFIED_CURRENT_BASELINE",
+  "note": "Current identity is verified independently. Historical adoption proof remains incomplete and is not promoted by this report."
+}

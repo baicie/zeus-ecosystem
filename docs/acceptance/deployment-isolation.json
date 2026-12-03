@@ -1,27 +1,27 @@
 {
   "schema": "zeus.ecosystem.deployment-isolation/v1",
-  "candidateId": "sha256:6924faa98b28a0b6a57cc84f8fff62dc087e34d14445dd388ca3ff53d73790c4",
-  "toolingCommit": "a0baab60ef105cb346192d507c8aed5494b346fd",
+  "candidateId": "sha256:ebfbf990556aa75ac88523f9203965ea131b1fd2a00a604e227ed47be523ed90",
+  "toolingCommit": "3eb1893fc43202f612ddb3894de1950b52a1da00",
   "scopePolicySha256": "sha256:ef23191e4feddad358d26b49e54ad4d86fb82914602ebe9e2b0014df94ff02ba",
-  "measuredAt": "2026-12-03T02:56:55.899Z",
-  "runId": "r26final9",
+  "measuredAt": "2026-12-03T04:25:45.299Z",
+  "runId": "r26final11",
   "candidateImages": {
     "playground": {
       "base": "sha256:87e466d14e40a2200b2cb7ef67df7de6432dee7c8fe16a6b7300cfa52c946898",
-      "next": "sha256:45cb1159800e0a167d66eedeb3802f52690a6e12ce0e8b0ffe2221435c12a997",
-      "bad": "sha256:63c480d4224080421d7746d319624b77f6e0aa83e2ca052a7ffe10431d3ca5a1",
+      "next": "sha256:1946920782cf79c92c3e027dc08f0007c4109afd31bcf59147d0d37d7337a13e",
+      "bad": "sha256:d88ad02072181efe9ef81a6992bcbdb9511ad8841e420c7815f9dfd3a81d173d",
       "platform": "linux/arm64"
     },
     "admin": {
       "base": "sha256:2bdb09f685b7aaa0f847bfce84e7495361e27535775b98abeb897774507354e8",
-      "next": "sha256:19d4379e23c5079357b3a94f4eda56118e02de601e14a0ff63eefa1ad2724e15",
-      "bad": "sha256:1ddae2e6be9fef857dfb8aa1b78a0864705d7ab707e30c2e7c4472166358987a",
+      "next": "sha256:33e74128e658d083b5c97aaff9f95fe47d900764a215771eb1ff4ab99ca4dcb7",
+      "bad": "sha256:31aef7b14b4f5bdd0c74af8b5ecd449f847d2fd4ee8818ebd20b234e7ae047d2",
       "platform": "linux/arm64"
     },
     "ai-workbench": {
-      "base": "sha256:26d83461c46e4635a150feb66b9a5acb98edb2d53265db2f20ddcd880936f137",
-      "next": "sha256:d7e5139df995e7eb6ce52d7c3706a4ad311118c63345804d65c7d7299c29f8ec",
-      "bad": "sha256:ebdb02b5db2af84f630f4e3a6a09e22b663c52af9ec7b10af0549fa8444eb30c",
+      "base": "sha256:ce0ce8285f48cff5d0e90b9e299bf420f1a1957fe19a4f52c1e0affe55065dd4",
+      "next": "sha256:9226896d8d37f07d1f58bb2dfcdb08f4efb110fd19fb7d1d58d86a69cd3a7ab1",
+      "bad": "sha256:5e83b7cc4fee183058bc6d33046017c31e51bf0622e624324fc983ef86f8608c",
       "platform": "linux/arm64"
     }
   },
@@ -94,25 +94,25 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "playground-successful-deployment.events.log": "sha256:4c0e5a88d116d2686579302c35c0ff6cc8c0922cdec3a9a5d90b6e7df564526c",
-        "playground-successful-deployment.availability.jsonl": "sha256:cd221c91473987f146160074b244714eba19a70833766a21f83b06455d1a23a9",
-        "playground-successful-deployment.resources.json": "sha256:15ff8980cc03c9a0f326bdbe0a2776248887929f666b4ab606218e1ea0d0f496"
+        "playground-successful-deployment.events.log": "sha256:c8b6c8d55991dd67cadb463e22ae4fd1a8bf4536f7947949f87f9c834373b369",
+        "playground-successful-deployment.availability.jsonl": "sha256:ce94fbc32737724032a69de6e709bc5637bf74f4b7fddf2bbdfd1898e524ae1a",
+        "playground-successful-deployment.resources.json": "sha256:ecad416a9a68232f15d20a139cb7749693761f4ed342b5f88fe7564b504d971e"
       },
-      "dockerEventCount": 6,
+      "dockerEventCount": 9,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 16,
+        "samples": 15,
         "failures": 0,
-        "writes": 16,
+        "writes": 15,
         "database": {
           "before": {
-            "digest": "9cedc2f5a1a29803ebf0e810486143f70618ebebd80fb178ba794d4149f370f4",
-            "inode": 789
+            "digest": "d09047287ce01d95be465889b29a609e1c168069766e795470583f4ac75562ed",
+            "inode": 1594
           },
           "after": {
-            "digest": "9cedc2f5a1a29803ebf0e810486143f70618ebebd80fb178ba794d4149f370f4",
-            "inode": 789
+            "digest": "d09047287ce01d95be465889b29a609e1c168069766e795470583f4ac75562ed",
+            "inode": 1594
           }
         }
       },
@@ -132,11 +132,11 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "playground-candidate-startup-failure.events.log": "sha256:76c300824e675a68cc197b4c9751e5b37a00ef28482fc4b053f2978dcd2e1514",
-        "playground-candidate-startup-failure.availability.jsonl": "sha256:6458c10cbfe481559743dd4eba8efada53ee7ed466e158993cf4c1c1bb1955fa",
-        "playground-candidate-startup-failure.resources.json": "sha256:79c56663d1b334106682c81585133be8e44fdb960e5d9f3e4358ef042bf1dc18"
+        "playground-candidate-startup-failure.events.log": "sha256:6acda9c6d021ba5834d148e466fd89a75b8a1db5200141d4bb9d1e6f13a7fe57",
+        "playground-candidate-startup-failure.availability.jsonl": "sha256:4e432c61c2c4f6ffc0c6f9d80d43edd481c58b63ff67df9d6f9cd09a720cbf1e",
+        "playground-candidate-startup-failure.resources.json": "sha256:055ebda36dcdf45044071043f6f892f2c6359cb76dbf1688fe047bb6fd32bed0"
       },
-      "dockerEventCount": 15,
+      "dockerEventCount": 19,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
@@ -145,12 +145,12 @@
         "writes": 19,
         "database": {
           "before": {
-            "digest": "bb24b28bec9af67db370571bcc2024e70f818f27210cb1d1a470ebcfd64eadc5",
-            "inode": 831
+            "digest": "66c43b5cc1abd674895d223c1739e898faacd4092d5986fc480307f1c59ed142",
+            "inode": 1634
           },
           "after": {
-            "digest": "bb24b28bec9af67db370571bcc2024e70f818f27210cb1d1a470ebcfd64eadc5",
-            "inode": 831
+            "digest": "66c43b5cc1abd674895d223c1739e898faacd4092d5986fc480307f1c59ed142",
+            "inode": 1634
           }
         }
       },
@@ -170,25 +170,25 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "playground-after-health-failure.events.log": "sha256:6ea89685a05702e2602492d86281aeb799511c49abff3065282c3a1188b5aef3",
-        "playground-after-health-failure.availability.jsonl": "sha256:db397a84442694ae28eec542ba665a2f3867be936e3c3c5797ade2b6e1f1e3ae",
-        "playground-after-health-failure.resources.json": "sha256:f8adeaa2b31780beeb099127b71816f0968d77a3ec58e671e58f5b85f29f463c"
+        "playground-after-health-failure.events.log": "sha256:a3ef4167a6ec975f46971feff30c24165bbe955e44414b3300f36a61966d989a",
+        "playground-after-health-failure.availability.jsonl": "sha256:1848b7ef242e4d6ac6a9bef1cef62aeb3f31825a366e24a387151ba3776cacfa",
+        "playground-after-health-failure.resources.json": "sha256:caf0051d38412e9a6849b66d60e83fc20ff6abdcc4977340f380eaa620bc522b"
       },
-      "dockerEventCount": 16,
+      "dockerEventCount": 19,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 27,
+        "samples": 22,
         "failures": 0,
-        "writes": 27,
+        "writes": 22,
         "database": {
           "before": {
-            "digest": "5d1f6577432b9d179ab3255e5cd1c9205ab56f49c36a858523e99fae3560788c",
-            "inode": 879
+            "digest": "19920de7cf9bad3ac0cd9476696863b4de336587863357d081b57cfcb4558113",
+            "inode": 1682
           },
           "after": {
-            "digest": "5d1f6577432b9d179ab3255e5cd1c9205ab56f49c36a858523e99fae3560788c",
-            "inode": 879
+            "digest": "19920de7cf9bad3ac0cd9476696863b4de336587863357d081b57cfcb4558113",
+            "inode": 1682
           }
         }
       },
@@ -209,25 +209,25 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "playground-sigkill-after-previous-stop.events.log": "sha256:6ebcc5f0e3b8173dd87b819fbb8cd727f7b7c40e626fec428ac5468a8bf260e4",
-        "playground-sigkill-after-previous-stop.availability.jsonl": "sha256:9d5ac3fd066510572052fa8c6ee8432eaa1f47f14b18b70068c37b7986c5549b",
-        "playground-sigkill-after-previous-stop.resources.json": "sha256:31261000f971122ddde9664109ac678caff13f77aba34abed2f6b3f84492d403"
+        "playground-sigkill-after-previous-stop.events.log": "sha256:cc06b9a282fdde19332db71081b406294aa596b2fa8883c08258861afb7645a4",
+        "playground-sigkill-after-previous-stop.availability.jsonl": "sha256:f0b911e9666f70c6ba61f2691316b5d4093059d92b8eff1a7d8c524b2d7ade9a",
+        "playground-sigkill-after-previous-stop.resources.json": "sha256:5318169bc2f2f2267fcacc74cbc70198e290d9090695c2461638db2eb48895e2"
       },
-      "dockerEventCount": 2,
+      "dockerEventCount": 13,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 8,
+        "samples": 16,
         "failures": 0,
-        "writes": 8,
+        "writes": 16,
         "database": {
           "before": {
-            "digest": "921ee2cba46f7121d190d723394f5a70cc95948d39b83f75f291a4265f9f6925",
-            "inode": 943
+            "digest": "fbf173e90701260fcc029344a807764793fbdfb5510042e2c56db93301be31f0",
+            "inode": 1736
           },
           "after": {
-            "digest": "921ee2cba46f7121d190d723394f5a70cc95948d39b83f75f291a4265f9f6925",
-            "inode": 943
+            "digest": "fbf173e90701260fcc029344a807764793fbdfb5510042e2c56db93301be31f0",
+            "inode": 1736
           }
         }
       },
@@ -248,9 +248,48 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "playground-sigkill-before-acceptance-commit.events.log": "sha256:ad0f02bdb62403614ef284bfb101d7e43c83e819f85923ced90e520d8506d547",
-        "playground-sigkill-before-acceptance-commit.availability.jsonl": "sha256:0167a5ed4e27b2125baf3533f5e192410197c18b5d928ee91adb3497a0730d8a",
-        "playground-sigkill-before-acceptance-commit.resources.json": "sha256:2cd0062c5481b9c4f9e8fc108f0f8f27f693f7f7f042bae60bbb8c68cee4494b"
+        "playground-sigkill-before-acceptance-commit.events.log": "sha256:098a4be89e9467183b6ccca1c24c16f8f38918895f9c2be77cab625ed2d71d98",
+        "playground-sigkill-before-acceptance-commit.availability.jsonl": "sha256:9c7de6b830d6b5626d1384531178e931f7a611c6ffc19b92462bdf769b246854",
+        "playground-sigkill-before-acceptance-commit.resources.json": "sha256:5ae13ed2ec233519996156b1d02e41abc2c751724d9f08b914bf59baaac168d6"
+      },
+      "dockerEventCount": 19,
+      "targetVerified": true,
+      "sentinelUnchanged": true,
+      "availability": {
+        "samples": 26,
+        "failures": 0,
+        "writes": 26,
+        "database": {
+          "before": {
+            "digest": "c56dd31fac2252164a93b31c94ba281bf3308703fae5c10c6b44f859cf3de586",
+            "inode": 1778
+          },
+          "after": {
+            "digest": "c56dd31fac2252164a93b31c94ba281bf3308703fae5c10c6b44f859cf3de586",
+            "inode": 1778
+          }
+        }
+      },
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    },
+    {
+      "unit": "playground",
+      "scenario": "sigkill-during-recovery",
+      "targetAcceptance": "FAILED_AS_INJECTED",
+      "targetRecovery": "ROLLED_BACK",
+      "failureActuallyInjected": true,
+      "processKilled": true,
+      "killCheckpoint": "DURING_RECOVERY",
+      "candidateVariant": "next",
+      "foreignContainerEvents": [],
+      "foreignDataMutations": [],
+      "foreignContainerMutations": 0,
+      "foreignDataMutationCount": 0,
+      "observationFiles": {
+        "playground-sigkill-during-recovery.events.log": "sha256:6722acd744744be2da85b241f922e860f784299c6663f1406878c34ee78c2618",
+        "playground-sigkill-during-recovery.availability.jsonl": "sha256:0e5a096d72b424aa564fb8b0567f681e1676787830886b39d40f6aad4994fa50",
+        "playground-sigkill-during-recovery.resources.json": "sha256:ded8ace4451eb49211fd552dba681503a29e9a2ee120c058989476e637dcec67"
       },
       "dockerEventCount": 19,
       "targetVerified": true,
@@ -261,51 +300,12 @@
         "writes": 30,
         "database": {
           "before": {
-            "digest": "a82238e128120cd8e5cd760d2c9f5ab9b6f9ca163814e1eab50e3c3be871276a",
-            "inode": 969
+            "digest": "17f9c8c75edc111504b59e4dc1f8fbdf002ed16c41ad1681f757b82931f424f9",
+            "inode": 1840
           },
           "after": {
-            "digest": "a82238e128120cd8e5cd760d2c9f5ab9b6f9ca163814e1eab50e3c3be871276a",
-            "inode": 969
-          }
-        }
-      },
-      "foreignServicesAvailable": true,
-      "verdict": "PASS"
-    },
-    {
-      "unit": "playground",
-      "scenario": "sigkill-during-recovery",
-      "targetAcceptance": "FAILED_AS_INJECTED",
-      "targetRecovery": "ROLLED_BACK",
-      "failureActuallyInjected": true,
-      "processKilled": true,
-      "killCheckpoint": "DURING_RECOVERY",
-      "candidateVariant": "next",
-      "foreignContainerEvents": [],
-      "foreignDataMutations": [],
-      "foreignContainerMutations": 0,
-      "foreignDataMutationCount": 0,
-      "observationFiles": {
-        "playground-sigkill-during-recovery.events.log": "sha256:f2c6f0d98a2fa7ccca188ebe67507380eb4d24e14aac5f0efc31c50aefd5e469",
-        "playground-sigkill-during-recovery.availability.jsonl": "sha256:25410596b407f589b242ccb45a38ededf45a3052dc4f2a932aa20da81f493b01",
-        "playground-sigkill-during-recovery.resources.json": "sha256:c39ce6249e81ec9385107def1a62c265bb230a98aa52e551bbe80edc3a9f256b"
-      },
-      "dockerEventCount": 16,
-      "targetVerified": true,
-      "sentinelUnchanged": true,
-      "availability": {
-        "samples": 26,
-        "failures": 0,
-        "writes": 26,
-        "database": {
-          "before": {
-            "digest": "23f129c7153442a7c0e431cbb20fc6f2ad39fdeb9c45ee23a6ff5f7e4f4fb518",
-            "inode": 1039
-          },
-          "after": {
-            "digest": "23f129c7153442a7c0e431cbb20fc6f2ad39fdeb9c45ee23a6ff5f7e4f4fb518",
-            "inode": 1039
+            "digest": "17f9c8c75edc111504b59e4dc1f8fbdf002ed16c41ad1681f757b82931f424f9",
+            "inode": 1840
           }
         }
       },
@@ -325,15 +325,15 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "admin-successful-deployment.events.log": "sha256:ee5b8e6d33e7396ebcd84d9103ac1613ef2c132efb0200f3894be2ea1e97bd6f",
-        "admin-successful-deployment.availability.jsonl": "sha256:984017fc56bee158eec41784961a33314a655e01e1c67c264363662426586596",
-        "admin-successful-deployment.resources.json": "sha256:fdc0e80c8064d1ba25438a5c817884351f85b449d9e79b1ad589cf772db11826"
+        "admin-successful-deployment.events.log": "sha256:b1663d11518e346b1d24ab1a93cd0c2b7cd291e10d7efb4b65c22bc6e0160a57",
+        "admin-successful-deployment.availability.jsonl": "sha256:1fae1b49a015a39619060f6fdbf371151ce3f8de6a65062ffd91f0f504591d45",
+        "admin-successful-deployment.resources.json": "sha256:b4d6754cd65b3dcba5b989217cd59f5d6cb7c54d6c30068beeb53b1e36222ca4"
       },
       "dockerEventCount": 19,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 50,
+        "samples": 75,
         "failures": 0,
         "writes": null,
         "database": null
@@ -354,15 +354,15 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "admin-candidate-startup-failure.events.log": "sha256:88796ae4aef0147b01bfd1c860a58b921d5bc249edbc57e3117d3bebd5a70433",
-        "admin-candidate-startup-failure.availability.jsonl": "sha256:e44c3bd8c5bb3809a55315b69651f1c182c9dc781b9901b97a4c9d40ed2cc9ce",
-        "admin-candidate-startup-failure.resources.json": "sha256:e7bc603451a726202537e13541d97f9339a1bb52c27e467ff9bf21907348ecb9"
+        "admin-candidate-startup-failure.events.log": "sha256:f38319d61d28449ae8230803652b2ad98c521d8a42a8fec14217ce1c84da10aa",
+        "admin-candidate-startup-failure.availability.jsonl": "sha256:eb8ecbd5e254e9d7cb60e04ad51978af56a9dec79ce3f8dfe08d507027016418",
+        "admin-candidate-startup-failure.resources.json": "sha256:893b18c2067bd3ec5adfcd36585acec66c0350a113e16ce89487c8eb56b9a8db"
       },
-      "dockerEventCount": 24,
+      "dockerEventCount": 30,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 39,
+        "samples": 194,
         "failures": 0,
         "writes": null,
         "database": null
@@ -383,15 +383,15 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "admin-after-health-failure.events.log": "sha256:cad5d5744e1a282552b2dae7b8c7ee87577548a888956fb2a85e791a51883f25",
-        "admin-after-health-failure.availability.jsonl": "sha256:cb22d2a9e1afe5687e99e320ba7bb857ec2939d2705eec733d7891860c75929b",
-        "admin-after-health-failure.resources.json": "sha256:6754f193bf7aef8c8a69b6124efff1c9099645db80687b222fb1e136c435d39d"
+        "admin-after-health-failure.events.log": "sha256:117b13056c767ce2b6a999845623304549a6270708f757ef7c71094ff8a96517",
+        "admin-after-health-failure.availability.jsonl": "sha256:d9f9eb1dff8ff985790fbc1910579469add59c5440f422314699d2ec0d805564",
+        "admin-after-health-failure.resources.json": "sha256:09eabee540fac30b8ebb3e1146f968ba70f081f16559df678df59b4182c2daa1"
       },
       "dockerEventCount": 23,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 54,
+        "samples": 91,
         "failures": 0,
         "writes": null,
         "database": null
@@ -413,15 +413,15 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "admin-sigkill-after-previous-stop.events.log": "sha256:c71b7233bbd7dea46fda2a62d0d045cd6e15b799736069c57afb128706850627",
-        "admin-sigkill-after-previous-stop.availability.jsonl": "sha256:1a2fd8200c5ba78a4531697c0f73161bcb838c899f13765ae03cdac0843b114b",
-        "admin-sigkill-after-previous-stop.resources.json": "sha256:1688e6fd52bf924a2d84cec1935dd3cfb2613a0db1c1407a1e5ee57462403d38"
+        "admin-sigkill-after-previous-stop.events.log": "sha256:583b21f6bcc1fa7597a812d35cd4954f836195ecd65c0a9610f82ef0d699b13a",
+        "admin-sigkill-after-previous-stop.availability.jsonl": "sha256:69f738c0651105a4e47179c24fd2d7c68442ef2ab02541f1e80f315840c9efb8",
+        "admin-sigkill-after-previous-stop.resources.json": "sha256:3090aa679a2c5679103a5b6664fccec828d4e4c32e947fb70f9e27be15659831"
       },
       "dockerEventCount": 7,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 21,
+        "samples": 17,
         "failures": 0,
         "writes": null,
         "database": null
@@ -443,15 +443,15 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "admin-sigkill-before-acceptance-commit.events.log": "sha256:f0cb7d90b2a72f4a4fda46807d2a23c1a2909c59e17e4488e334d0de2116bb9c",
-        "admin-sigkill-before-acceptance-commit.availability.jsonl": "sha256:488aa10912bfb7f3e9d1c0ec2a6daa303e0a02be2abcfa2ae1c6b55a97be8b4a",
-        "admin-sigkill-before-acceptance-commit.resources.json": "sha256:a174d6ec22b2438180933c0f6cf92fa43b666ce62d767206a55c6b1f3cdb83c1"
+        "admin-sigkill-before-acceptance-commit.events.log": "sha256:45112ee4d13d808220aab687ef233e5fd67f9c6cf2c2320c35f2fca27c644f9c",
+        "admin-sigkill-before-acceptance-commit.availability.jsonl": "sha256:4bcda835c86abc4696ca1d2b8dfe2df87453dbb22fe0a2cca652efce83bf05a3",
+        "admin-sigkill-before-acceptance-commit.resources.json": "sha256:9eed28dba111aefef0bebdf60c70c15ef9052933f3dc8f40c32c9e67d0ec1335"
       },
       "dockerEventCount": 22,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 59,
+        "samples": 79,
         "failures": 0,
         "writes": null,
         "database": null
@@ -473,15 +473,15 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "admin-sigkill-during-recovery.events.log": "sha256:fdb2804541c8e5d6a612b3f8c74855de76a19eaf8b16b2799622f02fc67cca6e",
-        "admin-sigkill-during-recovery.availability.jsonl": "sha256:8e674af1c61e392ec998ea5af44fa16ceed2979db97c5d7b4901ad68ecac6b6e",
-        "admin-sigkill-during-recovery.resources.json": "sha256:9816734e6a08f7628970d273e6dcaec72134ca929c78c795448f560434ee290b"
+        "admin-sigkill-during-recovery.events.log": "sha256:ed531e851e576c0bd218519762f109875f6386c900bd3013a271ce7190aa7fbb",
+        "admin-sigkill-during-recovery.availability.jsonl": "sha256:769f5b3bac01a45e09e84a3ca9a424c98c67dedff187672a8aaf0d8f6831497c",
+        "admin-sigkill-during-recovery.resources.json": "sha256:717fc41e41de50176937eec7a9a5274cedbf329aa7da2f48dcd1b6309756dd64"
       },
-      "dockerEventCount": 25,
+      "dockerEventCount": 23,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 87,
+        "samples": 61,
         "failures": 0,
         "writes": null,
         "database": null
@@ -502,25 +502,25 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "ai-successful-deployment.events.log": "sha256:4719c94c3d67ea9ab11fa1551b8f9da3bf3c0a8b1527d87efd84700b3cf33377",
-        "ai-successful-deployment.availability.jsonl": "sha256:dfc9d8229842a44bdf54d2f38ebceda617539680f9521b247c5700ac7ee64a33",
-        "ai-successful-deployment.resources.json": "sha256:126a8fdc2e1bbd45c8b1c3b020725f82ddf169af13803a91ead66a3a82575d98"
+        "ai-successful-deployment.events.log": "sha256:16b3eb6dda2d68e83faa816513e698a50bbe653075c421be94f16828403c5914",
+        "ai-successful-deployment.availability.jsonl": "sha256:19187a17690e5a908e2d71883bbac0d747229a3fbe97ad9a89d428b979c470b2",
+        "ai-successful-deployment.resources.json": "sha256:0b1b68d0e5d7c5a210c51b108155e1dd26a3bfeec3a7bd77c7d1e777a86f75e3"
       },
       "dockerEventCount": 6,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 15,
+        "samples": 14,
         "failures": 0,
-        "writes": 15,
+        "writes": 14,
         "database": {
           "before": {
-            "digest": "ae4a3efe807b380fca35f72de687ed1ac1de0eb2a978abbe1af427098787c0ee",
-            "inode": 1196
+            "digest": "dcd69896a589d16733aaf7d9e5b5882925db7eab6edee6d71cd51194ba06bd63",
+            "inode": 2005
           },
           "after": {
-            "digest": "ae4a3efe807b380fca35f72de687ed1ac1de0eb2a978abbe1af427098787c0ee",
-            "inode": 1196
+            "digest": "dcd69896a589d16733aaf7d9e5b5882925db7eab6edee6d71cd51194ba06bd63",
+            "inode": 2005
           }
         }
       },
@@ -540,25 +540,25 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "ai-candidate-startup-failure.events.log": "sha256:595cb6cceca52a5f5da14247a5a1ba165b73894923e9fe3b29b8fd3066c39db5",
-        "ai-candidate-startup-failure.availability.jsonl": "sha256:c78455f57c76a97573576c6d312e30c910f283f0e70ee9f0e3f8814c7ff2072c",
-        "ai-candidate-startup-failure.resources.json": "sha256:cd31ca37674596192ec4504d1a50e7e914f7509af90572b04a6b1d0577ac26d8"
+        "ai-candidate-startup-failure.events.log": "sha256:be832c234140a19d29a6a802b7011e8e535325dd40d7148ae2666ce9b2c349f3",
+        "ai-candidate-startup-failure.availability.jsonl": "sha256:e8ffe5f2d02a61257b16f9ee1ac52b409c6e8265185ea8d8a3ced5ae79f0a6ed",
+        "ai-candidate-startup-failure.resources.json": "sha256:aaab0ce7b897396a3558523264e44c9609187557f834c4d43e1e35c714828ce3"
       },
-      "dockerEventCount": 18,
+      "dockerEventCount": 16,
       "targetVerified": true,
       "sentinelUnchanged": true,
       "availability": {
-        "samples": 21,
+        "samples": 20,
         "failures": 0,
-        "writes": 21,
+        "writes": 20,
         "database": {
           "before": {
-            "digest": "fce74a618667e98772dd2bf1926cb857b51579cc0709c8f962a841a4d45f0e0a",
-            "inode": 1236
+            "digest": "065811656733dd729ce4ed07401251418689c158a5abdb34a8b6a05f8bdfb487",
+            "inode": 2043
           },
           "after": {
-            "digest": "fce74a618667e98772dd2bf1926cb857b51579cc0709c8f962a841a4d45f0e0a",
-            "inode": 1236
+            "digest": "065811656733dd729ce4ed07401251418689c158a5abdb34a8b6a05f8bdfb487",
+            "inode": 2043
           }
         }
       },
@@ -578,126 +578,9 @@
       "foreignContainerMutations": 0,
       "foreignDataMutationCount": 0,
       "observationFiles": {
-        "ai-after-health-failure.events.log": "sha256:f6fc6628d02a31f90f566699b2625fd5490f5aa75ee8660a973e79ba72f4fa8b",
-        "ai-after-health-failure.availability.jsonl": "sha256:8bc75719bb9cc285b18c1d068115e578406d271e62bb56af5ccd6c998b419d3c",
-        "ai-after-health-failure.resources.json": "sha256:f97fd748bfc17a550ced94c8b3559a3625d446641abd602e1c770f9b0fb493ef"
-      },
-      "dockerEventCount": 16,
-      "targetVerified": true,
-      "sentinelUnchanged": true,
-      "availability": {
-        "samples": 25,
-        "failures": 0,
-        "writes": 25,
-        "database": {
-          "before": {
-            "digest": "f1ab1d14cb863108bf28c8e3690ed2019d4e520de0573b77ab49819b3e089d94",
-            "inode": 1288
-          },
-          "after": {
-            "digest": "f1ab1d14cb863108bf28c8e3690ed2019d4e520de0573b77ab49819b3e089d94",
-            "inode": 1288
-          }
-        }
-      },
-      "foreignServicesAvailable": true,
-      "verdict": "PASS"
-    },
-    {
-      "unit": "ai",
-      "scenario": "sigkill-after-previous-stop",
-      "targetAcceptance": "FAILED_AS_INJECTED",
-      "targetRecovery": "ROLLED_BACK",
-      "failureActuallyInjected": true,
-      "processKilled": true,
-      "killCheckpoint": "AFTER_ALL_PREVIOUS_STOPPED",
-      "candidateVariant": "next",
-      "foreignContainerEvents": [],
-      "foreignDataMutations": [],
-      "foreignContainerMutations": 0,
-      "foreignDataMutationCount": 0,
-      "observationFiles": {
-        "ai-sigkill-after-previous-stop.events.log": "sha256:706c00db33cd7f17e30a89c4da1a5ff084cd411b6e2aa3c9023d66b9254fd767",
-        "ai-sigkill-after-previous-stop.availability.jsonl": "sha256:387d179b3a30c396393bb48940949bc976f18efec99c5c5c984446e8c2f0a7da",
-        "ai-sigkill-after-previous-stop.resources.json": "sha256:3ca619d04a2f51efce436d19712dff0ac970086473588cc59915a864044991d4"
-      },
-      "dockerEventCount": 12,
-      "targetVerified": true,
-      "sentinelUnchanged": true,
-      "availability": {
-        "samples": 16,
-        "failures": 0,
-        "writes": 16,
-        "database": {
-          "before": {
-            "digest": "52d2ab30da80e363a9de2fe5d5de46b8f547cdfebcdcae5db6dc8709afa8e5d2",
-            "inode": 1348
-          },
-          "after": {
-            "digest": "52d2ab30da80e363a9de2fe5d5de46b8f547cdfebcdcae5db6dc8709afa8e5d2",
-            "inode": 1348
-          }
-        }
-      },
-      "foreignServicesAvailable": true,
-      "verdict": "PASS"
-    },
-    {
-      "unit": "ai",
-      "scenario": "sigkill-before-acceptance-commit",
-      "targetAcceptance": "FAILED_AS_INJECTED",
-      "targetRecovery": "ROLLED_BACK",
-      "failureActuallyInjected": true,
-      "processKilled": true,
-      "killCheckpoint": "BEFORE_ACCEPTANCE_COMMIT",
-      "candidateVariant": "next",
-      "foreignContainerEvents": [],
-      "foreignDataMutations": [],
-      "foreignContainerMutations": 0,
-      "foreignDataMutationCount": 0,
-      "observationFiles": {
-        "ai-sigkill-before-acceptance-commit.events.log": "sha256:3e80aa2cd64cbc1e746df1b78513caaa816ff339263018aac79ab46d1124d264",
-        "ai-sigkill-before-acceptance-commit.availability.jsonl": "sha256:f44d84e02cd449d774a8be77372861fa4dc8ad1dc9d9e1a4a2cbb1a16cf4a80a",
-        "ai-sigkill-before-acceptance-commit.resources.json": "sha256:4be8af71db3f520f5a6e7544cd38222fd1dc08e8d2dc57e3cd2c3ec51183204c"
-      },
-      "dockerEventCount": 16,
-      "targetVerified": true,
-      "sentinelUnchanged": true,
-      "availability": {
-        "samples": 24,
-        "failures": 0,
-        "writes": 24,
-        "database": {
-          "before": {
-            "digest": "e33eb21c58cc1f3f1153a8ccb34fe90ee222b202599a12fefc4da11bd28a9b5e",
-            "inode": 1390
-          },
-          "after": {
-            "digest": "e33eb21c58cc1f3f1153a8ccb34fe90ee222b202599a12fefc4da11bd28a9b5e",
-            "inode": 1390
-          }
-        }
-      },
-      "foreignServicesAvailable": true,
-      "verdict": "PASS"
-    },
-    {
-      "unit": "ai",
-      "scenario": "sigkill-during-recovery",
-      "targetAcceptance": "FAILED_AS_INJECTED",
-      "targetRecovery": "ROLLED_BACK",
-      "failureActuallyInjected": true,
-      "processKilled": true,
-      "killCheckpoint": "DURING_RECOVERY",
-      "candidateVariant": "next",
-      "foreignContainerEvents": [],
-      "foreignDataMutations": [],
-      "foreignContainerMutations": 0,
-      "foreignDataMutationCount": 0,
-      "observationFiles": {
-        "ai-sigkill-during-recovery.events.log": "sha256:70173e3634218a6c741a7a0b51f1027d24b422f4304bf37a8af06b7f58464b90",
-        "ai-sigkill-during-recovery.availability.jsonl": "sha256:5ec16ea24858f715849c311ef66085c0a4ed70d8973ce3318fed1194dda11195",
-        "ai-sigkill-during-recovery.resources.json": "sha256:3552b5c6f8150f354edf62e5278c7b9defe8b95499d4cd862b7669e70c823ea2"
+        "ai-after-health-failure.events.log": "sha256:ceb9646adeb54f100855413c82c3c10485c8ca6b1a4cce9457f77e70400f6ddc",
+        "ai-after-health-failure.availability.jsonl": "sha256:b6a4c27a32cc228708578b2be93588660ffc63d4ce394325f611e9a26cfdce85",
+        "ai-after-health-failure.resources.json": "sha256:7db4506a4138e7bcce66f094d2a2f3e5ef4882a2690b4cd92a0f48f75e101527"
       },
       "dockerEventCount": 16,
       "targetVerified": true,
@@ -708,12 +591,129 @@
         "writes": 27,
         "database": {
           "before": {
-            "digest": "617674b221451bec000c539de334fe7b78f7c19141ee7632ef5bd0df37ee9737",
-            "inode": 1448
+            "digest": "62d0e6fce592091c3b7e56dcddce680ed4e42441636316625c6c891a944aa459",
+            "inode": 2093
           },
           "after": {
-            "digest": "617674b221451bec000c539de334fe7b78f7c19141ee7632ef5bd0df37ee9737",
-            "inode": 1448
+            "digest": "62d0e6fce592091c3b7e56dcddce680ed4e42441636316625c6c891a944aa459",
+            "inode": 2093
+          }
+        }
+      },
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    },
+    {
+      "unit": "ai",
+      "scenario": "sigkill-after-previous-stop",
+      "targetAcceptance": "FAILED_AS_INJECTED",
+      "targetRecovery": "ROLLED_BACK",
+      "failureActuallyInjected": true,
+      "processKilled": true,
+      "killCheckpoint": "AFTER_ALL_PREVIOUS_STOPPED",
+      "candidateVariant": "next",
+      "foreignContainerEvents": [],
+      "foreignDataMutations": [],
+      "foreignContainerMutations": 0,
+      "foreignDataMutationCount": 0,
+      "observationFiles": {
+        "ai-sigkill-after-previous-stop.events.log": "sha256:49c3011d6d9fd96ecb2ad3f266204524e672381709c542f4a7b3a475aa9ecdda",
+        "ai-sigkill-after-previous-stop.availability.jsonl": "sha256:d4c075e57a9d5b0b08b6e6a2c9ef43e7ded174a0c886998fd528f0a6b839e88a",
+        "ai-sigkill-after-previous-stop.resources.json": "sha256:c681796293f317ddc3b66103e75f928cd1c77ec859d09703df7417c254ff3bee"
+      },
+      "dockerEventCount": 12,
+      "targetVerified": true,
+      "sentinelUnchanged": true,
+      "availability": {
+        "samples": 16,
+        "failures": 0,
+        "writes": 16,
+        "database": {
+          "before": {
+            "digest": "dc7f37b6166c72ced703b75ce2d3d03be7291042546ccfd90d52cb22775a1a21",
+            "inode": 2157
+          },
+          "after": {
+            "digest": "dc7f37b6166c72ced703b75ce2d3d03be7291042546ccfd90d52cb22775a1a21",
+            "inode": 2157
+          }
+        }
+      },
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    },
+    {
+      "unit": "ai",
+      "scenario": "sigkill-before-acceptance-commit",
+      "targetAcceptance": "FAILED_AS_INJECTED",
+      "targetRecovery": "ROLLED_BACK",
+      "failureActuallyInjected": true,
+      "processKilled": true,
+      "killCheckpoint": "BEFORE_ACCEPTANCE_COMMIT",
+      "candidateVariant": "next",
+      "foreignContainerEvents": [],
+      "foreignDataMutations": [],
+      "foreignContainerMutations": 0,
+      "foreignDataMutationCount": 0,
+      "observationFiles": {
+        "ai-sigkill-before-acceptance-commit.events.log": "sha256:f3b4e5e6a7936be4900bd1facacbdc0a67f8c4bb43aec0674119d01c232d747d",
+        "ai-sigkill-before-acceptance-commit.availability.jsonl": "sha256:994a55951908045773f349a9f22b390bbd932473841df882c79e698c0cdfa355",
+        "ai-sigkill-before-acceptance-commit.resources.json": "sha256:d1fc59c0aef1fecce2b7c820ac7e3da6e81d1bb0f79bbdea01aa30c179605aa2"
+      },
+      "dockerEventCount": 16,
+      "targetVerified": true,
+      "sentinelUnchanged": true,
+      "availability": {
+        "samples": 26,
+        "failures": 0,
+        "writes": 26,
+        "database": {
+          "before": {
+            "digest": "60b66a515fb1d0e13aa25553f659416dde4c76e34f22c3e94c0335c390b36580",
+            "inode": 2199
+          },
+          "after": {
+            "digest": "60b66a515fb1d0e13aa25553f659416dde4c76e34f22c3e94c0335c390b36580",
+            "inode": 2199
+          }
+        }
+      },
+      "foreignServicesAvailable": true,
+      "verdict": "PASS"
+    },
+    {
+      "unit": "ai",
+      "scenario": "sigkill-during-recovery",
+      "targetAcceptance": "FAILED_AS_INJECTED",
+      "targetRecovery": "ROLLED_BACK",
+      "failureActuallyInjected": true,
+      "processKilled": true,
+      "killCheckpoint": "DURING_RECOVERY",
+      "candidateVariant": "next",
+      "foreignContainerEvents": [],
+      "foreignDataMutations": [],
+      "foreignContainerMutations": 0,
+      "foreignDataMutationCount": 0,
+      "observationFiles": {
+        "ai-sigkill-during-recovery.events.log": "sha256:75d0ba87fe5f6c96aa07ab7b877b58869b6e0e9ff3df9be431d25e2f0be6294c",
+        "ai-sigkill-during-recovery.availability.jsonl": "sha256:9ab0d8674124dd0417890c79ee1db0dc6fd7bca231576c2c8c3fdff6e909fb16",
+        "ai-sigkill-during-recovery.resources.json": "sha256:f185a376763e62ef4206ba01d6f684361b187cbd8b649c9e1736ea2f85c86866"
+      },
+      "dockerEventCount": 16,
+      "targetVerified": true,
+      "sentinelUnchanged": true,
+      "availability": {
+        "samples": 26,
+        "failures": 0,
+        "writes": 26,
+        "database": {
+          "before": {
+            "digest": "c396251cca0949d4f071b16e1e5aa7beef474be46b029637067d829754aca8a0",
+            "inode": 2261
+          },
+          "after": {
+            "digest": "c396251cca0949d4f071b16e1e5aa7beef474be46b029637067d829754aca8a0",
+            "inode": 2261
           }
         }
       },

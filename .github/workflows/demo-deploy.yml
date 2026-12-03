@@ -730,9 +730,12 @@ jobs:
     needs: [snapshot, scope, candidate-set]
     if: needs.scope.outputs.mode == 'candidate' && needs.scope.outputs.any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # TCR uploads share one runner-side link; three concurrent image pushes
+    # starved the largest runtime layers past the old 60-minute limit.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include: ${{ fromJSON(needs.scope.outputs.matrix) }}
     steps:

@@ -167,8 +167,8 @@ export function validateApprovedPlan(plan) {
   return { errors }
 }
 
-export function readApprovedPlan(file) {
-  const plan = JSON.parse(fs.readFileSync(file, 'utf8'))
+export function readApprovedPlan(file, bytes = fs.readFileSync(file)) {
+  const plan = JSON.parse(bytes)
   const { errors } = validateApprovedPlan(plan)
   if (errors.length > 0) {
     throw new Error(`approved plan ${file} is invalid: ${errors.join('; ')}`)

@@ -91,6 +91,7 @@ export function inspectProductionContainers({ unit, products }) {
       imageReference: image?.RepoDigests?.find(entry => entry.includes('@')) ?? container.Config?.Image ?? '',
       configDigest: container.Image,
       wasRunning: container.State?.Running === true,
+      health: container.State?.Health?.Status,
       startedAt: container.State?.StartedAt,
       composeProject: container.Config?.Labels?.['com.docker.compose.project'],
       networks: Object.keys(container.NetworkSettings?.Networks ?? {}),

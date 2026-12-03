@@ -14,12 +14,14 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { sourceVerdict } from '../release/product-source.mjs'
 import { deploymentIsolationPasses, scopePolicyDigest } from './isolation-evidence.mjs'
+import { unitAdoptionProof } from './production-adoption.mjs'
+import { ADOPTION_ORDER } from './production-topology.mjs'
 import { OBSERVATION_FILE, observationProgress, readObservationJournals } from './observation-window.mjs'
 
 const ROOT = process.cwd()
@@ -323,56 +325,24 @@ function production(root) {
   if (!observation) return status('PRODUCTION_ACCEPTED', 'INCOMPLETE', 'no production observation')
   const latest = observation.samples?.at(-1)
   if (!latest) return status('PRODUCTION_ACCEPTED', 'INCOMPLETE', 'no production sample')
-  const unhealthy = (latest.containers ?? []).filter(
-    container => container.running !== true || container.health !== 'healthy' || container.restarts !== 0,
-  )
-  if (unhealthy.length > 0) {
-    return status(
-      'PRODUCTION_ACCEPTED',
-      'FAIL',
-      unhealthy.map(container => `${container.name} running=${container.running} health=${container.health} restarts=${container.restarts}`).join('; '),
-      ['temp/deploy/production/observation.json'],
-    )
+  const files = ['temp/deploy/production/adoption', OBSERVATION_FILE]
+  const receipts = ADOPTION_ORDER.map(unit => unitAdoptionProof(root, unit))
+  const problems = receipts.filter(receipt => receipt.problem)
+  if (problems.length) {
+    return status('PRODUCTION_ACCEPTED', problems.some(receipt => receipt.record) ? 'FAIL' : 'INCOMPLETE',
+      problems.map(({ unit, problem }) => `${unit}: ${problem}`).join('; '), files)
   }
-  const missing = ['playground', 'admin', 'ai'].filter(
-    unit => !existsSync(path.join(ROOT, 'temp/deploy/production/adoption', `${unit}.json`)),
-  )
-  if (missing.length > 0) {
-    return status(
-      'PRODUCTION_ACCEPTED',
-      'INCOMPLETE',
-      `adoption records not archived locally: ${missing.join(', ')}`,
-      ['temp/deploy/production/observation.json'],
-    )
-  }
-  const mismatched = []
-  for (const unit of ['playground', 'admin', 'ai']) {
-    const adopted = readJson(`temp/deploy/production/adoption/${unit}.json`)
-    const journal = readJson(`temp/deploy/production/adoption/${unit}.journal.json`)
-    if (!journal) {
-      mismatched.push(`${unit}: no archived journal`)
-      continue
-    }
-    if (adopted?.candidateId !== journal.candidateId) {
-      mismatched.push(
-        `${unit}: adopted ${String(adopted?.candidateId).slice(7, 19)} journal ${String(journal.candidateId).slice(7, 19)}`,
-      )
+  for (const { unit, record } of receipts) {
+    for (const product of Object.keys(record.products)) {
+      const expected = record.observed?.containers?.find(container => container.serviceId === product)
+      const actual = latest.containers?.find(container => container.id && container.id === expected?.containerId)
+      if (!actual?.running || actual.health !== 'healthy' || actual.restarts !== 0 ||
+          actual.image !== expected.imageId || latest.endpoints?.[unit] !== 200) {
+        return status('PRODUCTION_ACCEPTED', 'FAIL', `${unit}: latest observation differs from the accepted container`, files)
+      }
     }
   }
-  if (mismatched.length > 0) {
-    return status(
-      'PRODUCTION_ACCEPTED',
-      'FAIL',
-      `adoption records do not name their committed journal: ${mismatched.join('; ')}`,
-      ['temp/deploy/production/adoption', 'temp/deploy/production/observation.json'],
-    )
-  }
-  return status(
-    'PRODUCTION_ACCEPTED',
-    'PASS',
-    'three containers healthy, zero restarts, adoption records archived',
-    ['temp/deploy/production/observation.json', 'temp/deploy/production/adoption'],
-  )
+  return status('PRODUCTION_ACCEPTED', 'PASS', 'three healthy units match their committed receipts', files)
 }
 
 function observationStatus() {

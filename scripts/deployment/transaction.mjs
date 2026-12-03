@@ -119,7 +119,6 @@ export async function runDeploymentTransaction(options) {
      * where an operator has already cleaned up by hand and needs the record
      * gone; it is explicit because guessing wrong here loses the only map back.
      */
-    assertNoUnfinishedTransaction(options);
     /*
      * Tracks whether the journal exists yet, so the failure path does not try
      * to advance a record that was never created — a failure during
@@ -128,6 +127,7 @@ export async function runDeploymentTransaction(options) {
     const journalState = { active: false, deployId: deployId, candidateId: undefined };
     let report;
     try {
+        assertNoUnfinishedTransaction(options);
         /*
          * Everything that reads the host to decide what this deployment may
          * replace belongs under the same lock as the replacement.
@@ -249,7 +249,9 @@ export async function runDeploymentTransaction(options) {
          * date, and the operator needs to look and produce a new one rather
          * than see a generic failure.
          */
-        assertPlanIsCurrent(options, layout, previous);
+        // A replay of this exact committed plan has already matched its receipt and live containers.
+        // The approved "previous" images describe the original switch, before these containers existed.
+        if (!prepared?.alreadyCommitted) assertPlanIsCurrent(options, layout, previous);
         /*
          * Both read the *scoped* layout.
          *
@@ -318,6 +320,23 @@ export async function runDeploymentTransaction(options) {
          * that cannot be matched to the transaction that produced it.
          */
         reportBase.candidateId = journalState.candidateId;
+        // A verified no-op must not open a second journal for the running deployment.
+        if (prepared?.alreadyCommitted || (!options.captureAdoption && isAlreadyDeployed(options, layout, previous))) {
+            const acceptanceManifestFile = writeAcceptanceManifest(options, layout, runtime.envFile);
+            const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'already-deployed', runtime);
+            report = {
+                ...reportBase,
+                finishedAt: new Date().toISOString(),
+                status: 'ALREADY_DEPLOYED',
+                ...(prepared?.alreadyCommitted ? { committedDeployId: prepared.alreadyCommitted } : {}),
+                layoutDigest,
+                previous: summarizePrevious(previous),
+                acceptance,
+            };
+            writeTransactionReport(options, report);
+            console.log('STAGE2_ALREADY_DEPLOYED');
+            return report;
+        }
         /*
          * For a local run there is no layout *file* — `createLocalLayout`
          * builds the topology in memory — so the layout itself is written
@@ -350,6 +369,7 @@ export async function runDeploymentTransaction(options) {
             uiCommit: options.uiCommit,
             candidateId: journalState.candidateId,
             planSha256: options.planSha256,
+            releaseEvidence: options.releaseEvidence,
             layoutSha256: layoutDigest ?? sha256FileOrUndefined(journalLayoutFile),
             composeSha256: composeDigest,
             layoutFile: journalLayoutFile,
@@ -391,20 +411,6 @@ export async function runDeploymentTransaction(options) {
             });
             journalState.active = false;
             throw error;
-        }
-        if (isAlreadyDeployed(options, layout, previous)) {
-            const acceptance = await runAcceptance(options, layout, acceptanceManifestFile, 'already-deployed', runtime);
-            report = {
-                ...reportBase,
-                finishedAt: new Date().toISOString(),
-                status: 'ALREADY_DEPLOYED',
-                layoutDigest,
-                previous: summarizePrevious(previous),
-                acceptance,
-            };
-            writeTransactionReport(options, report);
-            console.log('STAGE2_ALREADY_DEPLOYED');
-            return report;
         }
         const backups = backupDatabases(previous, scoped, options.stateDir);
         /*
@@ -535,8 +541,10 @@ export async function runDeploymentTransaction(options) {
                 await waitForAdminHealth(layout);
             }
             injectFailure(options.failureInjection, 'after-acceptance');
+            const adoption = options.captureAdoption?.({ deployId, candidateId: journalState.candidateId, acceptance });
+            const acceptanceSha256 = acceptance.transactionFile ? sha256File(acceptance.transactionFile) : undefined;
             writeDeploymentState(options, layout, deployId);
-            advanceJournal(options.stateDir, deployId, 'COMMITTED');
+            advanceJournal(options.stateDir, deployId, 'COMMITTED', { acceptanceSha256, adoption });
             journalState.active = false;
             report = {
                 ...reportBase,
@@ -665,6 +673,18 @@ export async function runDeploymentTransaction(options) {
             throw Object.assign(new Error(failure), {
                 transactionReport: report,
             });
+        }
+        // The journal is terminal. A failed receipt write is retried from its frozen facts.
+        if (report.status === 'PASS' && options.onCommitted) {
+            try {
+                options.onCommitted(report);
+            } catch (error) {
+                report.status = 'COMMITTED_RECEIPT_PENDING';
+                report.failure = error instanceof Error ? error.message : String(error);
+                writeTransactionReport(options, report);
+                console.error(`COMMITTED_RECEIPT_PENDING: ${report.failure}`);
+                return report;
+            }
         }
         writeTransactionReport(options, report);
         if (options.mode === 'local' && !options.keepLocal) {
@@ -3342,10 +3362,9 @@ async function runAcceptance(options, layout, manifestFile, phase, runtime) {
      * to this transaction next to its journal and bind the adoption record to
      * that copy rather than to the mutable path.
      */
-    const transactionFile = path.join(
-        transactionDirectory(options.stateDir, options.deployId),
-        phase === 'candidate' ? 'acceptance.json' : 'acceptance.repeat.json',
-    );
+    const transactionFile = phase === 'already-deployed'
+        ? path.join(options.stateDir, 'reports', `${options.deployId}.acceptance.repeat.json`)
+        : path.join(transactionDirectory(options.stateDir, options.deployId), 'acceptance.json');
     writeJsonAtomic(transactionFile, report);
     if (report.decision !== expected) {
         throw new Error(`deployment acceptance failed: ${report.decision}`);

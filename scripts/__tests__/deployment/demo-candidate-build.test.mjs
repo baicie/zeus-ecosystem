@@ -182,13 +182,11 @@ test('the app record names the exact candidate and its packages', () => {
   assert.equal(CANDIDATE_LABEL, 'io.zeus.demo.candidate')
 })
 
-test('Playground plans carry no UI identity', () => {
+test('Playground plans carry no UI identity even when the set has UI packages', () => {
   const input = planInput({
     unit: 'playground',
     product: { productId: 'playground', buildArgs: [] },
   })
-  input.candidateSet.ui = null
-  input.candidateSet.sources.ui = null
   input.install.packages = [input.install.packages[0]]
   const plan = createPlan(input)
   assert.equal(plan.sources.ui, null)

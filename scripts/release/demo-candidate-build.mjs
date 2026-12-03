@@ -105,12 +105,14 @@ export function createPlan({
     expectedCoreCommit: candidateSet.sources?.core?.commit,
     expectedUiCommit: candidateSet.sources?.ui?.commit,
   })
+  const usesUi = unit === 'admin' || unit === 'ai'
+  const uiSource = usesUi ? normalized.sources.ui : null
   const buildArgs = productBuildArgs(product, environment)
   const id = candidateId({
     unit,
     ecosystemCommit,
     core: normalized.sources.core,
-    ui: normalized.sources.ui,
+    ui: uiSource,
     lockfileSha256: install.lockfileSha256,
     dockerfileSha256: sha256Hex(dockerfileSource),
     buildArgs,
@@ -139,11 +141,11 @@ export function createPlan({
     lockfileSha256: install.lockfileSha256,
     sources: {
       core: normalized.sources.core,
-      ui: normalized.sources.ui,
+      ui: uiSource,
     },
     versions: {
       core: normalized.core.coreVersion,
-      ui: normalized.ui
+      ui: usesUi && normalized.ui
         ? [...new Set(normalized.ui.packages.map(entry => entry.version))].sort().at(-1) ?? null
         : null,
     },

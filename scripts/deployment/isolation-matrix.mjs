@@ -41,9 +41,10 @@ import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
-import { adminBusinessDigest, observeCase } from './isolation-observer.mjs'
+import { observeCase } from './isolation-observer.mjs'
 
 const execAsync = promisify(execFile)
 async function runStage(args) {
@@ -978,18 +979,16 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
     ai: { ai: `http://127.0.0.1:${ports.workbench}/` },
   }
   const endpoints = Object.assign({}, ...foreignUnits.map(other => business[other.id]))
-  const database = path.join(dataRoot, 'admin/admin.sqlite')
   const history = path.join(dataRoot, 'ai', 'historical-workspace.txt')
   fs.writeFileSync(history, `${run}/${unit.id}/${scenario}\n`, { flag: 'wx' })
   const beforeHistory = directoryDigest(path.dirname(history))
   const adminIsForeign = unit.id !== 'admin'
-  const adminSideFiles = () => directoryDigest(path.dirname(database), ['admin.sqlite', 'admin.sqlite-wal', 'admin.sqlite-shm', 'admin.sqlite-journal'])
-  const beforeAdmin = adminIsForeign ? [adminBusinessDigest(database), adminSideFiles()] : null
+  const adminContainer = adminIsForeign ? containersFor(run).admin : undefined
   const prefix = path.join(outDir, `${unit.id}-${scenario}`)
   const eventsFile = `${prefix}.events.log`
   const samplesFile = `${prefix}.availability.jsonl`
   const watcher = startEvents(eventsFile)
-  const finishObserving = await observeCase({ endpoints, database: adminIsForeign ? database : undefined, file: samplesFile })
+  const finishObserving = await observeCase({ endpoints, adminContainer, file: samplesFile })
 
   try {
     /*
@@ -1247,7 +1246,6 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
   caseResult.availability = await finishObserving()
   const streamComplete = await watcher.stop()
 
-  const after = { ...snapshot(run), [sentinel]: containerState(sentinel) }
   const events = readEvents(eventsFile)
   /*
    * ## The target's containers are named, not prefix-matched
@@ -1284,10 +1282,9 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
       (event.image === targetImage.bad || event.image?.endsWith(`@${targetImage.bad}`) ||
        (event.image?.endsWith(':matrix-bad') && imageId(event.image) === targetImage.bad)))
   }
-  const target = after[targetName]
-  caseResult.targetVerified = target?.running === true && target.health === 'healthy' &&
-    target.image === (scenario === 'successful-deployment' ? targetImage.next : targetImage.base) &&
-    Object.values(business[unit.id]).every(url => httpOk(url))
+  const expectedTargetImage = scenario === 'successful-deployment' ? targetImage.next : targetImage.base
+  caseResult.targetVerified = await waitForTarget(targetName, expectedTargetImage, Object.values(business[unit.id]))
+  const after = { ...snapshot(run), [sentinel]: containerState(sentinel) }
   caseResult.sentinelUnchanged = Boolean(before[sentinel]?.running && after[sentinel]?.running && before[sentinel].id === after[sentinel].id)
   const historyFile = `${prefix}.resources.json`
   fs.writeFileSync(historyFile, JSON.stringify({ before, after }, null, 2) + '\n')
@@ -1309,8 +1306,14 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
   }
 
   if (directoryDigest(path.dirname(history)) !== beforeHistory) caseResult.foreignDataMutations.push('historical AI workspace changed')
-  if (adminIsForeign && (adminBusinessDigest(database) !== beforeAdmin[0] || adminSideFiles() !== beforeAdmin[1] ||
-      caseResult.availability.writes !== caseResult.availability.samples)) caseResult.foreignDataMutations.push('Admin database or write sequence changed')
+  if (adminIsForeign) {
+    const observed = caseResult.availability.database
+    if (!observed || observed.before.digest !== observed.after.digest ||
+        observed.before.inode !== observed.after.inode ||
+        caseResult.availability.writes !== caseResult.availability.samples) {
+      caseResult.foreignDataMutations.push('Admin database or write sequence changed')
+    }
+  }
   caseResult.foreignServicesAvailable = caseResult.availability.samples >= 2 && caseResult.availability.failures === 0
 
   if (!keep) downAll({ run, images, basePort, dataRoot, outDir })
@@ -1343,6 +1346,17 @@ function httpOk(url) {
   try {
     return execFileSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5', url], { encoding: 'utf8' }) === '200'
   } catch { return false }
+}
+
+async function waitForTarget(name, expectedImage, urls) {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    const state = containerState(name)
+    if (state?.running && state.health === 'healthy' && state.image === expectedImage && urls.every(httpOk)) {
+      return true
+    }
+    await sleep(1000)
+  }
+  return false
 }
 
 async function main() {

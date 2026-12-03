@@ -7,13 +7,14 @@ framework and Zeus UI.
 
 ## Status
 
-The validated pair is **Core `0.2.0-rc.5` + UI `0.1.0-beta.35`**, with
+The published pair is **Core `0.2.0-rc.8` + UI `0.2.0-rc.8`**, with
 `@zeus-js/vite-plugin` on its own `0.0.6` line.
 
-Three applications live here, all built from published packages only:
+The repository builds three production units and one reference service from published packages.
 
 | App | What it is |
 | --- | --- |
+| `apps/playground` | Native Lab and Web Component Studio with isolated browser previews |
 | `apps/ai-workbench` | The AI shell: conversation, BYOK, CSP boundary, replay surface |
 | `apps/ai-host` | The reference host behind it: SSE, commands, approvals, SQLite |
 | `apps/admin` | The product shell: router, query, i18n, users, forms, data grid |
@@ -33,17 +34,11 @@ PRODUCTION_ACCEPTED    a real deployment was accepted
 LEGACY_REMOVED         the old implementation is gone
 ```
 
-Admin reaches `DEPLOYMENT_REHEARSED` with a real cross-version rehearsal
-against the previously published image; the AI apps reach `IMAGE_VALIDATED`.
-None is `PRODUCTION_ACCEPTED` — no production deployment has happened, and the
-plan script refuses to produce a production plan at all.
-
-`VISUAL_VALIDATED` is the one stage nobody has finished, and the reason is
-narrow: the reference build decides its interface language differently from the
-current one, so seven of eight scenarios render in different languages and a
-pixel comparison would measure the translation. The eighth is compared.
-`DesignReview` needs a person looking at the screenshots, and a script that
-filled it in would be recording an opinion nobody holds.
+Playground, Admin and the BYOK Workbench are serving their production images.
+Three committed deployment journals record their switch times. The final acceptance review
+found that the candidate IDs in all three historical adoption receipts differ from those
+journals. The latest status report tracks the discrepancy, product evidence, the observation
+window and the retained Host assets. [R26.Final status](docs/r26-final-status.md)
 
 Page permissions, separately, are proven in a browser: `check:permissions`
 drives a viewer's session against a real server and asserts the disabled
@@ -121,11 +116,12 @@ containers, and removes only what it created.
 
 ## Documentation
 
-- [Delivery status](docs/delivery-status.md) — the three generated documents in prose: what is blocked, and by whom
+- [Current production and delivery status](docs/r26-final-status.md)
+- [Earlier delivery assessment](docs/delivery-status.md)
 - [Dependency policy](docs/dependency-policy.md)
 - [Compatibility matrix](docs/compatibility-matrix.json)
 - [Migration checklist](docs/migration-checklist.md) — the status vocabulary above
-- [Production cutover runbook](docs/production-cutover-runbook.md) — never executed; needs authorization
+- [Production cutover runbook](docs/production-cutover-runbook.md)
 - [Legacy cleanup manifest](docs/legacy-cleanup-manifest.md) — what Phase 7 will delete, and what it cannot
 - [App inventory](docs/demo-catalog.md)
 - [Architecture](docs/architecture.md)
@@ -140,9 +136,7 @@ npm run check:cutover-preflight -- --unit admin
 npm run check:cleanup -- --zeus ../zeus
 ```
 
-They report `BLOCKED` today, and that is the honest answer: no image from this
-repository has been pushed to a registry, no application is in production, and
-one build-configuration reference to the legacy app remains. A script that
-reported anything else would be describing a different repository.
+The current candidate and lifecycle reports record delivery, production acceptance and cleanup
+separately. [R26.Final lifecycle](docs/acceptance/r26-final-lifecycle.json)
 
 No production changes are permitted before explicit release/deployment approval.

@@ -303,6 +303,7 @@ function BuildBadge() {
         class="pg-build"
         data-testid="build-badge"
         data-deployment-id={build()!.deploymentId ?? ''}
+        aria-label={`Running build ${build()!.commit ?? 'unknown'}`}
         title={`Build ${build()!.commit ?? 'unknown'}`}
       >
         {build()!.applicationVersion ?? 'dev'} · {build()!.commit?.slice(0, 7) ?? 'unknown'}

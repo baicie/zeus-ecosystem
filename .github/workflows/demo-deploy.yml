@@ -738,7 +738,7 @@ jobs:
   build-candidate:
     name: Build candidate / ${{ matrix.unit }}
     needs: [snapshot, scope, candidate-set]
-    if: needs.scope.outputs.mode == 'candidate' && needs.scope.outputs.any == 'true'
+    if: always() && needs.scope.outputs.mode == 'candidate' && needs.scope.outputs.any == 'true'
     runs-on: ubuntu-24.04
     # TCR uploads share one runner-side link; three concurrent image pushes
     # starved the largest runtime layers past the old 60-minute limit.

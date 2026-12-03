@@ -222,6 +222,19 @@ jobs:
           chmod 600 "$HOME/.ssh/id_ed25519"
           printf '%s\n' "$ZEUS_DEMO_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
+      - name: Upload the deployment runtime
+        env:
+          COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          runtime_dir="/home/ubuntu/.zeus/deploy-state/demo/runtime/$COMMIT"
+          tar -czf - \
+            scripts/deployment/demo-deploy.mjs \
+            infra/deployment/production/playground/compose.yml \
+            infra/deployment/production/admin/compose.yml \
+            infra/deployment/production/ai/compose.yml \
+            | ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/id_ed25519" "$ZEUS_DEMO_HOST" \
+                "mkdir -p '$runtime_dir' && tar -xzf - -C '$runtime_dir'"
       - name: Capture the containers that must not restart
         run: |
           set -euo pipefail
@@ -274,10 +287,7 @@ jobs:
             echo "::group::Deploy $unit"
             if ssh -o BatchMode=yes -o IdentitiesOnly=yes -i "$HOME/.ssh/id_ed25519" "$ZEUS_DEMO_HOST" \
               "set -euo pipefail
-               cd /home/ubuntu/zeus-eco
-               test -z \"\$(git status --porcelain)\"
-               git fetch --quiet origin main
-               git checkout --quiet --detach $COMMIT
+               cd /home/ubuntu/.zeus/deploy-state/demo/runtime/$COMMIT
                mkdir -p /home/ubuntu/.zeus/deploy-state/demo
                flock -w 600 /home/ubuntu/.zeus/deploy-state/demo/deploy.lock \
                  node scripts/deployment/demo-deploy.mjs deploy" \

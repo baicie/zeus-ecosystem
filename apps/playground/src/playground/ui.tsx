@@ -286,9 +286,12 @@ function TopBar() {
  * Playground down.
  */
 function BuildBadge() {
-  const [build, setBuild] = createSignal<{ commit?: string; version?: string } | null>(null)
+  const [build, setBuild] = createSignal<{
+    commit?: string
+    applicationVersion?: string
+  } | null>(null)
 
-  void fetch('/build-info.json', { cache: 'no-store' })
+  void fetch('/deploy/deployment-info.json', { cache: 'no-store' })
     .then(response => (response.ok ? response.json() : null))
     .then(info => setBuild(info))
     .catch(() => undefined)
@@ -300,7 +303,7 @@ function BuildBadge() {
         data-testid="build-badge"
         title={`Build ${build()!.commit ?? 'unknown'}`}
       >
-        {build()!.version ?? 'dev'} · {build()!.commit?.slice(0, 7) ?? 'unknown'}
+        {build()!.applicationVersion ?? 'dev'} · {build()!.commit?.slice(0, 7) ?? 'unknown'}
       </span>
     </Show>
   )

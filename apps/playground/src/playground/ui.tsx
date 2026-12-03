@@ -109,7 +109,7 @@ function TopBar() {
           Z
         </span>
         <div>
-          <strong>Zeus Playground</strong>
+          <strong>Zeus Playground · Demo</strong>
           <span class="pg-brand-meta">
             <span>{t('brand.tagline')}</span>
             <BuildBadge />

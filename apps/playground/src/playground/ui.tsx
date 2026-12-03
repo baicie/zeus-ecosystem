@@ -102,6 +102,7 @@ export function PlaygroundShell() {
 }
 
 function TopBar() {
+  // The shared demo build keeps its environment label visible in the header.
   return (
     <header class="pg-toolbar">
       <div class="pg-brand">

@@ -48,16 +48,21 @@ async function collect(document, journals) {
   }
   const containers = await measure('containers', measureContainers, [])
   const database = await measure('admin database', () => measureAdmin(journals.admin.updatedAt), {})
-  const browser = await measure('browser', () => observeBrowser(layout, topology.host.measuredOn), {})
-  const endpoints = Object.fromEntries(document.units.map(({ unit }) => [unit, browser[unit]?.http ?? null]))
+  const browser = await measure('browser', () => observeBrowser(layout, topology.host.measuredOn), null)
+  const endpoints = Object.fromEntries(document.units.map(({ unit }) => [unit, browser?.[unit]?.http ?? null]))
+  const invalid = measurementErrors.length > 0
   const sample = {
     at: new Date().toISOString(), containers, endpoints, adminIntegrity: database.integrity ?? null,
     loginAudit: { since: journals.admin.updatedAt, successful: database.successfulLogins ?? null, denied: database.deniedLogins ?? null },
-    browser, anomalies: measurementErrors,
+    browser, valid: !invalid, anomalies: [],
+    ...(invalid ? { measurementErrors } : {}),
   }
-  sample.anomalies.push(...sampleProblems(sample, document.units))
+  if (!invalid) sample.anomalies = sampleProblems(sample, document.units)
   document.samples.push(sample)
-  if (sample.anomalies.length) document.anomalies.push({ at: sample.at, problems: sample.anomalies })
+  if (invalid) {
+    document.measurementFailures = [...(document.measurementFailures ?? []), { at: sample.at, problems: measurementErrors }]
+  }
+  else if (sample.anomalies.length) document.anomalies.push({ at: sample.at, problems: sample.anomalies })
   return sample
 }
 
@@ -99,10 +104,11 @@ async function main() {
       console.log(progress.units.map(unit => `${unit.unit} ${unit.elapsedHours.toFixed(2)}h`).join(', '))
       console.log(`sample anomalies: ${sample.anomalies.length}; history: ${document.anomalies.length}`)
       if (sample.anomalies.length) console.error(sample.anomalies.join('\n'))
+      if (!sample.valid) console.error('measurement unavailable; this sample is excluded from the observed window')
       if (progress.complete) return
       const remaining = Date.parse(progress.earliestCompletion) - Date.now()
       if (!watch || remaining <= 0) {
-        if (sample.anomalies.length || remaining <= 0) process.exitCode = 1
+        if (sample.anomalies.length || !sample.valid || remaining <= 0) process.exitCode = sample.valid ? 1 : 2
         return
       }
       await sleep(Math.min(3_600_000, remaining))

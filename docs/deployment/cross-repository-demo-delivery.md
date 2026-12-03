@@ -1,6 +1,6 @@
 # Zeus 跨仓库 Demo 全自动交付设计
 
-2026-12-03 · 已实现并完成首次三单元候选部署；语义变更与完整故障演练继续由日常交付覆盖。R27 的 ecosystem → Demo 链路已验收结项。本文定义 Core 和 UI 接入后的交付方式。 [R27 验收](../r27-demo-status.md) · [当前 Demo 运行手册](demo-continuous-delivery.md)
+2026-12-03 · 已实现并完成真实三仓联调：三单元候选部署、语义范围传播、漏通知补跑、docs-only/旧 run 防护和真实回滚均通过。R27 的 ecosystem → Demo 链路已验收结项。本文定义 Core 和 UI 接入后的交付方式。 [R27 验收](../r27-demo-status.md) · [当前 Demo 运行手册](demo-continuous-delivery.md)
 
 ## 实施状态
 
@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 1 | Core/UI 候选器、候选清单、临时 overrides/lockfile、依赖来源验证 | 已实现；Admin/AI 联合 UI 闭包 31 包构建成功，三单元本地 `linux/amd64` 镜像均健康启动，Playground WASM 契约 PASS |
 | 2 | 三仓快照、主机基线、累计范围、候选镜像身份、host expected/lastSuccessful、post-build recheck | 已实现；Node 单测、`actionlint` 与隔离回滚演练通过 |
-| 3 | Core/UI `main` 通知、ecosystem 定时补跑、GitHub App 变量入口 | 工作流已实现；GitHub App 已安装，Core/UI 通知均成功触发；三单元候选镜像已发布、部署并通过公网身份回读 |
-| 4 | 重复事件、漏通知、docs-only、过期候选和回滚 | 重复触发、docs-only 与过期候选已实测通过；漏通知补跑、语义变更传播和真实回滚演练待后续变更覆盖 |
+| 3 | Core/UI `main` 通知、ecosystem 定时补跑、GitHub App 变量入口 | 已通过：Core/UI 通知成功；Core 运行时 + UI Button + ecosystem 单应用改动均真实触发；范围传播与三单元候选部署通过 |
+| 4 | 重复事件、漏通知、docs-only、过期候选和回滚 | 已通过：重复、docs-only、过期候选、旧 run 重排和真实回滚均实测；仅 Admin 数据库/AI 浏览器数据比对和 GitHub `schedule` 直接观测留作补充证据 |
 
 实现落点：
 

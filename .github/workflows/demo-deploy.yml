@@ -258,6 +258,7 @@ jobs:
       mode: ${{ needs.snapshot.outputs.mode }}
       units: ${{ steps.scope.outputs.units }}
       matrix: ${{ steps.scope.outputs.matrix }}
+      candidateMatrix: ${{ steps.scope.outputs.candidateMatrix }}
       any: ${{ steps.scope.outputs.any }}
       blocked: ${{ steps.scope.outputs.blocked }}
       paused: ${{ steps.scope.outputs.paused }}
@@ -329,6 +330,7 @@ jobs:
           {
             echo "units=$(jq -c '.units' temp/demo-scope/scope.json)"
             echo "matrix=$(jq -c '.matrix' temp/demo-scope/scope.json)"
+            echo "candidateMatrix=$(jq -c '[.units[] | {unit: .}]' temp/demo-scope/scope.json)"
             echo "any=$(jq -r '(.units | length) > 0' temp/demo-scope/scope.json)"
             echo "blocked=$(jq -c '.blocked' temp/demo-scope/scope.json)"
             echo "paused=$(jq -c '.paused' temp/demo-scope/scope.json)"
@@ -427,7 +429,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.scope.outputs.matrix) }}
+        include: ${{ fromJSON(needs.scope.outputs.candidateMatrix) }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

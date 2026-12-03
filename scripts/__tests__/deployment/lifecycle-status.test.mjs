@@ -9,8 +9,8 @@ import { describe, test } from 'node:test'
 import {
   deploymentToolingVerdict,
   isolationReportProblems,
-  observationProgress,
 } from '../../deployment/lifecycle-status.mjs'
+import { observationProgress } from '../../deployment/observation-window.mjs'
 import {
   REQUIRED_SCENARIOS,
   buildIsolationReport,
@@ -205,36 +205,109 @@ describe('re-deriving the formal isolation evidence', () => {
 })
 
 describe('the observation window is per unit', () => {
+  const imageDigest = `sha256:${'a'.repeat(64)}`
+  const units = [
+    ['playground', 'playground', '08:04:36', '08:05:09.779'],
+    ['admin', 'admin', '08:30:40', '08:30:43.118'],
+    ['ai', 'workbench', '09:15:50', '09:15:59.374'],
+  ].map(([unit, key, start, commit], index) => ({
+    unit, key, container: key === 'workbench' ? 'zeus-ai-workbench' : `zeus-${key}`,
+    containerId: String(index + 1).repeat(64),
+    imageDigest, restartsAtStart: 0, startedAt: `2026-12-02T${start}Z`, committedAt: `2026-12-02T${commit}Z`,
+  }))
+  const journals = Object.fromEntries(units.map(unit => [unit.unit, {
+    schema: 'zeus.deployment-journal/v1', mode: 'online', deploymentUnit: unit.unit,
+    phase: 'COMMITTED', deployId: `deploy-${unit.unit}`, updatedAt: unit.committedAt,
+    images: { [unit.key]: imageDigest }, scope: { containerNames: { [unit.key]: unit.container } },
+  }]))
+  const deadline = '2026-12-04T09:15:59.374Z'
+  function sample(at) {
+    return {
+      at, endpoints: { playground: 200, admin: 200, ai: 200 }, adminIntegrity: 'ok', anomalies: [],
+      loginAudit: { since: units[1].committedAt, successful: 0, denied: 0 },
+      browser: {
+        playground: { http: 200, sandboxHttp: 200, csp: true, compileErrors: 0, previewReady: true, pageErrors: 0, failedResponses: 0, failedRequests: 0 },
+        admin: { http: 200, loginForm: true, apiHealthy: true, anonymousSessionStatus: 401, anonymousSettingsStatus: 401, pageErrors: 0, failedResponses: 0, failedRequests: 0 },
+        ai: { http: 200, byokComposer: true, vaultRoundTrip: true, conversationRoundTrip: true, unexpectedHostRequests: 0, connectSrc: ["'self'"], pageErrors: 0, failedResponses: 0, failedRequests: 0 },
+      },
+      containers: units.map(unit => ({
+        name: `/${unit.container}`, id: unit.containerId, startedAt: unit.startedAt, image: imageDigest,
+        running: true, health: 'healthy', restarts: 0,
+      })),
+    }
+  }
   const observation = {
+    schema: 'zeus.ecosystem.production-observation/v1',
     status: 'COMPLETE',
     minimumHours: 48,
     startedAt: '2026-12-02T08:04:36Z',
-    units: [
-      { unit: 'playground', startedAt: '2026-12-02T08:04:36Z' },
-      { unit: 'admin', startedAt: '2026-12-02T08:30:40Z' },
-      { unit: 'ai', startedAt: '2026-12-02T09:15:50Z' },
-    ],
+    units, anomalies: [], samples: [sample('2026-12-02T10:00:00Z'), sample(deadline)],
   }
+  const progress = (document, evidence = journals) =>
+    observationProgress(document, Date.parse('2026-12-05T00:00:00Z'), evidence)
 
-  test('the earliest unit reaching 48h does not complete the period', () => {
-    const progress = observationProgress(observation, Date.parse('2026-12-04T08:04:36Z'))
-    assert.equal(progress.complete, false)
-    assert.ok(progress.elapsedHours < 48)
-    assert.equal(progress.units.find(entry => entry.unit === 'ai').elapsedHours < 47, true)
+  test('the last container reaching 48h still precedes its journal commit boundary', () => {
+    const last = sample('2026-12-04T09:15:50Z')
+    const result = progress({ ...observation, samples: [observation.samples[0], last] })
+    assert.equal(result.complete, false)
+    assert.ok(result.elapsedHours < 48)
+    assert.equal(result.earliestCompletion, deadline)
   })
 
-  test('the period completes only when the last unit reaches 48h', () => {
-    const progress = observationProgress(observation, Date.parse('2026-12-04T09:15:50Z'))
-    assert.equal(progress.complete, true)
-    assert.equal(progress.elapsedHours >= 48, true)
+  test('actual samples on both sides of the boundary close an open observation', () => {
+    const result = progress({ ...observation, status: 'IN_PROGRESS' })
+    assert.equal(result.complete, true)
+    assert.equal(result.elapsedHours, 48)
+    assert.equal(result.observedThrough, deadline)
   })
 
-  test('a missing unit start is refused rather than guessed', () => {
-    const progress = observationProgress(
-      { ...observation, units: observation.units.slice(0, 2) },
-      Date.parse('2026-12-04T09:15:50Z'),
-    )
-    assert.equal(progress.complete, false)
-    assert.ok(progress.problems.some(problem => problem.includes('ai')))
+  test('a closed flag, wall clock or single late sample cannot certify a window', () => {
+    for (const samples of [[], [observation.samples[0]], [sample(deadline)]]) {
+      assert.equal(progress({ ...observation, samples }).complete, false)
+    }
+    const beforeCommit = sample('2026-12-02T09:15:50Z')
+    assert.equal(progress({ ...observation, samples: [beforeCommit, sample(deadline)] }).complete, false)
+  })
+
+  test('the exact units and matching committed image journals are required', () => {
+    for (const changes of [{ phase: 'ROLLED_BACK' }, { deploymentUnit: 'admin' }, { images: {} }, { updatedAt: '' }]) {
+      assert.equal(progress(observation, { ...journals, ai: { ...journals.ai, ...changes } }).complete, false)
+    }
+    assert.equal(progress({ ...observation, units: units.slice(0, 2) }).complete, false)
+    assert.equal(progress({ ...observation, units: [...units, units[0]] }).complete, false)
+  })
+
+  test('incomplete samples, drift and recorded anomalies prevent automatic closure', () => {
+    for (const change of [
+      { containers: [] }, { endpoints: {} }, { adminIntegrity: 'unknown' },
+      { anomalies: ['admin restarted'] }, { at: '2026-12-06T00:00:00Z' },
+      { containers: sample(deadline).containers.map(container => ({ ...container, image: 'changed' })) },
+      { containers: sample(deadline).containers.map(container => ({ ...container, id: undefined })) },
+      { loginAudit: { since: units[1].committedAt, successful: null, denied: 0 } },
+    ]) {
+      assert.equal(progress({ ...observation, samples: [observation.samples[0], { ...sample(deadline), ...change }] }).complete, false)
+    }
+  })
+
+  test('old samples may omit IDs, but a change between two measured IDs is drift', () => {
+    const legacy = { ...observation.samples[0], browser: undefined, loginAudit: undefined }
+    legacy.containers = legacy.containers.map(({ id, ...container }) => container)
+    const real = sample('2026-12-03T10:00:00Z')
+    const unpinned = units.map(({ containerId, ...unit }) => unit)
+    const input = { ...observation, units: unpinned, samples: [legacy, real, sample(deadline)] }
+    assert.equal(progress(input).complete, true)
+    input.samples.at(-1).containers[0].id = 'f'.repeat(64)
+    assert.equal(progress(input).complete, false)
+  })
+
+  test('legacy HTTP samples remain in the history and cannot certify missing browser measurements', () => {
+    const early = { ...observation.samples[0], browser: undefined }
+    const late = { ...sample(deadline), browser: undefined }
+    assert.equal(progress({ ...observation, samples: [early, late] }).complete, false)
+    assert.equal(progress({ ...observation, samples: [early, observation.samples[0], sample(deadline)] }).complete, false)
+    const during = sample('2026-12-03T10:00:00Z')
+    assert.equal(progress({ ...observation, samples: [early, during, sample(deadline)] }).complete, true)
+    const missingAi = { ...sample(deadline), browser: { ...during.browser, ai: {} } }
+    assert.equal(progress({ ...observation, samples: [during, missingAi] }).complete, false)
   })
 })

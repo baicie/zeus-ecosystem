@@ -259,6 +259,10 @@ schema `zeus.ecosystem.ai-rehearsal/v1`，`passed=true`：
 更早的 `0362d3b` 上五个 Workflow 也 success；首次 Published consumer 运行
 `47024087412` 在 `Install browsers` 卡住并取消，随后同 HEAD 重跑
 `47027897365` success。取消记录保留为基础设施异常，不写成产品失败。
+其后的 docs/evidence 提交 `a1db4f4` 上五个 Workflow 同样全部 success：
+Repository policy `47036080269`、App images `47036080388`、AI Apps
+`47036080339`、Published Core consumer smoke `47036080289`、Published consumer
+`47036080271`。
 `BYOK Restore E3` 在 `0b99364` 上 success（run `46966250025`）。
 
 正式或可复核证据：

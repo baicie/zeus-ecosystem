@@ -37,13 +37,22 @@
  * prepares them from the registry — see its header for why they are pulled
  * rather than built here.
  */
-import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import { promisify } from 'node:util'
+
+import { adminBusinessDigest, observeCase } from './isolation-observer.mjs'
+
+const execAsync = promisify(execFile)
+async function runStage(args) {
+  try { return await execAsync(process.execPath, args, { cwd: ROOT, maxBuffer: 8 * 1024 * 1024 }) }
+  catch (error) { return { stdout: error.stdout, stderr: error.stderr, status: error.code } }
+}
 
 import { nginxContractOf, playgroundComposeFiles } from './playground-nginx-contract.mjs'
-import { REQUIRED_SCENARIOS } from './isolation-evidence.mjs'
+import { REQUIRED_SCENARIOS, scopePolicyDigest } from './isolation-evidence.mjs'
 
 /**
  * The contract, with the failure mode named.
@@ -171,60 +180,6 @@ function unstartableImage(product, candidateId) {
   return created
 }
 
-/**
- * Whether a container belongs to a matrix stack.
- *
- * ## Why this asks Docker instead of reading the name
- *
- * A name heuristic cannot answer it. Production's containers are
- * `zeus-playground`, `zeus-admin`, `zeus-ai-host` and `zeus-ai-workbench`; a
- * matrix stack is `zeus-<run>-playground` and so on. Distinguishing them by
- * segment count works until it does not — `zeus-ai-workbench` is a production
- * name whose last two segments are `ai-workbench`, and a first attempt at this
- * classified it as a matrix container. Deleting on that answer would have
- * removed the running AI workbench.
- *
- * The compose project label is what a matrix stack actually is: every one is
- * created with `--project-name zeus-<run>-<unit>`, and the project name is the
- * one thing an operator cannot change without recreating the container.
- *
- * ## The rule
- *
- * A matrix project is `zeus-<run>-<unit>` where `unit` is one of the three
- * matrix units and `run` is not the literal production project. Production's
- * projects are `zeus-playground`, `zeus-admin` and `zeus-ai-workbench`, whose
- * names have no separate run segment.
- */
-function isMatrixContainer(name) {
-  const raw = tryDocker(['inspect', name, '--format', '{{index .Config.Labels "com.docker.compose.project"}}'])
-  if (!raw) return false
-  const match = /^zeus-(.+)-(playground|admin|ai)$/.exec(raw)
-  if (!match) return false
-  /*
-   * `zeus-ai-workbench` does not match: the pattern requires the last segment
-   * to be `playground`, `admin` or `ai`, and that name ends in `workbench`.
-   * The explicit exclusion below covers the case where a run id happens to be
-   * `ai` — `zeus-ai-workbench` would then parse as run `ai`, unit `workbench`,
-   * which is not a matrix unit either.
-   */
-  return !PRODUCTION_PROJECTS.has(raw)
-}
-
-/** Whether any container still publishes this port. */
-function portIsPublished(port) {
-  const rows = tryDocker(['ps', '--format', '{{.Ports}}']) ?? ''
-  return rows.split('\n').some(line => line.includes(`:${port}->`))
-}
-
-/** A blocking pause, so the wait above does not need the async caller. */
-function AtomicsWait(ms) {
-  const shared = new Int32Array(new SharedArrayBuffer(4))
-  Atomics.wait(shared, 0, 0, ms)
-}
-
-/** The compose projects production runs. Never a matrix stack. */
-const PRODUCTION_PROJECTS = new Set(['zeus-playground', 'zeus-admin', 'zeus-ai-workbench'])
-
 /** Every container whose name starts with this run's prefix. */
 function runContainers(run) {
   const names = tryDocker(['ps', '-a', '--format', '{{.Names}}'])?.split('\n').filter(Boolean) ?? []
@@ -243,6 +198,8 @@ function containerState(name) {
     running: value.State.Running,
     health: value.State.Health?.Status ?? null,
     project: value.Config.Labels?.['com.docker.compose.project'],
+    networks: Object.keys(value.NetworkSettings?.Networks ?? {}).sort(),
+    mounts: value.Mounts.map(({ Type, Source, Destination, RW }) => ({ Type, Source, Destination, RW })),
     service: value.Config.Labels?.['com.docker.compose.service'],
   }
 }
@@ -252,7 +209,7 @@ function snapshot(run) {
 }
 
 /** A digest of a directory's contents, so any restore of any file is visible. */
-function directoryDigest(directory) {
+function directoryDigest(directory, excluded = []) {
   if (!fs.existsSync(directory)) return 'absent'
   const hash = createHash('sha256')
   const walk = relative => {
@@ -267,6 +224,7 @@ function directoryDigest(directory) {
     entries.sort((left, right) => (left.name < right.name ? -1 : left.name > right.name ? 1 : 0))
     for (const entry of entries) {
       const next = relative ? path.join(relative, entry.name) : entry.name
+      if (excluded.includes(next)) continue
       if (entry.isDirectory()) {
         hash.update(`d:${next}\n`)
         walk(next)
@@ -294,10 +252,11 @@ function startEvents(file) {
   fs.writeFileSync(file, '')
   const fd = fs.openSync(file, 'a')
   const proc = spawn('docker', [
-    'events',
+    'events', '--since', new Date().toISOString(), '--filter', 'type=container',
     '--format',
-    '{{.Time}}\t{{.Type}}\t{{.Action}}\t{{.Actor.Attributes.name}}\t{{.Actor.ID}}',
+    '{{.Time}}\t{{.Type}}\t{{.Action}}\t{{.Actor.Attributes.name}}\t{{.Actor.ID}}\t{{.Actor.Attributes.image}}',
   ])
+  const closed = new Promise((resolve, reject) => { proc.once('close', resolve); proc.once('error', reject) })
   let buffer = ''
   proc.stdout.on('data', chunk => {
     buffer += chunk.toString()
@@ -307,10 +266,11 @@ function startEvents(file) {
   })
   return {
     async stop() {
-      proc.kill('SIGTERM')
-      await new Promise(resolve => proc.on('close', resolve))
+      const wasRunning = proc.exitCode === null && proc.signalCode === null && proc.kill('SIGTERM')
+      await closed
       if (buffer) fs.writeSync(fd, `${buffer}\n`)
       fs.closeSync(fd)
+      return wasRunning
     },
   }
 }
@@ -318,14 +278,13 @@ function startEvents(file) {
 const INTERRUPTING = new Set(['stop', 'die', 'kill', 'destroy', 'rename', 'restart', 'pause'])
 
 function readEvents(file) {
-  if (!fs.existsSync(file)) return []
   return fs
     .readFileSync(file, 'utf8')
     .split('\n')
     .filter(Boolean)
     .map(line => {
-      const [time, type, action, name, id] = line.split('\t')
-      return { time, type, action, name, id }
+      const [time, type, action, name, id, image] = line.split('\t')
+      return { time, type, action, name, id, image }
     })
     .filter(event => event.type === 'container')
 }
@@ -951,7 +910,7 @@ function recoveryVerdict(recoveryFile) {
   return 'UNKNOWN'
 }
 
-async function runCase({ unit, scenario = 'successful-deployment', run, images, basePort, outDir, keep, baseTopology }) {
+async function runCase({ unit, scenario = 'successful-deployment', run, images, basePort, outDir, keep, baseTopology, sentinel }) {
   /*
    * ## Each case gets its own data directories
    *
@@ -961,7 +920,7 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
    * stack: `Admin database has no users`. The data directories are part of
    * what a deployment owns, so they are part of what a case owns.
    */
-  const dataRoot = path.join(outDir, `data-${unit.id}`)
+  const dataRoot = path.join(outDir, `data-${unit.id}-${scenario}`)
   fs.mkdirSync(path.join(dataRoot, 'admin'), { recursive: true })
   fs.mkdirSync(path.join(dataRoot, 'ai'), { recursive: true })
   fs.chmodSync(path.join(dataRoot, 'admin'), 0o777)
@@ -991,46 +950,8 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
   for (const port of Object.values(portsFor(basePort))) {
     const holder = portraits.split('\n').find(line => line.includes(`:${port}->`))
     if (holder) {
-      /*
-       * A leftover from a previous matrix run is this matrix's to remove; the
-       * container's name says which run it came from, and the run id is in it.
-       * Anything else holding the port is somebody else's and stops the matrix
-       * with the name of the process rather than a compose error.
-       */
       const holderName = holder.split('\t')[0]
-      /*
-       * A leftover from *any* matrix run is this matrix's to remove.
-       *
-       * The run id changes every invocation, so a run that died before its
-       * own `downAll` holds the ports under a name the next invocation does
-       * not recognise — and every retry then fails on the previous attempt's
-       * container. The prefix and the `-<unit>` shape are what identify a
-       * matrix stack; the run id is not.
-       *
-       * The check is still narrow: a container must both start with `zeus-`
-       * and be one of this matrix's unit names. Production's containers are
-       * `zeus-playground`, `zeus-admin` and `zeus-ai-workbench` — no run id
-       * segment — and a production container can never match.
-       */
-      if (isMatrixContainer(holderName)) {
-        tryDocker(['rm', '-f', holderName])
-        /*
-         * Removing a container does not release its port at the same instant:
-         * the daemon's proxy for the published binding lets go a moment later.
-         * Failing on `docker ps` while the kernel has already released the
-         * socket — and the reverse — makes a retry impossible to interrupt at
-         * the wrong time. Wait for the port itself, not for the container.
-         */
-        for (let attempt = 0; attempt < 30; attempt += 1) {
-          if (!portIsPublished(port)) break
-          AtomicsWait(500)
-        }
-        if (portIsPublished(port)) {
-          throw new Error(`port ${port} is still held after removing ${holderName}`)
-        }
-      } else {
-        throw new Error(`port ${port} is held by ${holderName} before ${unit.id}; the matrix does not take ports from other stacks`)
-      }
+      throw new Error(`port ${port} is held by ${holderName}; choose free ports for this run`)
     }
   }
 
@@ -1048,19 +969,27 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
    */
   upBaseline({ run, images, basePort, dataRoot, outDir })
 
-  const before = snapshot(run)
+  const before = { ...snapshot(run), [sentinel]: containerState(sentinel) }
   const foreignUnits = UNITS.filter(other => other.id !== unit.id)
-  const beforeData = Object.fromEntries(
-    foreignUnits
-      .map(other => {
-        const digest = directoryDigest(path.join(dataRoot, other.id === 'admin' ? 'admin' : 'ai'))
-        return [other.id, digest]
-      })
-      .filter(([, digest]) => digest !== undefined),
-  )
-
-  const eventsFile = path.join(outDir, `${unit.id}.events.log`)
+  const ports = portsFor(basePort)
+  const business = {
+    playground: { playground: `http://127.0.0.1:${ports.playgroundHost}/`, sandbox: `http://127.0.0.1:${ports.playgroundSandbox}/sandbox.html` },
+    admin: { admin: `http://127.0.0.1:${ports.admin}/api/health` },
+    ai: { ai: `http://127.0.0.1:${ports.workbench}/` },
+  }
+  const endpoints = Object.assign({}, ...foreignUnits.map(other => business[other.id]))
+  const database = path.join(dataRoot, 'admin/admin.sqlite')
+  const history = path.join(dataRoot, 'ai', 'historical-workspace.txt')
+  fs.writeFileSync(history, `${run}/${unit.id}/${scenario}\n`, { flag: 'wx' })
+  const beforeHistory = directoryDigest(path.dirname(history))
+  const adminIsForeign = unit.id !== 'admin'
+  const adminSideFiles = () => directoryDigest(path.dirname(database), ['admin.sqlite', 'admin.sqlite-wal', 'admin.sqlite-shm', 'admin.sqlite-journal'])
+  const beforeAdmin = adminIsForeign ? [adminBusinessDigest(database), adminSideFiles()] : null
+  const prefix = path.join(outDir, `${unit.id}-${scenario}`)
+  const eventsFile = `${prefix}.events.log`
+  const samplesFile = `${prefix}.availability.jsonl`
   const watcher = startEvents(eventsFile)
+  const finishObserving = await observeCase({ endpoints, database: adminIsForeign ? database : undefined, file: samplesFile })
 
   try {
     /*
@@ -1209,11 +1138,7 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
         checkpointDirectory,
       })
     } else {
-      result = spawnSync(process.execPath, deploymentArgs, {
-        cwd: ROOT,
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
-      })
+      result = await runStage(deploymentArgs)
     }
     /*
      * ## What a failure scenario is supposed to produce
@@ -1254,7 +1179,8 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
     const killed = Boolean(killCheckpoint && result.killed && result.signal === 'SIGKILL')
     const injected = Boolean(INJECTION_FOR_SCENARIO[scenario])
     const saidPass = transactionReport?.status === 'PASS'
-    caseResult.failureActuallyInjected = injected || killed
+    caseResult.failureActuallyInjected = killed || (scenario === 'after-health-failure' &&
+      transactionReport?.failure?.includes('injected deployment failure at after-health'))
     caseResult.processKilled = killed
     if (killCheckpoint) caseResult.killCheckpoint = killCheckpoint
     caseResult.targetAcceptance = killed
@@ -1289,18 +1215,14 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
        * whether the unit came back.
        */
       const recoveryOut = path.join(deploymentOut, 'recover')
-      const recovery = spawnSync(
-        process.execPath,
-        [
+      const recovery = await runStage([
           path.join(ROOT, 'scripts/deploy.mjs'),
           'recover',
           '--state-dir',
           path.join(outDir, `state-${unit.id}-${scenario}`),
           '--out',
           recoveryOut,
-        ],
-        { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
-      )
+        ])
       caseResult.recoveryDecision = recoveryVerdict(path.join(recoveryOut, 'recovery.json'))
       caseResult.targetRecovery = caseResult.recoveryDecision
       caseResult.detail = `${output}${recovery.stdout ?? ''}${recovery.stderr ?? ''}`.slice(-1200)
@@ -1322,9 +1244,10 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
     caseResult.detail = `${error?.stdout ?? ''}${error?.stderr ?? ''}${error?.message ?? error}`.slice(-1200)
   }
 
-  await watcher.stop()
+  caseResult.availability = await finishObserving()
+  const streamComplete = await watcher.stop()
 
-  const after = snapshot(run)
+  const after = { ...snapshot(run), [sentinel]: containerState(sentinel) }
   const events = readEvents(eventsFile)
   /*
    * ## The target's containers are named, not prefix-matched
@@ -1351,9 +1274,27 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
   const targetContainers = new Set([owned[keyOfUnit[unit.id]]])
   const foreignNames = new Set(Object.keys(before).filter(name => !targetContainers.has(name)))
 
+  const targetName = owned[keyOfUnit[unit.id]]
+  const targetEvents = events.filter(event => event.name === targetName)
+  const targetImage = images[unit.products[0]]
+  caseResult.dockerEventCount = streamComplete ? targetEvents.length : 0
+  if (scenario === 'candidate-startup-failure') {
+    // The failed container must actually have run the selected bad image.
+    caseResult.failureActuallyInjected = targetEvents.some(event => event.action === 'die' &&
+      (event.image === targetImage.bad || event.image?.endsWith(`@${targetImage.bad}`) ||
+       (event.image?.endsWith(':matrix-bad') && imageId(event.image) === targetImage.bad)))
+  }
+  const target = after[targetName]
+  caseResult.targetVerified = target?.running === true && target.health === 'healthy' &&
+    target.image === (scenario === 'successful-deployment' ? targetImage.next : targetImage.base) &&
+    Object.values(business[unit.id]).every(url => httpOk(url))
+  caseResult.sentinelUnchanged = Boolean(before[sentinel]?.running && after[sentinel]?.running && before[sentinel].id === after[sentinel].id)
+  const historyFile = `${prefix}.resources.json`
+  fs.writeFileSync(historyFile, JSON.stringify({ before, after }, null, 2) + '\n')
+  caseResult.observationFiles = Object.fromEntries([eventsFile, samplesFile, historyFile].map(file => [path.basename(file), sha256OfFile(file)]))
   for (const event of events) {
     if (!INTERRUPTING.has(event.action)) continue
-    if (foreignNames.has(event.name)) caseResult.foreignContainerEvents.push(`${event.action}:${event.name}`)
+    if (foreignNames.has(event.name) || [...foreignNames].some(name => before[name]?.id === event.id)) caseResult.foreignContainerEvents.push(`${event.action}:${event.name}`)
   }
 
   for (const name of foreignNames) {
@@ -1363,26 +1304,21 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
     else if (now.id !== was.id) caseResult.foreignContainerEvents.push(`${name}: id changed`)
     else if (now.startedAt !== was.startedAt) caseResult.foreignContainerEvents.push(`${name}: restarted`)
     else if (now.image !== was.image) caseResult.foreignContainerEvents.push(`${name}: image changed`)
+    else if (['restartCount', 'project', 'networks', 'mounts'].some(key => JSON.stringify(now[key]) !== JSON.stringify(was[key]))) caseResult.foreignContainerEvents.push(`${name}: runtime identity changed`)
     else if (!now.running) caseResult.foreignContainerEvents.push(`${name}: not running`)
   }
 
-  for (const other of foreignUnits) {
-    const key = other.id === 'admin' ? 'admin' : 'ai'
-    if (directoryDigest(path.join(dataRoot, key)) !== beforeData[other.id]) {
-      caseResult.foreignDataMutations.push(`${other.id}:${key}`)
-    }
-  }
-
-  caseResult.foreignServicesAvailable = foreignUnits.every(other =>
-    httpOk(portsFor(basePort)[other.id === 'playground' ? 'playgroundHost' : other.id === 'admin' ? 'admin' : 'workbench']),
-  )
+  if (directoryDigest(path.dirname(history)) !== beforeHistory) caseResult.foreignDataMutations.push('historical AI workspace changed')
+  if (adminIsForeign && (adminBusinessDigest(database) !== beforeAdmin[0] || adminSideFiles() !== beforeAdmin[1] ||
+      caseResult.availability.writes !== caseResult.availability.samples)) caseResult.foreignDataMutations.push('Admin database or write sequence changed')
+  caseResult.foreignServicesAvailable = caseResult.availability.samples >= 2 && caseResult.availability.failures === 0
 
   if (!keep) downAll({ run, images, basePort, dataRoot, outDir })
 
   const clean =
     caseResult.foreignContainerEvents.length === 0 &&
     caseResult.foreignDataMutations.length === 0 &&
-    caseResult.foreignServicesAvailable
+    caseResult.foreignServicesAvailable && caseResult.targetVerified && caseResult.sentinelUnchanged && caseResult.dockerEventCount > 0
   /*
    * A failure scenario passes when the injection happened and the unit came
    * back — the point of the scenario is the recovery, not the deployment.
@@ -1397,45 +1333,20 @@ async function runCase({ unit, scenario = 'successful-deployment', run, images, 
    */
   const RECOVERED = new Set(['ROLLED_BACK', 'NOTHING_TO_ROLL_BACK'])
   const targetOk = INJECTION_FOR_SCENARIO[scenario]
-    ? caseResult.targetAcceptance === 'FAILED_AS_INJECTED' && RECOVERED.has(caseResult.targetRecovery)
+    ? caseResult.failureActuallyInjected && caseResult.targetAcceptance === 'FAILED_AS_INJECTED' && RECOVERED.has(caseResult.targetRecovery)
     : caseResult.targetAcceptance === 'PASS'
   caseResult.verdict = targetOk && clean ? 'PASS' : 'FAIL'
   return caseResult
 }
 
-function httpOk(port) {
-  if (!port) return false
-  const result = execFileSync(
-    'curl',
-    ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5', `http://127.0.0.1:${port}/`],
-    { encoding: 'utf8' },
-  )
-  return /^(2|3)/.test(result) || result === '401' || result === '403'
+function httpOk(url) {
+  try {
+    return execFileSync('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '5', url], { encoding: 'utf8' }) === '200'
+  } catch { return false }
 }
 
 async function main() {
   return mainBody()
-}
-
-/**
- * Removes whatever a previous run of this namespace left behind.
- *
- * The matrix stops with a precise message when the ports are taken, but a run
- * that died before its `downAll` leaves containers that hold them — and an
- * operator's next step should be to fix the deployment, not to work out which
- * of four containers is the leftover. Matched by the run's own name, so a
- * parallel matrix on the same host is untouched.
- */
-function cleanNamespace(run) {
-  const names = tryDocker(['ps', '-a', '--format', '{{.Names}}'])?.split('\n').filter(Boolean) ?? []
-  const mine = names.filter(name => name.startsWith(`zeus-${run}-`))
-  if (mine.length > 0) {
-    tryDocker(['rm', '-f', ...mine])
-    console.log(`# removed ${mine.length} container(s) left by ${run}`)
-  }
-  const networks = tryDocker(['network', 'ls', '--format', '{{.Name}}'])?.split('\n').filter(Boolean) ?? []
-  const myNetworks = networks.filter(name => name.startsWith(`zeus-${run}-`))
-  if (myNetworks.length > 0) tryDocker(['network', 'rm', ...myNetworks])
 }
 
 async function mainBody() {
@@ -1544,7 +1455,7 @@ async function mainBody() {
    * attributed by name — two deployments running at once would interleave
    * their events and neither could be blamed for what it did.
    */
-  cleanNamespace(run)
+  if (runContainers(run).length) throw new Error(`run namespace ${run} is occupied`)
 
   /*
    * ## Every unit, every scenario
@@ -1564,21 +1475,28 @@ async function mainBody() {
     ? UNITS.filter(unit => requestedUnits.includes(unit.id))
     : UNITS
   const diagnosticOnly = Boolean(requestedUnits?.length || requestedScenarios?.length)
-  for (const unit of selectedUnits) {
-    console.log(`# ${unit.id}`)
-    for (const scenario of scenariosFor(unit.id).filter(
-      entry => !requestedScenarios?.length || requestedScenarios.includes(entry),
-    )) {
-      const entry = await runCase({ unit, scenario, run, images, basePort, outDir, keep: false, baseTopology })
-      cases.push(entry)
-      console.log(
-        `  ${scenario}: ${entry.verdict} target=${entry.targetAcceptance} recovery=${entry.targetRecovery} ` +
-          `foreign=${entry.foreignContainerEvents.length} data=${entry.foreignDataMutations.length} available=${entry.foreignServicesAvailable}`,
-      )
-      for (const event of entry.foreignContainerEvents) console.log(`    EVENT ${event}`)
-      for (const mutation of entry.foreignDataMutations) console.log(`    DATA ${mutation}`)
-      if (entry.verdict !== 'PASS' && entry.detail) console.log(`    DETAIL ${entry.detail.slice(-400)}`)
+  const sentinel = `isolation-${run}-sentinel`
+  const sentinelId = docker(['run', '-d', '--name', sentinel, '--network', 'none', '--read-only',
+    '--entrypoint', '/bin/sleep', images.playground.base, '86400'])
+  try {
+    for (const unit of selectedUnits) {
+      console.log(`# ${unit.id}`)
+      for (const scenario of scenariosFor(unit.id).filter(
+        entry => !requestedScenarios?.length || requestedScenarios.includes(entry),
+      )) {
+        const entry = await runCase({ unit, scenario, run, images, basePort, outDir, keep: false, baseTopology, sentinel })
+        cases.push(entry)
+        console.log(
+          `  ${scenario}: ${entry.verdict} target=${entry.targetAcceptance} recovery=${entry.targetRecovery} ` +
+            `foreign=${entry.foreignContainerEvents.length} data=${entry.foreignDataMutations.length} available=${entry.foreignServicesAvailable}`,
+        )
+        for (const event of entry.foreignContainerEvents) console.log(`    EVENT ${event}`)
+        for (const mutation of entry.foreignDataMutations) console.log(`    DATA ${mutation}`)
+        if (entry.verdict !== 'PASS' && entry.detail) console.log(`    DETAIL ${entry.detail.slice(-400)}`)
+      }
     }
+  } finally {
+    docker(['rm', '-f', sentinelId])
   }
 
   const report = {
@@ -1587,6 +1505,8 @@ async function mainBody() {
       .update(JSON.stringify(images))
       .digest('hex')}`,
     toolingCommit: gitHead(),
+    candidateImages: images,
+    scopePolicySha256: scopePolicyDigest(fs.readFileSync(path.join(ROOT, 'scripts/deployment/deployment-scope.mjs'), 'utf8')),
     run,
     generatedAt: new Date().toISOString(),
     platform: {

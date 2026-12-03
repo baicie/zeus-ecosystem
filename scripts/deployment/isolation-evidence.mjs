@@ -112,6 +112,16 @@ export const SCENARIOS = Object.freeze({
   'sigkill-during-recovery': { injection: 'sigkill', at: 'during-recovery' },
 })
 
+function observedDuringCase(row) {
+  const observation = row.availability
+  const files = ['events.log', 'availability.jsonl', 'resources.json']
+  return Number.isInteger(row.dockerEventCount) && row.dockerEventCount > 0 &&
+    row.targetVerified === true && row.sentinelUnchanged === true &&
+    Number.isInteger(observation?.samples) && observation.samples >= 2 && observation.failures === 0 &&
+    (row.unit === 'admin' ? observation.writes === null : observation.writes === observation.samples) &&
+    files.every(suffix => /^sha256:[0-9a-f]{64}$/.test(row.observationFiles?.[`${row.unit}-${row.scenario}.${suffix}`]))
+}
+
 /**
  * Whether a matrix report is evidence.
  *
@@ -131,6 +141,9 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
   const seenCases = new Set()
   for (const entry of cases) {
     const key = `${entry?.unit}\u0000${entry?.scenario}`
+    if (!expectedUnits.includes(entry?.unit) || !REQUIRED_SCENARIOS[entry.unit]?.includes(entry.scenario)) {
+      problems.push(`unexpected isolation case ${entry?.unit}/${entry?.scenario}`)
+    }
     if (seenCases.has(key)) problems.push(`${entry?.unit}/${entry?.scenario} appears more than once`)
     seenCases.add(key)
   }
@@ -152,6 +165,8 @@ export function deploymentIsolationPasses(report, { expectedUnits = Object.keys(
        * the Docker event stream, and the directive refuses exactly that
        * substitution: silence is not evidence of no mutation.
        */
+      if (!observedDuringCase(match)) problems.push(`${unit}/${scenario}: missing or failed in-flight observations`)
+      if (match.verdict === 'FAIL') problems.push(`${unit}/${scenario}: measured case failed`)
       if (!Array.isArray(match.foreignContainerEvents)) {
         problems.push(`${unit}/${scenario}: no foreign container event record`)
       } else if (match.foreignContainerEvents.length > 0) {
@@ -272,10 +287,12 @@ export function buildIsolationReport({
      * is the substitution Task C8 refuses. The counts below stay for readers;
      * the arrays are what the validator re-reads.
      */
-    foreignContainerEvents: [...(entry.foreignContainerEvents ?? [])],
-    foreignDataMutations: [...(entry.foreignDataMutations ?? [])],
-    foreignContainerMutations: (entry.foreignContainerEvents ?? []).length,
-    foreignDataMutationCount: (entry.foreignDataMutations ?? []).length,
+    foreignContainerEvents: entry.foreignContainerEvents ?? null,
+    foreignDataMutations: entry.foreignDataMutations ?? null,
+    foreignContainerMutations: entry.foreignContainerEvents?.length ?? null,
+    foreignDataMutationCount: entry.foreignDataMutations?.length ?? null,
+    observationFiles: entry.observationFiles, dockerEventCount: entry.dockerEventCount,
+    targetVerified: entry.targetVerified, sentinelUnchanged: entry.sentinelUnchanged, availability: entry.availability,
     foreignServicesAvailable: entry.foreignServicesAvailable === true,
     /*
      * The same rule the pass/fail check applies, in one expression: a
@@ -288,8 +305,8 @@ export function buildIsolationReport({
         ? entry.targetAcceptance === 'PASS'
         : entry.targetAcceptance === 'FAILED_AS_INJECTED' &&
           RECOVERED_OUTCOMES.includes(entry.targetRecovery)) &&
-      (entry.foreignContainerEvents ?? []).length === 0 &&
-      (entry.foreignDataMutations ?? []).length === 0 &&
+      entry.foreignContainerEvents?.length === 0 && entry.foreignDataMutations?.length === 0 &&
+      entry.verdict !== 'FAIL' && observedDuringCase(entry) &&
       entry.foreignServicesAvailable === true
         ? 'PASS'
         : 'FAIL',
@@ -315,6 +332,7 @@ export function buildIsolationReport({
     scopePolicySha256,
     measuredAt,
     runId: matrixReport?.run ?? null,
+    candidateImages: matrixReport?.candidateImages ?? null,
     platform: matrixReport?.platform ?? null,
     composeTemplates: matrixReport?.composeTemplates ?? null,
     requiredScenarios: matrixReport?.requiredScenarios ?? REQUIRED_SCENARIOS,

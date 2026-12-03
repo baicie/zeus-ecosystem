@@ -11,6 +11,12 @@ apps/*/reports/
 # Every run writes a new one and they are meant to be evidence, not source.
 temp/
 
+# Candidate tarballs are assembled per run. Keep the directory present because
+# all three Dockerfiles copy it before dependency installation.
+/.demo-candidates/*
+!/.demo-candidates/.gitkeep
+infra/contracts/demo-candidate.json
+
 # Host runtime state: the SQLite database the app creates on first start.
 apps/ai-host/.data/
 apps/*/dist/

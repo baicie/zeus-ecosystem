@@ -36,6 +36,7 @@ ENV ZEUS_APP_COMMIT=${ZEUS_APP_COMMIT}
 
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json .npmrc ./
 COPY apps/playground/package.json apps/playground/package.json
+COPY .demo-candidates ./.demo-candidates
 
 RUN pnpm install --frozen-lockfile --filter @zeus-ecosystem/playground...
 
@@ -89,8 +90,12 @@ FROM nginx:1.29-alpine AS runtime
 
 ARG ZEUS_APP_COMMIT
 ARG ZEUS_VERSION
+ARG ZEUS_DEMO_CANDIDATE_ID
+ARG ZEUS_DEMO_SOURCE=published
 LABEL org.opencontainers.image.revision=$ZEUS_APP_COMMIT \
-      org.opencontainers.image.version=$ZEUS_VERSION
+      org.opencontainers.image.version=$ZEUS_VERSION \
+      io.zeus.demo.candidate=$ZEUS_DEMO_CANDIDATE_ID \
+      io.zeus.demo.source=$ZEUS_DEMO_SOURCE
 
 # A template, not a file: the image's entrypoint runs envsubst over
 # `/etc/nginx/templates/*.template` at start and writes the result into

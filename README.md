@@ -84,7 +84,7 @@ The two gates that need a browser use Playwright. Browsers come from
 `PLAYWRIGHT_DOWNLOAD_HOST=https://cdn.npmmirror.com/binaries/playwright`
 installs the same pinned build.
 
-CI runs four workflows:
+CI runs five workflows:
 
 | Workflow | Answers |
 | --- | --- |
@@ -92,6 +92,7 @@ CI runs four workflows:
 | `ai-apps.yml` | Do the AI apps typecheck, test, build and pass their browser gates? |
 | `app-images.yml` | Does each image build, start, answer health, and stay within budget? |
 | `ci.yml` | Do the repository's own policies hold? |
+| `demo-deploy.yml` | Do Core, UI and ecosystem resolve to a deployable Demo candidate? |
 
 ## Contracts
 

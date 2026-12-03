@@ -47,15 +47,50 @@ git push main
 
 部署分支：`main`
 
+Core 与 UI 已接入候选工作流。`ZEUS_DEMO_SOURCE=published` 保留 R27 的固定
+npm 版本回退路径；设为 `candidate` 后使用同一次运行构建的 Core/UI tarball。
+[跨仓库 Demo 全自动交付设计](cross-repository-demo-delivery.md)
+
+```text
+Core/UI main push -> demo-notify.yml -> ecosystem workflow_dispatch
+ecosystem push/schedule/manual -> demo-deploy.yml
+  -> resolve three main SHAs
+  -> read public + host baselines
+  -> accumulate scope from last success
+  -> Core tarballs -> UI tarballs -> temporary overrides + lockfile
+  -> per-unit checks -> local image -> TCR -> host expected commit -> public readback
+  -> post-build source recheck
+```
+
+入口工作流：
+
+| 仓库 | 工作流 | 作用 |
+| --- | --- | --- |
+| Core | `.github/workflows/demo-notify.yml` | `main` push 后调用 ecosystem |
+| UI | `.github/workflows/demo-notify.yml` | `main` push 后调用 ecosystem |
+| ecosystem | `.github/workflows/demo-deploy.yml` | 三仓快照、候选、构建、部署、补跑 |
+
+首次启用候选模式时先以 `units=all` 手动运行一次，确认三个单元的主机基线可读。
+之后自动入口使用 `units=auto`；定时补跑周期为 `7,22,37,52 * * * *`。
+
 PR 不部署。`workflow_dispatch` 可指定 `auto`、`all` 或逗号分隔的
 `playground,admin,ai`。
 
 ## 3. 影响范围
 
-`scripts/deployment/demo-scope.mjs` 按文件路径选择部署单元：
+`scripts/deployment/demo-source-scope.mjs` 从每个单元最后成功的 ecosystem/Core/UI
+快照累计比较到本次三仓 `main`：
 
 | 变更 | 部署单元 |
 | --- | --- |
+| ecosystem 单应用路径 | 对应单元 |
+| ecosystem 根锁文件/共享构建输入 | 全部 |
+| Core 运行时、编译器或未知构建输入 | 全部 |
+| Core 纯文档 | 不部署 |
+| UI 包源码 | 依赖闭包包含该包的 Admin/AI |
+| UI 根锁文件/共享构建输入 | Admin、AI |
+| UI 纯文档、未消费包 | 不部署 |
+| Playground 的 UI 来源 | `null` |
 | `apps/playground/**` | Playground |
 | `apps/admin/**` | Admin |
 | `apps/ai-workbench/**` | AI |
@@ -79,10 +114,17 @@ PR 不部署。`workflow_dispatch` 可指定 `auto`、`all` 或逗号分隔的
 | `ZEUS_DEMO_KNOWN_HOSTS` | Secret | 固定主机公钥，禁止首次连接信任 |
 | `ZEUS_DEMO_HOST` | Variable | `ubuntu@82.156.234.84` |
 | `ZEUS_DEMO_DEPLOY_ENABLED` | Variable | 设为 `true` 后 push 自动部署 |
+| `ZEUS_DEMO_SOURCE` | Variable | `published`（回退）或 `candidate`（三仓候选） |
+| `ZEUS_DEMO_DISPATCH_APP_ID` | Variable（Core、UI） | Demo 通知 GitHub App ID |
+| `ZEUS_DEMO_DISPATCH_APP_PRIVATE_KEY` | Secret（Core、UI） | App 安装令牌私钥 |
 
 私钥只存在于 GitHub Actions Secret 和主机 `authorized_keys` 对应的公钥中；
 仓库、日志与构建产物不含私钥。`ZEUS_DEMO_DEPLOY_ENABLED` 是一次性开关，
 不是每次部署的人工审批。
+
+GitHub App 只安装在 `baicie/zeus-ecosystem`，授予 `Actions: write`。Core/UI
+通知工作流用它换取短期 installation token，调用固定的 `demo-deploy.yml`。
+接收端重新解析三仓 `main`，所以 `source_repo`/`source_sha` 只用于摘要，不是构建输入。
 
 ## 5. 版本可见性
 
@@ -130,6 +172,9 @@ commit，`data-deployment-id` 携带部署 run id。Admin 与 AI 使用同一
 - 回滚失败时状态为 `FAILED_ROLLBACK_FAILED`，不会误报成功。
 - 数据库结构变更且无法安全回退时，请求必须携带 `rollbackAllowed: false`，
   脚本会停止而不是盲目回滚。
+- 同一组源码输入因健康检查失败并回滚后，定时补跑不会自动重复同一候选。
+  相关源码变化后自动恢复；维护者需要立即重试时显式指定单元，例如
+  `units=admin`。
 
 当前三个 Demo 应用的普通代码部署不包含不可逆数据库迁移。
 

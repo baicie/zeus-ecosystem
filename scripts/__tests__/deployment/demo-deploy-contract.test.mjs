@@ -47,6 +47,38 @@ test('a non-positive run id is refused', () => {
   assert.throws(() => validateRequest(request({ runId: 0 })), /positive integer/)
 })
 
+test('a candidate request needs its expected host baseline', () => {
+  assert.throws(
+    () => validateRequest(request({ candidateId: DIGEST })),
+    /expected host baseline/,
+  )
+  assert.doesNotThrow(() =>
+    validateRequest(
+      request({
+        candidateId: DIGEST,
+        expected: { candidateId: null, digest: null },
+      }),
+    ),
+  )
+})
+
+test('a malformed expected candidate or digest is refused', () => {
+  assert.throws(
+    () =>
+      validateRequest(
+        request({ candidateId: DIGEST, expected: { candidateId: 'old', digest: null } }),
+      ),
+    /expected\.candidateId/,
+  )
+  assert.throws(
+    () =>
+      validateRequest(
+        request({ candidateId: DIGEST, expected: { candidateId: null, digest: 'old' } }),
+      ),
+    /expected\.digest/,
+  )
+})
+
 test('runtime env parsing keeps values and drops quotes', () => {
   const values = parseRuntimeEnv(`
     ZEUS_ADMIN_PORT=8080

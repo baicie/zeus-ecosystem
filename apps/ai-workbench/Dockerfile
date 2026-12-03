@@ -50,6 +50,7 @@ ENV ZEUS_AI_HOST_MODE=${ZEUS_AI_HOST_MODE}
 COPY pnpm-workspace.yaml pnpm-lock.yaml package.json .npmrc ./
 COPY apps/ai-workbench/package.json apps/ai-workbench/package.json
 COPY apps/ai-host/package.json apps/ai-host/package.json
+COPY .demo-candidates ./.demo-candidates
 
 # `--filter` keeps the install to what the two apps need. The host is included
 # because the workbench's gates import it, and the workspace resolves both.
@@ -85,9 +86,13 @@ FROM nginx:1.29-alpine AS runtime
 #
 # Re-declared in this stage: an ARG does not carry across FROM.
 ARG ZEUS_APP_COMMIT
+ARG ZEUS_DEMO_CANDIDATE_ID
+ARG ZEUS_DEMO_SOURCE=published
 LABEL org.opencontainers.image.revision="$ZEUS_APP_COMMIT" \
   org.opencontainers.image.source="https://github.com/baicie/zeus-ecosystem" \
-  org.opencontainers.image.title="zeus-ai-workbench"
+  org.opencontainers.image.title="zeus-ai-workbench" \
+  io.zeus.demo.candidate="$ZEUS_DEMO_CANDIDATE_ID" \
+  io.zeus.demo.source="$ZEUS_DEMO_SOURCE"
 
 COPY apps/ai-workbench/deploy/nginx.conf /etc/nginx/templates/default.conf.template
 COPY apps/ai-workbench/deploy/entrypoint.sh /usr/local/bin/zeus-workbench-entrypoint.sh

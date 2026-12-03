@@ -33,7 +33,10 @@ import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 const CONTRACT = 'infra/contracts/published-pair.json'
+const CANDIDATE_CONTRACT = 'infra/contracts/demo-candidate.json'
 const FULL_SHA = /^[0-9a-f]{40}$/
+const SHA256 = /^sha256:[0-9a-f]{64}$/
+const SHA256_HEX = /^[0-9a-f]{64}$/
 
 /** Where each product's dist lands, relative to the repository root. */
 /*
@@ -110,6 +113,52 @@ export function readContract(root) {
   } catch {
     return undefined
   }
+}
+
+/**
+ * The candidate record written immediately before a demo image build.
+ *
+ * Its presence is what switches the build from the published pair to the
+ * exact Core/UI tarballs installed in this tree. A malformed record is fatal:
+ * falling back to the published pair would label candidate bytes with another
+ * release's identity.
+ */
+export function readCandidateContract(root) {
+  const file = join(root, CANDIDATE_CONTRACT)
+  if (!existsSync(file)) return undefined
+
+  let candidate
+  try {
+    candidate = JSON.parse(readFileSync(file, 'utf8'))
+  } catch (error) {
+    throw new Error(
+      `${CANDIDATE_CONTRACT} is unreadable: ${error instanceof Error ? error.message : error}`,
+    )
+  }
+
+  if (candidate?.schema !== 'zeus.ecosystem.demo-app-candidate/v1') {
+    throw new Error(`${CANDIDATE_CONTRACT} has an unexpected schema`)
+  }
+  if (candidate.source !== 'candidate') {
+    throw new Error(`${CANDIDATE_CONTRACT} does not declare candidate source`)
+  }
+  if (!SHA256.test(candidate.candidateId ?? '')) {
+    throw new Error(`${CANDIDATE_CONTRACT} has no candidateId`)
+  }
+  if (!FULL_SHA.test(candidate.ecosystem?.commit ?? '')) {
+    throw new Error(`${CANDIDATE_CONTRACT} has no ecosystem commit`)
+  }
+  if (!FULL_SHA.test(candidate.core?.commit ?? '')) {
+    throw new Error(`${CANDIDATE_CONTRACT} has no Core commit`)
+  }
+  if (candidate.ui !== null && !FULL_SHA.test(candidate.ui?.commit ?? '')) {
+    throw new Error(`${CANDIDATE_CONTRACT} has no usable UI identity`)
+  }
+  if (!SHA256_HEX.test(candidate.lockfileSha256 ?? '')) {
+    throw new Error(`${CANDIDATE_CONTRACT} has no lockfile digest`)
+  }
+
+  return candidate
 }
 
 /**
@@ -235,13 +284,45 @@ export function createBuildInfo(options) {
    * not always what a checkout in the build context would report.
    */
   const appCommit = process.env.ZEUS_APP_COMMIT ?? git(root, ['rev-parse', 'HEAD'])
+  const candidate = readCandidateContract(root)
 
   if (!FULL_SHA.test(appCommit)) errors.push('the app commit is not a full SHA')
+
+  if (candidate) {
+    if (candidate.ecosystem.commit !== appCommit) {
+      errors.push(
+        `the candidate was built from ecosystem ${candidate.ecosystem.commit}, this build names ${appCommit}`,
+      )
+    }
+    const candidateUnit = {
+      playground: 'playground',
+      admin: 'admin',
+      'ai-workbench': 'ai',
+    }[product]
+    if (candidate.unit !== candidateUnit) {
+      errors.push(
+        `the candidate is for unit ${String(candidate.unit)}, product ${product} is ${String(candidateUnit)}`,
+      )
+    }
+  }
 
   let core
   let ui
 
-  if (contract?.core && contract?.ui) {
+  if (candidate) {
+    core = {
+      version: candidate.core.version,
+      commit: candidate.core.commit,
+      tag: 'candidate',
+    }
+    ui = candidate.ui
+      ? {
+          version: candidate.ui.version,
+          commit: candidate.ui.commit,
+          tag: 'candidate',
+        }
+      : null
+  } else if (contract?.core && contract?.ui) {
     core = { version: contract.core.version, commit: contract.core.commit, tag: contract.core.tag }
     ui = { version: contract.ui.version, commit: contract.ui.commit, tag: contract.ui.tag }
 
@@ -297,7 +378,7 @@ export function createBuildInfo(options) {
           schema: 'zeus.build-info/v1',
           products: readManifestProducts(root, product),
           coreCommit: (core ?? {}).commit,
-          uiCommit: (ui ?? {}).commit,
+          uiCommit: (ui ?? {}).commit ?? null,
           version: (core ?? {}).version,
           builtAt: now(),
           artifactDigest: computeArtifactDigest(files),
@@ -321,7 +402,7 @@ export function createBuildInfo(options) {
     schema: 'zeus.build-info/v1',
     products: deployment.products ?? readManifestProducts(root, product),
     coreCommit: (core ?? {}).commit ?? appCommit,
-    uiCommit: (ui ?? {}).commit ?? appCommit,
+    uiCommit: candidate ? ui?.commit ?? null : ui?.commit ?? appCommit,
     version: (core ?? {}).version ?? 'unknown',
     builtAt: deployment.builtAt ?? now(),
     /*
@@ -338,8 +419,14 @@ export function createBuildInfo(options) {
     product,
     app: { repository: 'baicie/zeus-ecosystem', commit: appCommit },
     core: core ?? { version: 'unknown', commit: appCommit, tag: 'synthetic' },
-    ui: ui ?? { version: 'unknown', commit: appCommit, tag: 'synthetic' },
-    lockfileSha256: lockfileSha256(root) ?? 'unknown',
+    ui: candidate ? ui : (ui ?? { version: 'unknown', commit: appCommit, tag: 'synthetic' }),
+    lockfileSha256: candidate?.lockfileSha256 ?? lockfileSha256(root) ?? 'unknown',
+    ...(candidate
+      ? {
+          sourceMode: 'candidate',
+          candidateId: candidate.candidateId,
+        }
+      : { sourceMode: 'published' }),
     // Present only when the record is not release evidence.
     ...(errors.length > 0 ? { synthetic: true, syntheticReasons: errors } : {}),
     toolchain: { node: process.version },

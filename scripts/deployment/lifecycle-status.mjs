@@ -20,10 +20,10 @@ import { pathToFileURL } from 'node:url'
 
 import { sourceVerdict } from '../release/product-source.mjs'
 import { deploymentIsolationPasses, scopePolicyDigest } from './isolation-evidence.mjs'
+import { OBSERVATION_FILE, observationProgress, readObservationJournals } from './observation-window.mjs'
 
 const ROOT = process.cwd()
 const OUT = path.join(ROOT, 'docs/acceptance/r26-final-lifecycle.json')
-const HOURS = 60 * 60 * 1000
 
 function readJson(file) {
   try {
@@ -375,53 +375,10 @@ function production(root) {
   )
 }
 
-/**
- * The observation window is per unit, not per document.
- *
- * The three units did not start at the same minute: using the earliest
- * container's timestamp for all of them would declare the period over while
- * the last unit still had an hour to run. Each unit's own `startedAt` is the
- * only clock that answers "has this unit been observed for 48 hours".
- */
-export function observationProgress(observation, now = Date.now()) {
-  const minimumHours = Number(observation?.minimumHours ?? 48)
-  const required = minimumHours * HOURS
-  const expected = ['playground', 'admin', 'ai']
-  const starts = (Array.isArray(observation?.units) ? observation.units : [])
-    .map(unit => ({ unit: unit?.unit, startedAt: Date.parse(unit?.startedAt) }))
-    .filter(entry => typeof entry.unit === 'string' && Number.isFinite(entry.startedAt))
-  const missing = expected.filter(unit => !starts.some(entry => entry.unit === unit))
-  if (missing.length > 0) {
-    return {
-      complete: false,
-      minimumHours,
-      elapsedHours: 0,
-      requiredHours: minimumHours,
-      units: [],
-      problems: [`observation has no start time for ${missing.join(', ')}`],
-    }
-  }
-
-  const units = starts.map(entry => ({
-    unit: entry.unit,
-    startedAt: new Date(entry.startedAt).toISOString(),
-    elapsedHours: Math.max(0, now - entry.startedAt) / HOURS,
-  }))
-  const elapsedHours = Math.min(...units.map(entry => entry.elapsedHours))
-  return {
-    complete: observation?.status === 'COMPLETE' && elapsedHours * HOURS >= required,
-    minimumHours,
-    elapsedHours,
-    requiredHours: minimumHours,
-    units,
-    problems: [],
-  }
-}
-
 function observationStatus() {
-  const observation = readJson('temp/deploy/production/observation.json')
+  const observation = readJson(OBSERVATION_FILE)
   if (!observation) return status('OBSERVATION_COMPLETE', 'INCOMPLETE', 'no production observation')
-  const progress = observationProgress(observation)
+  const progress = observationProgress(observation, Date.now(), readObservationJournals(ROOT))
   if (progress.problems.length > 0) {
     return status('OBSERVATION_COMPLETE', 'INCOMPLETE', progress.problems.join('; '), [
       'temp/deploy/production/observation.json',

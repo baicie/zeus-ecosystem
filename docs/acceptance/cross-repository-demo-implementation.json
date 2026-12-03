@@ -1,7 +1,7 @@
 {
   "schema": "zeus.ecosystem.cross-repository-demo-implementation/v1",
-  "generatedAt": "2026-12-03T12:56:33Z",
-  "status": "IMPLEMENTED_PENDING_LIVE",
+  "generatedAt": "2026-12-03T15:45:00Z",
+  "status": "IMPLEMENTED_LIVE_CANDIDATE_DEPLOYED",
   "configured": {
     "githubApp": {
       "slug": "zeus-demo-dispatcher",
@@ -192,11 +192,95 @@
     }
   },
   "pendingLiveAcceptance": [
-    "Commit and push the implementation to the three main branches.",
-    "Run the first candidate deployment with units=all and initialize each host baseline.",
-    "Trigger one real Core main update consumed by a deployed runtime or compiler path.",
-    "Trigger one real UI main update consumed by Admin or AI and verify Playground keeps ui=null.",
-    "Trigger one real ecosystem app-only update and verify only that container restarts.",
-    "Rehearse duplicate events, a missed notification, a docs-only push during a pending run, and an old run finishing after a newer candidate."
-  ]
+    "Semantic range propagation: a real Core runtime/compiler change, a real UI Admin/AI package change, and an ecosystem app-only change.",
+    "Full fault rehearsal through the automatic entry: duplicate events, missed notification followed by the sweep, docs-only push while another unit is pending, and an old run finishing after a newer candidate.",
+    "A live health-failure rollback; the isolated rollback simulation already passes and is recorded above."
+  ],
+  "implementationCommits": {
+    "core": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
+    "ui": "a281225a3e507a092666b6a37ccf3ad5758a6e12",
+    "ecosystem": "5868c29a35ca2287c2573120e56743b23fb0e860"
+  },
+  "liveCandidateDelivery": {
+    "completedAt": "2026-12-03T15:43:33Z",
+    "sourceSnapshots": {
+      "core": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
+      "ui": "a281225a3e507a092666b6a37ccf3ad5758a6e12",
+      "ecosystemPerUnit": {
+        "playground": "fd7e8cb020b84d06adcaf1a7c03ec46db00fffcf",
+        "admin": "5868c29a35ca2287c2573120e56743b23fb0e860",
+        "ai": "fd7e8cb020b84d06adcaf1a7c03ec46db00fffcf"
+      }
+    },
+    "notifications": {
+      "core": {
+        "runId": 47113097070,
+        "sha": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
+        "conclusion": "success"
+      },
+      "ui": {
+        "runId": 47113111356,
+        "sha": "a281225a3e507a092666b6a37ccf3ad5758a6e12",
+        "conclusion": "success"
+      }
+    },
+    "deployments": {
+      "playground": {
+        "runId": 47116819560,
+        "candidateId": "sha256:1f0a79c2178a2062f7364507401695c30a0e8677a7ef788e0fff17605641017e",
+        "imageDigest": "sha256:aae362ad375cf2429a7a62cb5c17e2d3e46b8c79756d9692ab4bfcc8934f5347",
+        "appCommit": "fd7e8cb020b84d06adcaf1a7c03ec46db00fffcf",
+        "coreCommit": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
+        "uiCommit": null,
+        "health": "healthy",
+        "deploymentInfo": "success",
+        "buildInfoSourceMode": "candidate"
+      },
+      "admin": {
+        "runId": 47129416882,
+        "candidateId": "sha256:1345f29b7e055259f5f1487a012a0639ba3ed9362cf289870e5e5a2100e20d3e",
+        "imageDigest": "sha256:6318208861384864c1a4ca271b0c7c8aaf6b9a640e1cc198d79ba857c662b8bb",
+        "appCommit": "5868c29a35ca2287c2573120e56743b23fb0e860",
+        "coreCommit": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
+        "uiCommit": "a281225a3e507a092666b6a37ccf3ad5758a6e12",
+        "health": "healthy",
+        "deploymentInfo": "success",
+        "buildInfoSourceMode": "candidate"
+      },
+      "ai": {
+        "runId": 47116819560,
+        "candidateId": "sha256:a9698280f1450355b12421797df70556de8cc940cf5b80471b07d987c2f29ef9",
+        "imageDigest": "sha256:ed29ed195584a1f00c362c97cac543f93900cdd1db24c1fa9ab25ff12c9d0597",
+        "appCommit": "fd7e8cb020b84d06adcaf1a7c03ec46db00fffcf",
+        "coreCommit": "27b2021865758e294232d7eaf7c9751c1ec9dd52",
+        "uiCommit": "a281225a3e507a092666b6a37ccf3ad5758a6e12",
+        "health": "healthy",
+        "deploymentInfo": "success",
+        "buildInfoSourceMode": "candidate"
+      }
+    },
+    "staleRunCheck": {
+      "runId": 47113173316,
+      "result": "PASS",
+      "workflowChangedDuringRun": true,
+      "deployUnits": [],
+      "note": "The post-build recheck marked all three units stale after the workflow file changed and the deploy job skipped every unit."
+    },
+    "workflowFixesDuringLiveBringup": [
+      "pnpm/action-setup must run before setup-node package-manager cache detection",
+      "pnpm pack prepack banners must be stripped before parsing --json output",
+      "GITHUB_OUTPUT arrays must be compact JSON",
+      "playground workspace install needs a narrow candidate-Core peer allowance because pnpm resolves unrelated Admin importers",
+      "playground image identity must stay null even when the shared candidate set contains UI packages",
+      "candidate image pushes must be serialized because TCR uploads share one runner link"
+    ],
+    "endpointVerification": {
+      "checkedAt": "2026-12-03T15:44:30Z",
+      "cacheBusting": true,
+      "allDeploymentInfoStatusSuccess": true,
+      "allBuildInfoSourceModeCandidate": true,
+      "allContainersHealthy": true,
+      "playgroundUiCommitNull": true
+    }
+  }
 }

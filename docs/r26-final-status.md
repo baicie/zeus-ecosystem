@@ -16,7 +16,7 @@ J4 历史资产保留条件。
 | --- | --- | --- |
 | `zeus` | `836171b8cd1e11d6c418353d25fbe1ba1a3761ed` | 本轮未修改 |
 | `zeus-ui` | `b84eca3eadf53f7272b13004988e7307256a9e02` | 本轮未修改 |
-| `zeus-ecosystem` | `1157328` | 工具链；证据报告提交仅改 docs/acceptance |
+| `zeus-ecosystem` | `68fda5f` | 工具链 `1157328`；最终证据报告提交仅改 docs/acceptance |
 
 `zeus-ecosystem` 本轮新增：
 
@@ -285,6 +285,10 @@ schema `zeus.ecosystem.ai-rehearsal/v1`，`passed=true`：
 Repository policy `47036080269`、App images `47036080388`、AI Apps
 `47036080339`、Published Core consumer smoke `47036080289`、Published consumer
 `47036080271`。
+最终证据提交 `68fda5f` 上五个 Workflow 也全部 success：
+Repository policy `47046640832`、App images `47046640916`、AI Apps
+`47046640801`、Published Core consumer smoke `47046640873`、Published consumer
+`47046640816`。
 `BYOK Restore E3` 在 `0b99364` 上 success（run `46966250025`）。
 
 正式或可复核证据：

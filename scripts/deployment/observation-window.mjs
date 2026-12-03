@@ -110,6 +110,9 @@ export function observationProgress(observation, now, journals) {
       break
     }
     last = time
+    const invalidMeasurement = sample?.valid === false ||
+      (Array.isArray(sample?.measurementErrors) && sample.measurementErrors.length > 0)
+    if (invalidMeasurement) continue
     if (units.length === ADOPTION_ORDER.length) {
       const issues = sampleProblems(sample, units)
       if (!issues.length) {

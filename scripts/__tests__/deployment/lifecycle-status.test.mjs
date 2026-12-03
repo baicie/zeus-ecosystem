@@ -273,6 +273,21 @@ describe('the observation window is per unit', () => {
     assert.equal(progress({ ...observation, samples: [beforeCommit, sample(deadline)] }).complete, false)
   })
 
+  test('a failed browser measurement is retained but does not count as production downtime', () => {
+    const invalid = {
+      ...sample('2026-12-03T10:00:00Z'), endpoints: { playground: null, admin: null, ai: null },
+      browser: null, valid: false, measurementErrors: ['browser: measurement unavailable'], anomalies: [],
+    }
+    const mixed = progress({ ...observation, samples: [observation.samples[0], invalid, sample(deadline)] })
+    assert.equal(mixed.complete, true)
+    assert.equal(mixed.observedThrough, deadline)
+    const failedBoundary = {
+      ...sample(deadline), endpoints: { playground: null, admin: null, ai: null },
+      browser: null, valid: false, measurementErrors: ['browser: measurement unavailable'], anomalies: [],
+    }
+    assert.equal(progress({ ...observation, samples: [observation.samples[0], failedBoundary] }).complete, false)
+  })
+
   test('the exact units and matching committed image journals are required', () => {
     for (const changes of [{ phase: 'ROLLED_BACK' }, { deploymentUnit: 'admin' }, { images: {} }, { updatedAt: '' }]) {
       assert.equal(progress(observation, { ...journals, ai: { ...journals.ai, ...changes } }).complete, false)

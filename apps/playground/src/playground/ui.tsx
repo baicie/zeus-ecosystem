@@ -110,7 +110,10 @@ function TopBar() {
         </span>
         <div>
           <strong>Zeus Playground</strong>
-          <span>{t('brand.tagline')}</span>
+          <span class="pg-brand-meta">
+            <span>{t('brand.tagline')}</span>
+            <BuildBadge />
+          </span>
         </div>
       </div>
       <nav class="pg-products" aria-label={t('products.label')}>
@@ -270,6 +273,36 @@ function TopBar() {
         </details>
       </div>
     </header>
+  )
+}
+
+/**
+ * The browser-visible build identity.
+ *
+ * `/deploy/deployment-info.json` is the deployment record; this badge answers
+ * the narrower question a developer asks after a push: "is the page I am
+ * looking at the commit I just sent?" It reads the build identity from the
+ * same origin and deliberately fails quiet: a missing file must not take the
+ * Playground down.
+ */
+function BuildBadge() {
+  const [build, setBuild] = createSignal<{ commit?: string; version?: string } | null>(null)
+
+  void fetch('/build-info.json', { cache: 'no-store' })
+    .then(response => (response.ok ? response.json() : null))
+    .then(info => setBuild(info))
+    .catch(() => undefined)
+
+  return (
+    <Show when={build()}>
+      <span
+        class="pg-build"
+        data-testid="build-badge"
+        title={`Build ${build()!.commit ?? 'unknown'}`}
+      >
+        {build()!.version ?? 'dev'} · {build()!.commit?.slice(0, 7) ?? 'unknown'}
+      </span>
+    </Show>
   )
 }
 

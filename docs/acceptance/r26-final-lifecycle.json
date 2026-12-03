@@ -1,13 +1,13 @@
 {
   "schema": "zeus.ecosystem.lifecycle-status/v1",
-  "generatedAt": "2026-12-03T04:32:35.567Z",
-  "toolingCommit": "3eb1893fc43202f612ddb3894de1950b52a1da00",
+  "generatedAt": "2026-12-03T05:58:36.228Z",
+  "toolingCommit": "1157328270f37936759d1811b77e60af72ee3829",
   "lifecycleComplete": false,
   "statuses": [
     {
       "status": "ENGINEERING_COMPLETE",
       "verdict": "PASS",
-      "detail": "665/665 tests, exit 0, CURRENT",
+      "detail": "667/667 tests, exit 0, CURRENT",
       "evidence": [
         "temp/release/unit-tests.json"
       ]
@@ -23,7 +23,7 @@
     {
       "status": "DEPLOYMENT_ISOLATION_PASS",
       "verdict": "PASS",
-      "detail": "18/18 cases, tooling CURRENT (3eb1893fc432)",
+      "detail": "18/18 cases, tooling EQUIVALENT (3eb1893fc432)",
       "evidence": [
         "docs/acceptance/deployment-isolation.json"
       ]
@@ -56,7 +56,7 @@
     {
       "status": "OBSERVATION_COMPLETE",
       "verdict": "IN_PROGRESS",
-      "detail": "19.2h of 48h observed for all units (playground 20.4h, admin 20.0h, ai 19.2h)",
+      "detail": "20.6h of 48h observed for all units (playground 21.8h, admin 21.4h, ai 20.6h)",
       "evidence": [
         "temp/deploy/production/observation.json"
       ]

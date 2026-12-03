@@ -1,6 +1,6 @@
 # R26.Final 结项状态
 
-**截至** 2026-12-03 12:32 CST（2026-12-03 04:32 UTC）
+**截至** 2026-12-03 13:55 CST（2026-12-03 05:55 UTC）
 **结论** **未完成，不能标记结项。**
 
 工程整改、十八场景隔离、AI BYOK 跨版本、AI 当前版本 E3、单元级发布代码、
@@ -16,7 +16,7 @@ J4 历史资产保留条件。
 | --- | --- | --- |
 | `zeus` | `836171b8cd1e11d6c418353d25fbe1ba1a3761ed` | 本轮未修改 |
 | `zeus-ui` | `b84eca3eadf53f7272b13004988e7307256a9e02` | 本轮未修改 |
-| `zeus-ecosystem` | `3eb1893fc43202f612ddb3894de1950b52a1da00` | 工具链；最终证据提交仅改 docs/acceptance |
+| `zeus-ecosystem` | `1157328` | 工具链；证据报告提交仅改 docs/acceptance |
 
 `zeus-ecosystem` 本轮新增：
 
@@ -24,6 +24,10 @@ J4 历史资产保留条件。
 - `.github/workflows/byok-restore.yml`（手动触发，GitHub 托管 `ubuntu-24.04`）
 - `scripts/deployment/observation-window.mjs`、`observation-browser.mjs`
 - `scripts/deployment/isolation-observer.mjs`
+- `scripts/deployment/historical-adoption-assessment.mjs`
+- `docs/acceptance/historical-adoption-assessment.json`
+- `docs/acceptance/production-baseline.json`
+- `docs/acceptance/retention-inventory.json`
 
 发布身份仍是 Core `0.2.0-rc.8` / UI `0.2.0-rc.8`。没有发布 rc.9，没有修改已发布
 npm 包或 Tag，没有 force push。
@@ -55,12 +59,25 @@ snapshot 全部存在且 sha256 与 previous-deployment composeSha256 一致。
 - 对整台生产主机 `/home/ubuntu` 的 5,673 个文件做了只读 SHA-256 搜索，仍未找到
   Playground `91de215a…` 与 Admin `d5430b3f…` 的原始证据文件。
 - 三份 `adopted.json` 均没有 journal 绑定字段。
+- 有边界的 GitHub Actions Artifacts 与本地旧交付包搜索也未找到这两个原始摘要。
+
+这些事实已写入 [历史接管评估](acceptance/historical-adoption-assessment.json)：
+三份 Journal candidate 均可从 journal 字段逐字节复算；AI 的 plan candidate 也能
+从原始 bundle 复算；Playground/Admin 的原始 bundle 缺失。结论是
+`HISTORICAL_PROOF_INCOMPLETE`，不是当前容器故障。旧代码的
+`candidateId: approvedPlan.candidateId` 与事务 Journal 公式的差异已保存在报告的
+`rootCause` 中。
 
 这是历史接管记录的真实缺陷，不是可以通过改写生产记录消除的问题。当前健康生产
 不得为补记录而重启或重新接管。复核证据：`temp/r26-final-production-recheck.json`、
 `temp/r26-final-recheck/identity-20261203T014712Z.json`。后者只读确认三个容器、
 Registry manifest/config 与上次复核一致，并确认三份归档 `adopted.json` 与 Journal
 的候选仍不一致。
+
+独立的 [当前生产基线](acceptance/production-baseline.json) 已按三个单元记录当前
+容器、Registry manifest/config、Compose/Scope 和恢复资产；三个当前身份均为
+`VERIFIED_CURRENT_BASELINE`。Playground/Admin 的恢复资产是已验证但未演练的
+Snapshot，AI 是 E3 `QUALIFIED`；该基线不会把历史 Receipt 升级为有效。
 
 `DATA_LOSS_UNKNOWN` 继续成立。Admin/AI/AI Host SQLite `integrity_check=ok`、
 Workspace 存在、事故前写入时间早于事故，只能降低疑虑，不能证明零损失。
@@ -69,8 +86,10 @@ Workspace 存在、事故前写入时间早于事故，只能降低疑虑，不�
 
 - 起点：playground `2026-12-02T08:05:09.779Z`、admin `2026-12-02T08:30:43.118Z`、
   ai `2026-12-02T09:15:59.374Z`（各自 COMMITTED Journal 的 `updatedAt`）
-- 已观察：全单元最小值 19.20h / 48h（第 18 个样本，`2026-12-03T04:27:59.489Z`）
-- 最早完成：`2026-12-04T09:15:59.374Z`（最晚单元满 48h）
+- 已观察：全单元最小值 20.64h / 48h（第 21 个样本，`2026-12-03T05:54:28.641Z`）
+- Journal 时间边界：`2026-12-04T09:15:59.374Z`（最晚单元满 48h）
+- 覆盖窗口起点：`2026-12-03T01:30:14.834Z`（最后一个超过三小时采样间隔之后）
+- 最早完成：`2026-12-05T01:30:14.834Z`（覆盖窗口满 48h；覆盖条件晚于 Journal 时间边界）
 - 样本：三端点 HTTP 200，Admin DB `ok`，零重启，零产品异常；每个样本同时记录
   Playground 编译/preview/CSP、Admin 登录页/API、AI BYOK/vault/会话和浏览器错误
 
@@ -78,7 +97,10 @@ Workspace 存在、事故前写入时间早于事故，只能降低疑虑，不�
 且不参与观察时长；外部 curl 同时确认三站点均 200、三容器均 healthy。重装
 Playwright Chromium 后第 16 个样本恢复，后续样本正常。
 
-`OBSERVATION_COMPLETE=IN_PROGRESS`。不能用文档时间或当前健康状态代替观察期。
+当前覆盖字段：21 个样本，其中 19 个有效健康样本、2 个测量失败样本；覆盖窗口内
+9 个有效样本，最大有效间隔约 68 分钟，`browserValidSamples` 持续增长，未解决异常为 0。
+`OBSERVATION_COMPLETE=IN_PROGRESS`。
+不能用文档时间或当前健康状态代替观察期。
 
 ## 3. 工程整改（B/C/G）
 
@@ -232,16 +254,16 @@ schema `zeus.ecosystem.ai-rehearsal/v1`，`passed=true`：
 
 | 状态 | 判定 | 依据 |
 | --- | --- | --- |
-| ENGINEERING_COMPLETE | PASS | 665/665 tests，exit 0 |
+| ENGINEERING_COMPLETE | PASS | 667/667 tests，exit 0 |
 | PRODUCT_ACCEPTED | PASS | browser-gates、visual、cross-version、persistence-contract 全 PASS |
 | DEPLOYMENT_ISOLATION_PASS | PASS | 18/18 cases，tooling `3eb1893` |
 | DEPLOYMENT_REHEARSED | PASS | simulate PASS，LOCAL_VALIDATED |
 | DELIVERY_READY | INCOMPLETE | release-evidence bundle STALE；无生产 registry 发布 |
 | PRODUCTION_ACCEPTED | FAIL | 三份 adopted candidateId 与 Journal 漂移 |
-| OBSERVATION_COMPLETE | IN_PROGRESS | 19.20h / 48h（全单元最小值） |
+| OBSERVATION_COMPLETE | IN_PROGRESS | 20.64h / 48h（全单元最小值） |
 | LEGACY_REMOVED | BLOCKED | J4 保留条件未满足 |
 
-工程测试报告：`temp/release/unit-tests.json`，665 passed、0 failed、0 skipped，
+工程测试报告：`temp/release/unit-tests.json`，667 passed、0 failed、0 skipped，
 报告在最终代码 HEAD 上重跑。产品候选：`temp/release-candidate.json`，仍有
 `image-delivery` 与 `production-authorization` 未 PASS；`DELIVERY_READY` 同时
 记录 release-evidence bundle 对当前工具链 STALE。
@@ -269,24 +291,27 @@ Repository policy `47036080269`、App images `47036080388`、AI Apps
 
 - `docs/acceptance/deployment-isolation.json`：18/18，tooling `3eb1893`
 - `docs/acceptance/r26-final-lifecycle.json`：八态，当前 HEAD
+- `docs/acceptance/historical-adoption-assessment.json`：历史证据缺口
+- `docs/acceptance/production-baseline.json`：当前生产基线
+- `docs/acceptance/retention-inventory.json`：J4 保留清单
 - `docs/acceptance/r26-final-release-rehearsal.json`：隔离 registry 发布演练
-- `temp/release/unit-tests.json`：665/665
+- `temp/release/unit-tests.json`：667/667
 - `temp/r26-final-production-recheck.json`：生产只读复核
 - `temp/deploy/production/ai/restore.json`：E3 `QUALIFIED`
 - `temp/rehearsal/byok-cross-version-2026-12-02T20-34-31-909Z-18481.json`：
   BYOK 跨版本
 - `temp/deploy/isolation-r26-final11/isolation-matrix.json`：最终矩阵原始报告
-- `temp/deploy/production/observation.json`：18 个观察样本
+- `temp/deploy/production/observation.json`：21 个观察样本
 
 ## 9. 剩余阻断与结论
 
 | 阻断 | 为什么现在不能关闭 |
 | --- | --- |
-| 观察期 | 全单元最小 19.20h / 48h，最早 2026-12-04T09:15:59Z 才满 |
-| A2 接管记录 | candidateId 漂移、两份 evidence 缺失、无 journal 绑定；不得伪造或静默改写 |
+| 观察期 | 全单元最小 20.64h / 48h；覆盖窗口起点 2026-12-03T01:30:14Z，最早 2026-12-05T01:30:14Z 才满足覆盖 |
+| A2 接管记录 | candidateId 漂移、两份 evidence 缺失、无 journal 绑定；历史证明保持 INCOMPLETE |
 | 生产 BYOK | CSP 无外部 Gateway origin；无商业 Provider 凭据，LIVE_BLOCKED |
 | 生产发布 | 无生产 primary registry 配置/授权，DELIVERY_READY 未完成 |
-| J4 | 观察期未满，历史 Host 资产保留条件未满足 |
+| J4 | 观察期未满，历史 Host 资产保留清单已建立，删除未授权 |
 
 在上述条件满足前，R26.Final 的状态是：**工程整改、隔离能力、BYOK 跨版本与 E3
 已完成；正式结项未完成。**

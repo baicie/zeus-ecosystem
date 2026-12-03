@@ -747,7 +747,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        include: ${{ fromJSON(needs.scope.outputs.matrix) }}
+        unit: ${{ fromJSON(needs.scope.outputs.units) }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:

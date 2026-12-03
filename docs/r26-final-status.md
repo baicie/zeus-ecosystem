@@ -1,5 +1,10 @@
 # R26.Final 结项状态
 
+> **R27 处置说明（2026-12-03）**：项目当前交付等级为 `DEMO`。以下 R26 状态按
+> 原样归档，**没有**被改写为 PASS。48 小时观察、A2、Evidence Bundle、完整灾难
+> 恢复资格、跨平台矩阵与 J4 已从 Demo 关键路径移除，延期至 BETA/PRODUCTION。
+> 见 `docs/acceptance/r26-final-disposition.json` 与 `docs/r27-demo-status.md`。
+
 **截至** 2026-12-03 13:55 CST（2026-12-03 05:55 UTC）
 **结论** **未完成，不能标记结项。**
 

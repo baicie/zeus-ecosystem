@@ -1,0 +1,51 @@
+{
+  "schema": "zeus.ecosystem.r27-persistence-check/v1",
+  "generatedAt": "2026-12-03T08:21:15Z",
+  "product": "admin",
+  "path": "/home/ubuntu/zeus-admin/data/admin.sqlite",
+  "checks": [
+    {
+      "stage": "before deployment",
+      "runId": null,
+      "counts": {
+        "audit_logs": 50,
+        "schema_migrations": 2,
+        "sessions": 0,
+        "settings": 1,
+        "sqlite_sequence": 1,
+        "uploads": 0,
+        "users": 1
+      },
+      "integrity": "ok"
+    },
+    {
+      "stage": "after independent Admin deployment",
+      "runId": 47060216897,
+      "counts": {
+        "audit_logs": 50,
+        "schema_migrations": 2,
+        "sessions": 0,
+        "settings": 1,
+        "sqlite_sequence": 1,
+        "uploads": 0,
+        "users": 1
+      },
+      "integrity": "ok"
+    },
+    {
+      "stage": "after shared-dependency and engine-update deployments",
+      "runId": 47061933551,
+      "counts": {
+        "audit_logs": 50,
+        "schema_migrations": 2,
+        "sessions": 0,
+        "settings": 1,
+        "sqlite_sequence": 1,
+        "uploads": 0,
+        "users": 1
+      },
+      "integrity": "ok"
+    }
+  ],
+  "result": "UNCHANGED"
+}

@@ -82,11 +82,12 @@ function log(message) {
 }
 
 function docker(args, options = {}) {
-  return execFileSync('docker', args, {
+  const output = execFileSync('docker', args, {
     encoding: 'utf8',
     stdio: options.stdio ?? ['ignore', 'pipe', 'pipe'],
     ...options,
-  }).trim()
+  })
+  return typeof output === 'string' ? output.trim() : ''
 }
 
 function tryDocker(args, options = {}) {
@@ -222,7 +223,7 @@ async function fetchJson(url, timeoutMs = 5000) {
   return response.json()
 }
 
-async function waitForHealthy(config, container, expected, expectedStatus, timeoutMs = 180000) {
+async function waitForHealthy(config, container, expected, expectedStatuses, timeoutMs = 180000) {
   const deadline = Date.now() + timeoutMs
   let last = {}
 
@@ -274,7 +275,7 @@ async function waitForHealthy(config, container, expected, expectedStatus, timeo
         healthResponse.ok &&
         buildInfo.app?.commit === expected.commit &&
         deploymentInfo.commit === expected.commit &&
-        deploymentInfo.status === expectedStatus
+        expectedStatuses.includes(deploymentInfo.status)
       ) {
         return { ok: true, ...last }
       }
@@ -452,7 +453,7 @@ async function main() {
       config,
       config.container,
       { commit: request.commit },
-      'success',
+      ['deploying', 'success'],
     )
     if (!health.ok) throw new Error(`health verification failed: ${JSON.stringify(health)}`)
 
@@ -464,6 +465,17 @@ async function main() {
       status: 'success',
     }
     writeDeploymentInfo(unit, finalFields)
+    const confirmed = await fetchJson(
+      `http://127.0.0.1:${config.port}/deploy/deployment-info.json`,
+    )
+    if (confirmed.status !== 'success' || confirmed.commit !== request.commit) {
+      throw new Error(
+        `the running deployment-info did not confirm success: ${JSON.stringify({
+          status: confirmed.status,
+          commit: confirmed.commit,
+        })}`,
+      )
+    }
 
     const result = {
       schema: SCHEMA,
@@ -547,7 +559,6 @@ async function main() {
     try {
       const pulled = tryDocker(['pull', '--platform', 'linux/amd64', previous.imageReference])
       if (!pulled.ok) throw new Error(`previous image pull failed: ${pulled.why}`)
-      composeUp(config, runtime, previous.imageReference, publicDirectory)
 
       writeDeploymentInfo(unit, {
         applicationVersion: previous.applicationVersion ?? null,
@@ -561,12 +572,13 @@ async function main() {
         status: 'rolled_back',
         failedCommit: request.commit,
       })
+      composeUp(config, runtime, previous.imageReference, publicDirectory)
 
       rollbackHealth = await waitForHealthy(
         config,
         config.container,
         { commit: previous.commit },
-        'rolled_back',
+        ['rolled_back'],
       )
       if (!rollbackHealth.ok) {
         throw new Error(`rollback health failed: ${JSON.stringify(rollbackHealth)}`)

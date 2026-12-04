@@ -1,6 +1,6 @@
 # Zeus 跨仓库 Demo 全自动交付设计
 
-2026-12-03 · 已实现并完成真实三仓联调：三单元候选部署、语义范围传播、漏通知补跑、docs-only/旧 run 防护和真实回滚均通过。R27 的 ecosystem → Demo 链路已验收结项。本文定义 Core 和 UI 接入后的交付方式。 [R27 验收](../r27-demo-status.md) · [当前 Demo 运行手册](demo-continuous-delivery.md)
+2026-12-04 · 跨仓库 Demo 自动交付已上线。Playground、Admin 和 AI Workbench 均已通过公网版本回读。 [真实联调与收尾记录](../acceptance/cross-repository-demo-live-rehearsal.md) · [Demo 运行手册](demo-continuous-delivery.md)
 
 ## 实施状态
 
@@ -8,8 +8,8 @@
 | --- | --- | --- |
 | 1 | Core/UI 候选器、候选清单、临时 overrides/lockfile、依赖来源验证 | 已实现；Admin/AI 联合 UI 闭包 31 包构建成功，三单元本地 `linux/amd64` 镜像均健康启动，Playground WASM 契约 PASS |
 | 2 | 三仓快照、主机基线、累计范围、候选镜像身份、host expected/lastSuccessful、post-build recheck | 已实现；Node 单测、`actionlint` 与隔离回滚演练通过 |
-| 3 | Core/UI `main` 通知、ecosystem 定时补跑、GitHub App 变量入口 | 已通过：Core/UI 通知成功；Core 运行时 + UI Button + ecosystem 单应用改动均真实触发；范围传播与三单元候选部署通过 |
-| 4 | 重复事件、漏通知、docs-only、过期候选和回滚 | 已通过：重复、docs-only、过期候选、旧 run 重排和真实回滚均实测；仅 Admin 数据库/AI 浏览器数据比对和 GitHub `schedule` 直接观测留作补充证据 |
+| 3 | Core/UI 通知与三仓交付 | 两个上游各有成功的通知运行。漏通知演练中的 Core 提交由手动补跑交付，三单元选取符合预期。 |
+| 4 | 重复事件、漏通知、docs-only、过期候选和回滚 | 重复事件、手动补跑、旧候选跳过和 Playground 自动回滚均已验证。定时事件与真实失败后的 Admin/AI 数据对比列入补充记录。 |
 
 实现落点：
 
@@ -17,15 +17,13 @@
 - UI：`scripts/commands/prepare-demo-candidates.ts`、`.github/workflows/demo-notify.yml`
 - ecosystem：`.github/workflows/demo-deploy.yml`、`scripts/deployment/demo-{snapshot,baseline,source-scope,install,candidate}.mjs`、`scripts/release/demo-candidate-build.mjs`
 
-尚未完成的是外部联调事实，不是代码占位：实现提交合并、三次真实 `main` 更新、
-TCR/Host 联调和公网版本回读。必须完成这些步骤后，才能把第 3、4 阶段的通过条件标为验收通过。
-本地机制检查记录见 [跨仓库 Demo 实现验收](../acceptance/cross-repository-demo-implementation.json)。
+候选模式已启用，TCR 镜像、主机部署和公开版本均有真实运行记录。 [实现验收数据](../acceptance/cross-repository-demo-implementation.json) · [三单元部署](https://github.com/baicie/zeus-ecosystem/actions/runs/47180634254)
 
 ## 1. 开发者流程
 
 开发者在 Core、UI 或 ecosystem 的 `main` 提交或合并代码后，共享 Demo 自动获取三仓最新源码，执行受影响应用的检查、镜像构建、TCR 发布、部署和版本回读。日常操作到合并代码为止，候选包和临时 lockfile 由 CI 生成。PR 继续运行现有检查。正式 npm 包、配对记录、历史 fixture 和生产镜像继续使用各自现行发布入口。
 
-## 2. 当前链路
+## 2. 改造前的发布包链路
 
 ~~~mermaid
 flowchart LR
@@ -49,7 +47,7 @@ flowchart LR
 
 [Core CI](https://github.com/baicie/zeus/blob/836171b8cd1e11d6c418353d25fbe1ba1a3761ed/.github/workflows/ci.yml) · [Core 发布](https://github.com/baicie/zeus/blob/836171b8cd1e11d6c418353d25fbe1ba1a3761ed/.github/workflows/release.yml) · [UI CI](https://github.com/baicie/zeus-ui/blob/b84eca3eadf53f7272b13004988e7307256a9e02/.github/workflows/ci.yml) · [UI 发布](https://github.com/baicie/zeus-ui/blob/b84eca3eadf53f7272b13004988e7307256a9e02/.github/workflows/publish.yml) · [ecosystem rc.8 采用提交](https://github.com/baicie/zeus-ecosystem/commit/4823494554af7e62ee54f1ade5918c6b41735a87) · [Demo 工作流](../../.github/workflows/demo-deploy.yml)
 
-2026-12-03 的只读核查以 Core `836171b8`、UI `b84eca3`、ecosystem `1874c4a` 为源码基线。三个 Demo 版本端点均返回 HTTP 200，并报告 Core `0.2.0-rc.8 / c508b035`、UI `0.2.0-rc.8 / 56ae1649` 和同一份已提交 lockfile 摘要。该结果验证了现行发布包消费链路。 [Playground](https://playground.moonbyte.top:8443/build-info.json) · [Admin](https://admin.moonbyte.top:8443/build-info.json) · [AI Workbench](https://ai.moonbyte.top:8443/build-info.json) · [当前配对记录](../../infra/contracts/published-pair.json)
+2026-12-03 的只读核查以 Core `836171b8`、UI `b84eca3`、ecosystem `1874c4a` 为源码基线。三个 Demo 版本端点均返回 HTTP 200，并报告 Core `0.2.0-rc.8 / c508b035`、UI `0.2.0-rc.8 / 56ae1649` 和同一份已提交 lockfile 摘要。该结果记录了切换候选模式前的发布包基线。 [Playground](https://playground.moonbyte.top:8443/build-info.json) · [Admin](https://admin.moonbyte.top:8443/build-info.json) · [AI Workbench](https://ai.moonbyte.top:8443/build-info.json) · [当前配对记录](../../infra/contracts/published-pair.json)
 
 ## 3. 自动触发与编排
 
@@ -143,7 +141,7 @@ SHA-256 固定。
 本次在临时目录用 pnpm `10.33.4` 完成后端安装、27 包 UI 构建与打包，并将同批
 Core/UI tarball 安装为 Admin 的 46 个实际消费受管包。根配置保留已有 override，
 传递依赖从旧精确 pin 解析到候选包，UI peer 与直接引用共用同一个运行时。
-真实 Core/UI main 快照的 Bookworm 镜像构建仍留待 CI 联调。
+随后，CI 使用固定的 Core/UI main 快照构建并部署了三个候选镜像。 [三单元候选运行](https://github.com/baicie/zeus-ecosystem/actions/runs/47180634254)
 
 ## 5. 镜像身份、部署并发与失败恢复
 
@@ -159,7 +157,7 @@ Core/UI tarball 安装为 Admin 的 46 个实际消费受管包。根配置保�
 
 验收先用普通浏览器导航确认可见变化，再用带唯一查询串及 `Cache-Control: no-cache` 的请求核对两个端点。Playground 额外运行一次浏览器 WASM 编译，并确认真实独立 Origin 上的 sandbox 预览。当前三个应用未发现 Service Worker 注册，复测 HTML、版本端点和缓存过的静态资源。若重现旧内容，按资源类型设置 HTML 与版本端点重验证，并保留带内容哈希的静态资源缓存。 [当前 Playground 构建与 sandbox](../../apps/playground/Dockerfile)
 
-每次首次成功交付记录触发仓库及 SHA、三仓快照、入选单元、workflow run、TCR digest 和公开 URL。耗时从 push 到公网可见，分别测量排队、候选准备、应用检查、镜像构建和健康回读。冷缓存和暖缓存单列。以 10 分钟内交付为优化目标，暖缓存争取 3–5 分钟，跨仓实际耗时等上线后测量。 [R27 本仓部署实测](../acceptance/r27-demo-cd.json)
+每次首次成功交付记录触发仓库及 SHA、三仓快照、入选单元、workflow run、TCR digest 和公开 URL。耗时从 push 到公网可见，分别测量排队、候选准备、应用检查、镜像构建和健康回读。冷缓存和暖缓存单列。以 10 分钟内交付为优化目标，暖缓存争取 3–5 分钟。本次三单元联合运行从创建到结束为 12 分 21 秒，Playground 单应用修复运行为 5 分 40 秒。两者均含排队，缓存冷热及从 push 到浏览器可见的时间尚未单独计量。 [联合运行](https://github.com/baicie/zeus-ecosystem/actions/runs/47180634254) · [单应用修复](https://github.com/baicie/zeus-ecosystem/actions/runs/47190186437) · [R27 本仓部署实测](../acceptance/r27-demo-cd.json)
 
 ## 7. 实施与验收顺序
 
@@ -170,4 +168,4 @@ Core/UI tarball 安装为 Admin 的 46 个实际消费受管包。根配置保�
 | 3. 启用自动触发 | 接收端先合并。配置 GitHub App 和变量，接入 Core/UI 通知与 ecosystem 定时补跑。首次运行核对三单元基线。 | 三仓各用一次真实 `main` 更新触发自动交付。Core 选用被页面实际消费的运行时或编译器改动，UI 选用 Admin 或 AI 消费的包改动，ecosystem 选用单应用可见改动。公共依赖按范围传播，三站实际行为和版本均可验证。 |
 | 4. 验证漏通知与故障恢复 | 在隔离环境演练故障，在自动入口验证重复事件、漏通知后补跑、docs-only 覆盖等待事件与旧 run 重试。 | 旧候选不覆盖新镜像，失败单元恢复到上一成功 digest，其他应用的容器启动时间保持。Admin 数据库和 AI 浏览器数据按现有验证方式比对。记录真实耗时与运行链接。 |
 
-候选链路出现系统性故障时，维护者把 `ZEUS_DEMO_SOURCE` 切回 `published`，并复用现有固定 npm 版本的 Demo 部署。来源切换等待正在更新容器的运行结束。再触发同一并发组的最新运行，替换排队中的旧请求。该操作使用同一并发组、主机锁和基线校验，以 Demo 来源切换单独记录。恢复候选模式时重新解析三个 `main`，并重新校验三单元。普通候选失败走单元回滚。R27 现行部署已验收，跨仓候选模式的工作流、权限配置和实际联调属于本设计的实施项。
+候选链路出现系统性故障时，维护者把 `ZEUS_DEMO_SOURCE` 切回 `published`，并复用现有固定 npm 版本的 Demo 部署。来源切换等待正在更新容器的运行结束。再触发同一并发组的最新运行，替换排队中的旧请求。该操作使用同一并发组、主机锁和基线校验，以 Demo 来源切换单独记录。恢复候选模式时重新解析三个 `main`，并重新校验三单元。普通候选失败走单元回滚。

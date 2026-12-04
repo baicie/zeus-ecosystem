@@ -58,8 +58,8 @@ ecosystem push/schedule/manual -> demo-deploy.yml
   -> read public + host baselines
   -> accumulate scope from last success
   -> Core tarballs -> UI tarballs -> temporary overrides + lockfile
-  -> per-unit checks -> local image -> TCR -> host expected commit -> public readback
-  -> post-build source recheck
+  -> per-unit checks -> local image -> TCR
+  -> post-build source recheck -> host deploy by digest -> public readback
 ```
 
 入口工作流：

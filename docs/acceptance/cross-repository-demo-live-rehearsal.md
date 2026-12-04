@@ -40,7 +40,19 @@
 - 随后运行 `47190186437` 恢复正确配置并成功部署
   `177b37130cbf4b1cdbebebe099f796dc5a2952cc`，状态 `healthy`。
 
-## 待完成
+## 2026-12-04 收尾复核
+
+GitHub 上 Core 和 UI 的通知工作流均为 active，各有成功运行。ecosystem 已启用自动部署，来源为 `candidate`。 [Core 通知](https://github.com/baicie/zeus/actions/runs/47113097070) · [UI 通知](https://github.com/baicie/zeus-ui/actions/runs/47180355800)
+
+三个公网首页均返回 HTTP 200。逐站比对两个版本端点，应用提交与候选 ID 一致，部署状态均为 `success`。三站使用 Core `4645cd00`，Admin 和 AI 使用 UI `dd9d1646`。
+
+| 应用 | ecosystem 提交 | TCR digest 前 12 位 | 部署记录 |
+| --- | --- | --- | --- |
+| Playground | `177b3713` | `fd547d082ed8` | [部署运行](https://github.com/baicie/zeus-ecosystem/actions/runs/47190186437) |
+| Admin | `2198eb68` | `081d6a4ed5dc` | [部署运行](https://github.com/baicie/zeus-ecosystem/actions/runs/47180634254) |
+| AI Workbench | `2198eb68` | `7bc76688b830` | [部署运行](https://github.com/baicie/zeus-ecosystem/actions/runs/47180634254) |
+
+## 补充验证
 
 - Admin 数据库与 AI 浏览器数据在真实失败候选后的比对。
 - 直接观测到 GitHub `schedule` 事件；`units=auto` 补跑入口已经真实验证。

@@ -32,6 +32,8 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
+import { readCandidateContract, readContract } from './build-info.mjs'
+
 const ROOT = process.cwd()
 
 /** A port the kernel says is free, so a busy host does not break the build. */
@@ -174,7 +176,7 @@ async function main() {
     const snapshot = {
       schema: 'zeus.admin-demo/v1',
       generatedAt: new Date().toISOString(),
-      coreCommit: process.env.ZEUS_APP_COMMIT ?? 'unknown',
+      coreCommit: (readCandidateContract(ROOT) ?? readContract(ROOT))?.core?.commit ?? 'unknown',
       session: await getJson(`${base}/api/auth/session`, headers),
       summary: await getJson(`${base}/api/summary`, headers),
       users: userPage.rows ?? [],

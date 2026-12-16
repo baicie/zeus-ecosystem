@@ -1,202 +1,172 @@
 name: Demos Pages
 
-# Publishes the three products as static demos to GitHub Pages.
-#
-# ## Two deliveries from one repository
-#
-# The other delivery is the Docker deployment: three compose projects on a
-# host, each product a container behind Caddy. This workflow is the static
-# one — no server, no database, no provider key. The same sources produce
-# both, and the difference is a build flag rather than a second application.
-#
-#   admin        `ZEUS_ADMIN_DEMO=1`        a local fixture store instead of
-#                                           the Admin API
-#   ai           `ZEUS_AI_DEMO=1`           a recorded session replayed in the
-#                                           browser instead of a Host
-#   playground   `VITE_ZEUS_SANDBOX_SAME_ORIGIN=true`
-#                                           the sandbox document served beside
-#                                           the host, because Pages gives an
-#                                           account one origin for every site
-#
-# ## Where it publishes
-#
-# One Pages site per repository, and `baicie/zeus` already spends its own on
-# the documentation. The demos therefore live in `zeus-demos`, which is what
-# the previous delivery used and what the live URLs point at.
-#
-# ## What the sandbox isolation becomes
-#
-# Pages cannot give the preview a second origin, so the sandbox document is
-# served from the same origin as the host. The isolation is unchanged in the
-# way that matters: the iframe is always `sandbox="allow-scripts"` with no
-# `allow-same-origin`, which makes the browser hand it an opaque origin, and
-# `sandbox.ts` refuses to run unless `globalThis.origin === 'null'`. A build
-# that lost the attribute would fail closed rather than run with the host's
-# origin.
+# Only the coordinator may publish. It supplies the same immutable Core/UI
+# tarballs and source snapshot used for the server images.
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
-      publish:
-        description: Push the built site to zeus-demos
-        type: boolean
-        default: false
-  push:
-    branches: [main]
-    paths:
-      - 'apps/**'
-      - 'infra/contracts/**'
-      - '.github/workflows/demos-pages.yml'
+      ecosystem:
+        required: true
+        type: string
+    secrets:
+      DEMOS_PAGES_TOKEN:
+        required: true
 
 permissions:
   contents: read
 
-concurrency:
-  group: demos-pages
-  cancel-in-progress: false
-
 env:
-  # Pages serves a project site under /<repo>/, and the default build base is
-  # the same string. Both products read it from their own config.
   SITE_BASE: /zeus-demos/
+  ZEUS_APP_COMMIT: ${{ inputs.ecosystem }}
 
 jobs:
   build:
-    name: Build the demo site
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    name: Static ${{ matrix.unit }}
+    if: github.repository == 'baicie/zeus-ecosystem' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        unit: [playground, admin, ai]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
+          ref: ${{ inputs.ecosystem }}
           persist-credentials: false
-
-      - uses: pnpm/action-setup@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: demo-snapshot
+          path: temp/demo-snapshot
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: demo-candidates
+          path: temp/demo-candidates
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10.33.4
-
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: 24.18.0
+          node-version: '24.16.0'
           package-manager-cache: false
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      # ## The demo data is recorded, not written
-      #
-      # Both demos replay responses a real server produced. The snapshot and
-      # the recording are generated here, from this tree, so a demo cannot show
-      # data the product would not return — and a change to a route's shape
-      # fails this build instead of silently rendering nothing.
-      - name: Record the Admin snapshot
-        env:
-          ZEUS_APP_COMMIT: ${{ github.sha }}
+      - name: Install and verify the candidate for this app
         run: |
           set -euo pipefail
-          # The generators write to the path they are given and do not create
-          # its parent; a missing directory is a failure the workflow should
-          # make impossible rather than report.
-          mkdir -p temp/demos
-          node scripts/release/admin-demo-snapshot.mjs \
-            --out temp/demos/demo-snapshot.json
-
-      # `pnpm --filter exec` runs with the workspace as its cwd, so `--out` is
-      # resolved against `apps/ai-workbench`, not the repository root. The
-      # absolute path is the caller saying where it means; a relative one lands
-      # in the workspace and the assembly step then copies a file that is not
-      # there.
-      - name: Record the AI session
+          node scripts/deployment/demo-install.mjs check-clean
+          node scripts/deployment/demo-install.mjs prepare \
+            --unit "${{ matrix.unit }}" \
+            --set temp/demo-candidates/set.json --candidates temp/demo-candidates \
+            --out temp/install.json
+          node scripts/deployment/demo-pages.mjs prepare temp/demo-snapshot/snapshot.json temp/install.json
+      - name: Build the static app with its demo data
+        env:
+          UNIT: ${{ matrix.unit }}
         run: |
           set -euo pipefail
-          mkdir -p temp/demos
-          NODE_OPTIONS=--experimental-sqlite pnpm --filter @zeus-ecosystem/ai-workbench \
-            exec tsx scripts/release/ai-demo-recording.ts \
-            --out "${GITHUB_WORKSPACE}/temp/demos/ai-demo-recording.json" \
-            --ui-commit "${{ github.sha }}" \
-            --core-commit "${{ github.sha }}"
-
-      # Admin: the API becomes a fixture store.
-      - name: Build Admin (demo)
-        env:
-          ZEUS_ADMIN_DEMO: '1'
-          ZEUS_ADMIN_DEMO_BASE: ${{ env.SITE_BASE }}admin/
-        run: pnpm --filter @zeus-ecosystem/admin exec vite build
-
-      # AI Workbench: the recording replaces the Host.
-      - name: Build AI Workbench (demo)
-        env:
-          ZEUS_AI_DEMO: '1'
-          ZEUS_AI_DEMO_BASE: ${{ env.SITE_BASE }}ai/
-        run: pnpm --filter @zeus-ecosystem/ai-workbench exec vite build
-
-      # Playground: one origin, so the sandbox document sits beside the host.
-      - name: Build Playground (demo)
-        env:
-          VITE_ZEUS_SANDBOX_URL: ${{ env.SITE_BASE }}playground/sandbox.html
-          VITE_ZEUS_SANDBOX_SAME_ORIGIN: 'true'
-          VITE_ZEUS_PLAYGROUND_HOST_ORIGINS: https://${{ github.repository_owner }}.github.io
-        run: pnpm --filter @zeus-ecosystem/playground exec vite build --base "${{ env.SITE_BASE }}playground/"
-
-      - name: Assemble the site
-        run: |
-          set -euo pipefail
-          mkdir -p site
-          cp -R apps/admin/dist/. site/admin/
-          cp -R apps/ai-workbench/dist/. site/ai/
-          cp -R apps/playground/dist/. site/playground/
-          # The demo data sits beside the bundle, not inside it: the apps fetch
-          # it at runtime from `BASE_URL`, which is the directory they are
-          # served from.
-          cp temp/demos/demo-snapshot.json site/admin/demo-snapshot.json
-          cp temp/demos/ai-demo-recording.json site/ai/ai-demo-recording.json
-          # Pages must not run Jekyll over the hashed asset names.
-          touch site/.nojekyll
-
-      - name: Write the index
-        run: |
-          set -euo pipefail
-          node scripts/release/demos-index.mjs --site site --base "${SITE_BASE}"
-
+          snapshot=temp/demo-snapshot/snapshot.json
+          case "$UNIT" in
+            admin)
+              node scripts/release/admin-demo-snapshot.mjs --out temp/demo-snapshot.json
+              ZEUS_ADMIN_DEMO=1 ZEUS_ADMIN_DEMO_BASE="${SITE_BASE}admin/" \
+                pnpm --filter @zeus-ecosystem/admin exec vite build
+              cp temp/demo-snapshot.json apps/admin/dist/
+              app='admin' ;;
+            ai)
+              NODE_OPTIONS=--experimental-sqlite pnpm --filter @zeus-ecosystem/ai-workbench \
+                exec tsx scripts/release/ai-demo-recording.ts \
+                --out "$GITHUB_WORKSPACE/temp/ai-demo-recording.json" \
+                --core-commit "$(jq -r .sources.core.commit "$snapshot")" \
+                --ui-commit "$(jq -r .sources.ui.commit "$snapshot")"
+              ZEUS_AI_DEMO=1 ZEUS_AI_DEMO_BASE="${SITE_BASE}ai/" \
+                pnpm --filter @zeus-ecosystem/ai-workbench exec vite build
+              cp temp/ai-demo-recording.json apps/ai-workbench/dist/
+              app=ai-workbench ;;
+            playground)
+              VITE_ZEUS_SANDBOX_URL="${SITE_BASE}playground/sandbox.html" \
+                VITE_ZEUS_SANDBOX_SAME_ORIGIN=true \
+                VITE_ZEUS_PLAYGROUND_HOST_ORIGINS=https://baicie.github.io \
+                pnpm --filter @zeus-ecosystem/playground exec vite build --base "${SITE_BASE}playground/"
+              app=playground ;;
+          esac
+          mkdir -p temp/site
+          mv "apps/$app/dist" "temp/site/$UNIT"
+          node scripts/deployment/demo-pages.mjs finalize "$snapshot" "temp/site/$UNIT" "$UNIT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: demos-site
-          path: site
+          name: static-${{ matrix.unit }}
+          path: temp/site/
+          if-no-files-found: error
           retention-days: 7
 
   publish:
-    name: Publish to zeus-demos
+    name: Publish and verify zeus-demos
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.ecosystem }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24.16.0'
+          package-manager-cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: demos-site
-          path: site
-
-      - name: Push to the Pages repository
-        env:
-          # A token that can push to zeus-demos. The default token is scoped to
-          # this repository and cannot.
-          PAGES_TOKEN: ${{ secrets.DEMOS_PAGES_TOKEN }}
+          name: demo-snapshot
+          path: temp/demo-snapshot
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: static-*
+          merge-multiple: true
+          path: temp/site
+      - name: Assemble all three demos
         run: |
           set -euo pipefail
-          if [ -z "${PAGES_TOKEN}" ]; then
-            echo "::error::DEMOS_PAGES_TOKEN is not set; refusing to publish nothing" >&2
+          for unit in admin ai playground; do
+            test -s "temp/site/$unit/build-info.json"
+            test -s "temp/site/$unit/index.html"
+          done
+          node scripts/release/demos-index.mjs --site temp/site --base "$SITE_BASE"
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: baicie/zeus-demos
+          ref: main
+          path: published
+          token: ${{ secrets.DEMOS_PAGES_TOKEN }}
+      - name: Recheck all sources and push one complete site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          node scripts/deployment/demo-snapshot.mjs --out temp/current.json
+          jq -e --slurpfile old temp/demo-snapshot/snapshot.json \
+            '(.workflow.stale | not) and .sources == $old[0].sources' temp/current.json >/dev/null || {
+            echo "::error::A newer main superseded this site. Keeping the current Pages deployment."
             exit 1
-          fi
-          git clone --depth 1 "https://x-access-token:${PAGES_TOKEN}@github.com/${{ github.repository_owner }}/zeus-demos.git" published
-          # The build is the whole site: anything left from a previous run is
-          # a page nobody builds any more.
-          find published -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-          cp -R site/. published/
+          }
           cd published
-          git config user.name 'zeus-demos'
-          git config user.email 'zeus-demos@users.noreply.github.com'
-          git add -A
-          if git diff --cached --quiet; then
-            echo "no change"
-            exit 0
+          git rm -r --ignore-unmatch --quiet -- admin ai playground
+          cp -R ../temp/site/{admin,ai,playground,index.html} .
+          touch .nojekyll
+          git config user.name zeus-demos
+          git config user.email zeus-demos@users.noreply.github.com
+          git add -A -- .nojekyll index.html admin ai playground
+          if ! git diff --cached --quiet; then
+            git commit -m "demos: ecosystem ${ZEUS_APP_COMMIT:0:12} (run $GITHUB_RUN_ID)"
+            git -c http.version=HTTP/1.1 push origin HEAD:main
           fi
-          git commit -m "demos: ecosystem ${GITHUB_SHA:0:12}"
-          git push
+      - name: Verify the public identities, HTML and demo data
+        run: |
+          set -euo pipefail
+          for attempt in {1..40}; do
+            if node scripts/deployment/demo-pages.mjs verify temp/demo-snapshot/snapshot.json temp/site; then
+              echo 'Verified [all three Pages demos](https://baicie.github.io/zeus-demos/)' >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "Waiting for Pages (attempt $attempt)"
+            sleep 15
+          done
+          echo "::error::Pages did not serve the new site"
+          exit 1

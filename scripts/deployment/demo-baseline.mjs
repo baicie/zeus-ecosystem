@@ -160,6 +160,16 @@ export function normalizeBaseline({ unit, publicInfo, hostState, hostStatus } = 
     }
   }
 
+  // A previous writer may have replaced a container outside this workflow.
+  // Never silently mark that state current or adopt it as a rollback point.
+  const running = status?.current
+  if (baseline && running?.running && running.imageDigest &&
+      (baseline.imageDigest !== running.imageDigest ||
+       (baseline.candidateId ?? null) !== (running.candidateId ?? null))) {
+    problems.push('running digest or candidate differs from the deployment record')
+    baseline = undefined
+  }
+
   return {
     schema: SCHEMA,
     unit,

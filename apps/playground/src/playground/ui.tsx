@@ -294,9 +294,14 @@ function BuildBadge() {
     deploymentId?: string
   } | null>(null)
 
-  void fetch('/deploy/deployment-info.json', { cache: 'no-store' })
+  // Project Pages serves the static build record under its own base path.
+  const base = import.meta.env.BASE_URL
+  const url = base === '/' ? '/deploy/deployment-info.json' : `${base}build-info.json`
+  void fetch(url, { cache: 'no-store' })
     .then(response => (response.ok ? response.json() : null))
-    .then(info => setBuild(info))
+    .then(info => setBuild(info?.app
+      ? { commit: info.app.commit, applicationVersion: info.version, deploymentId: info.candidateId }
+      : info))
     .catch(() => undefined)
 
   return (

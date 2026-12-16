@@ -90,7 +90,8 @@ export default defineConfig({
     __ZEUS_AI_DEMO__: JSON.stringify(demo),
     __ZEUS_AI_DEMO_BASE__: JSON.stringify(demo ? demoBase : '/'),
     /*
-     * Whether the "Agent" mode exists in this build at all.
+     * Pages has an in-browser replay adapter. The server build only enables
+     * Agent mode when a real Host is configured.
      *
      * The Host mode talks to `/ai-host/`, a companion service the deployed
      * unit no longer runs: with BYOK the reader's own provider is the upstream.
@@ -102,7 +103,7 @@ export default defineConfig({
      * the Host protocol tests set — they drive a real Host on localhost and
      * need the mode to exist.
      */
-    __ZEUS_AI_HOST_MODE__: JSON.stringify(process.env.ZEUS_AI_HOST_MODE === 'on'),
+    __ZEUS_AI_HOST_MODE__: JSON.stringify(demo || process.env.ZEUS_AI_HOST_MODE === 'on'),
   },
   /*
    * No `resolve.alias`.

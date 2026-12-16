@@ -177,3 +177,16 @@ test('public readback retries a transient failure and rejects a persistent one',
   assert.equal(failed.ok, false)
   assert.match(failed.why, /HTTP 503/)
 })
+
+test('a different running digest blocks a stale host record even when the public endpoint is absent', () => {
+  const result = normalizeBaseline({
+    unit: 'ai',
+    hostStatus: { units: { ai: {
+      state: { lastSuccessful: { commit: COMMIT, imageDigest: DIGEST, candidateId: CANDIDATE } },
+      current: { running: true, health: 'healthy', revision: UI, imageDigest: 'sha256:' + 'f'.repeat(64) },
+    } } },
+  })
+  assert.equal(result.status, 'UNKNOWN')
+  assert.equal(result.baseline, null)
+  assert.match(result.problems.join(' '), /digest/)
+})

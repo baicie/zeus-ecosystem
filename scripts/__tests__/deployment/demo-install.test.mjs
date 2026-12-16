@@ -10,7 +10,7 @@ import {
   candidateOverrides,
   collectManagedDependencies,
   installationProblems,
-  mergeWorkspacePeerRules,
+  unitWorkspace,
   mergeWorkspaceOverrides,
   prepareInstall,
   unexpectedManagedPins,
@@ -155,44 +155,13 @@ test('a conflicting workspace override is refused rather than hidden', () => {
   )
 })
 
-test('candidate Core peer rules append without disturbing workspace settings', () => {
-  const result = mergeWorkspacePeerRules(
-    `packages:\n  - 'apps/*'\n`,
-    { '@zeus-js/zeus': '0.2.0-rc.9' },
-  )
-
-  assert.match(result, /^peerDependencyRules:$/m)
-  assert.match(result, /^ {2}allowedVersions:$/m)
-  assert.match(result, /^ {4}"@zeus-js\/zeus": "0\.2\.0-rc\.9"$/m)
-})
-
-test('candidate Core peer rules merge into an existing allowedVersions block', () => {
-  const result = mergeWorkspacePeerRules(
-    `peerDependencyRules:
-  allowedVersions:
-    react: "19"
-  ignoreMissing:
-    - "@zeus-web/old"
-`,
-    { '@zeus-js/zeus': '0.2.0-rc.9' },
-  )
-
-  assert.match(result, /react: "19"/)
-  assert.match(result, /"@zeus-js\/zeus": "0\.2\.0-rc\.9"/)
-  assert.match(result, /ignoreMissing:/)
-  assert.equal(result.match(/^peerDependencyRules:$/gm)?.length, 1)
-  assert.equal(result.match(/^ {2}allowedVersions:$/gm)?.length, 1)
-})
-
-test('a conflicting existing peer rule is refused rather than hidden', () => {
-  assert.throws(
-    () =>
-      mergeWorkspacePeerRules(
-        `peerDependencyRules:\n  allowedVersions:\n    "@zeus-js/zeus": "0.2.0-rc.8"\n`,
-        { '@zeus-js/zeus': '0.2.0-rc.9' },
-      ),
-    /already allows/,
-  )
+test('candidate workspaces retain the toolchain and isolate each app without peer exceptions', () => {
+  const source = "catalog:\n  tool: 1\npackages:\n  - 'apps/*'\n  # other contexts\n  - 'demos/*'\nsupportedArchitectures:\n  os: [current]\n"
+  for (const unit of ['admin', 'playground']) {
+    assert.equal(unitWorkspace(source, unit),
+      `catalog:\n  tool: 1\npackages:\n  - 'apps/${unit}'\nsupportedArchitectures:\n  os: [current]\n`)
+  }
+  assert.throws(() => unitWorkspace('packages: []', 'ai'), /packages list/)
 })
 
 test('package versions align only managed declared dependencies', () => {
@@ -383,4 +352,21 @@ test('the selected app must not retain an old managed pin', t => {
     candidatesDir: fixture.candidates,
   })
   assert.deepEqual(unexpectedManagedPins({ root: fixture.root, unit: 'admin', versions }), [])
+})
+
+test('AI-only lock resolution excludes Admin and retains the Host used for recording', t => {
+  const fixture = candidateFixture(t, 'ai')
+  mkdirSync(join(fixture.root, 'apps', 'ai-workbench'))
+  writeFileSync(
+    join(fixture.root, 'apps', 'ai-workbench', 'package.json'),
+    JSON.stringify({ name: '@zeus-ecosystem/ai-workbench', dependencies: { '@zeus-js/zeus': '0.2.0-rc.8' } }),
+  )
+  prepareInstall({
+    root: fixture.root, unit: fixture.unit, candidateSet: fixture.set, candidatesDir: fixture.candidates,
+  })
+  const workspace = readFileSync(join(fixture.root, 'pnpm-workspace.yaml'), 'utf8')
+  assert.match(workspace, /apps\/ai-workbench/)
+  assert.match(workspace, /apps\/ai-host/)
+  assert.doesNotMatch(workspace, /apps\/(\*|admin)|peerDependencyRules/)
+  assert.match(workspace, /vue: 3\.5\.38/)
 })

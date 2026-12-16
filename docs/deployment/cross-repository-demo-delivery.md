@@ -2,6 +2,29 @@
 
 2026-12-04 · 跨仓库 Demo 自动交付已上线。Playground、Admin 和 AI Workbench 均已通过公网版本回读。 [真实联调与收尾记录](../acceptance/cross-repository-demo-live-rehearsal.md) · [Demo 运行手册](demo-continuous-delivery.md)
 
+## 双端自动部署（2026-12-16）
+
+三仓的 `main` 变化由 [Demo deploy](../../.github/workflows/demo-deploy.yml) 统一接收。
+Core 和 UI 的 `demo-notify.yml` 只负责通知。GitHub Actions 中停用 Core 的
+`playground-image.yml`、`playground-pages.yml` 和 UI 的 `ai-workbench-image.yml`，
+避免旧工作流改写正在服务的应用。文档站和常规 CI 独立运行。
+
+保持 `ZEUS_DEMO_DEPLOY_ENABLED=true`、`ZEUS_DEMO_SOURCE=candidate`。每次运行解析三仓
+最新提交，共用同一批候选包。每个临时 pnpm 工作区只解析对应应用，AI 额外包含
+录制需要的 Host。保留严格 peer 校验。仓库中的正式依赖和锁文件保持原样。
+
+- 服务器沿用影响分析，只切换受影响的容器。运行镜像与成功记录不符时阻断该单元，
+  核对当前镜像的来源、摘要和回滚目标后再接管。部署时再次发现冲突会使任务失败。
+- [Pages 子工作流](../../.github/workflows/demos-pages.yml) 读取三个公开的
+  `build-info.json`。任一过期或缺失时，重新生成整站，核对三仓分支后用
+  `DEMOS_PAGES_TOKEN` 向 `baicie/zeus-demos` 的 `main` 正常推送一次。
+  Pages 需从该分支根目录发布。工作流等待公网版本、入口 HTML 和演示资源摘要通过。
+- [静态站](https://baicie.github.io/zeus-demos/) 提供 Playground 同源沙盒、AI 录制回放
+  和 Admin 只读数据。服务器提供独立沙盒、AI 自带密钥模式和 Admin API。
+  Playground 不消费 UI，其 `uiCommit` 为 `null`。
+- 自动通知、定时检查和手动 `units=auto` 均会核对两端。单独补发 Pages 无需重启容器。
+  `published` 只用于服务器回退，期间暂停候选版 Pages 发布。
+
 ## 实施状态
 
 | 顺序 | 实现 | 当前状态 |

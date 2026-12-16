@@ -40,17 +40,14 @@ const demoBase = process.env.ZEUS_ADMIN_DEMO_BASE ?? '/zeus-demos/admin/'
  * field nobody reads. The two other static products already emit it from
  * their own build, so this is the same plugin, not a new mechanism.
  *
- * The demo build skips it. A GitHub Pages bundle is not a delivery artifact,
- * it has no pairing to name, and marking it synthetic would put a `test-only`
- * record inside a published site.
+ * Both the static demo and the server image carry the candidate identity.
+ * The Pages assembly step also hashes the generated demo snapshot.
  */
 function buildInfoPlugin(): Plugin {
   return {
     name: 'zeus-build-info',
     apply: 'build',
     writeBundle(options) {
-      if (demo) return
-
       /*
        * The repository root, not the app directory: the release contract and
        * the lockfile both live there, and `createBuildInfo` resolves them

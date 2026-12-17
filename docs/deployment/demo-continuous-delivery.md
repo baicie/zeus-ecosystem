@@ -226,15 +226,32 @@ ZEUS_BYOK_CONNECT_SRC=https://gw.moonbyte.top:8443
 [增量发布脚本](../../scripts/release/demo-image-layers.mjs) 通过固定版本和校验和的
 `regctl` 复用相同层，校验并上传变动层和配置，回读清单摘要。
 随后仍按摘要执行 `docker pull`，检查候选标签和容器内的 `build-info.json`。
-缺少主机层信息或旧镜像为多平台索引时走完整推送。首次构建和更新基础镜像时
-可能需要传输大文件。可在发布步骤的 `TCR layers` 日志中查看复用和上传字节数。
+缺少可复用层时走完整推送。发布步骤的 `TCR layers` 日志记录复用量和上传量。
 
+基础镜像更新时，`Stage runtime layers` 和 Core 构建并行。独立的 runner 从
+Docker Hub 解析 Dockerfile 中运行阶段的 Node 或 Nginx 镜像，校验 Linux AMD64
+配置摘要，建立未压缩层与 gzip 层的对应关系。仅对主机基线缺失的层，
+[主机脚本](../../scripts/deployment/demo-runtime-blobs.sh) 从腾讯云镜像源按摘要
+下载，校验 SHA-256 后用主机已有的 Docker 凭据写入各自的 TCR 仓库。
+Playground 和 AI 共用一次 Nginx 下载。这个步骤不写标签，也不启动容器。
+`TCR runtime` 以各仓库写入量之和计数。发布时以实际构建的镜像配置逐层匹配，
+未确认或不匹配的层仍由 runner 上传。
+
+加速为可选项。主机使用与 [runner 安装脚本](../../scripts/release/install-demo-regctl.sh)
+相同的 Linux AMD64 二进制，放在 `~/.zeus/deploy-state/demo/tools/regctl-v0.12.0`，
+权限设为 `0700`。每次使用前验证校验和。若主机缺少工具、无写入权限、
+镜像源不可用或传输超时，仍可直接发布，无需将 GitHub 的 TCR 凭据发送到主机。
 
 需要复测 Rust 冷编译时，可在推到 ecosystem 的 main 的最后一条提交信息中加
 `[rebuild-rust]`。该次推送跳过 Core、UI 候选包和 Rust 缓存的恢复，
 保留常规影响范围、Docker 分层复用和部署校验。工作流中可分别查看
 `Build Linux native compiler` 和 `Build WASM compiler` 的用时。
 已有缓存和后续普通推送不受影响。
+
+提交信息加 `[refresh-layers]` 可跳过从上一版镜像复用层，复测基础层同步和应用层上传。
+此标记可与 `[rebuild-rust]` 组合，仅作用于本次候选镜像的层选择，
+保留 TCR 中已存在的相同压缩数据、部署前的主机基线核验和回滚目标。
+它不会更改 Dockerfile 版本，也不会强制选中无变更的应用。
 
 目标链路耗时 3–5 分钟，硬上限约 10 分钟。真实耗时以
 `demo-deploy` 工作流 run 与部署结果 JSON 的 `durationSeconds` 为准；未达到时

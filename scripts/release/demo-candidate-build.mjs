@@ -446,7 +446,7 @@ function verifyPublishedImage({ plan, digest }) {
   }
 }
 
-export function publishImage({ plan, baseline }) {
+export function publishImage({ plan, baseline, staged }) {
   const existing = tryDocker(['manifest', 'inspect', plan.tagReference])
   if (existing.ok) {
     const pulled = tryDocker(['pull', '--platform', 'linux/amd64', plan.tagReference])
@@ -475,7 +475,7 @@ export function publishImage({ plan, baseline }) {
     )
   }
 
-  const digest = baseline && publishDelta(plan, baseline)
+  const digest = publishDelta(plan, baseline, staged)
   if (digest) {
     return { reused: false, ...verifyPublishedImage({ plan, digest }) }
   }
@@ -608,8 +608,10 @@ async function main() {
     if (!buildFile) throw new Error('publish needs --build')
     const build = readJson(buildFile, 'local build')
     const file = flag(args, '--baselines')
-    const baseline = file && readJson(file, 'host baselines').units[plan.unit]?.baseline
-    const published = publishImage({ plan, baseline })
+    const baseline = file && process.env.REFRESH_LAYERS !== 'true'
+      ? readJson(file, 'host baselines').units[plan.unit]?.baseline : null
+    const staged = JSON.parse(process.env.DEMO_RUNTIME_LAYERS || '{}')[plan.unit]
+    const published = publishImage({ plan, baseline, staged })
     const result = createResult({ plan, build, published, startedAt: build.startedAt })
     const out = flag(args, '--out')
     if (out) writeJson(resolve(out), result)

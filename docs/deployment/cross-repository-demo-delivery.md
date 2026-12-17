@@ -110,7 +110,7 @@ gh workflow run demo-deploy.yml --repo baicie/zeus-ecosystem --ref main -f units
 | ecosystem | Variable `ZEUS_DEMO_SOURCE` | 默认 `published`，隔离验证通过后设为 `candidate`。自动入口以此为准。 |
 | ecosystem | 现有 `ZEUS_DEMO_DEPLOY_ENABLED`、`ZEUS_DEMO_HOST`、`TCR_USERNAME`、`TCR_PASSWORD`、`ZEUS_DEMO_SSH_KEY`、`ZEUS_DEMO_KNOWN_HOSTS` | 沿用 R27 授权。验证现有 TCR 凭据能写入 Demo 三个镜像仓库，主机能按 digest 拉取。 |
 
-读取三个公开仓库使用只读访问。候选准备、测试及 Docker 构建均在无写入凭据的步骤执行。镜像构建和本地检查通过后再登录 TCR，发布步骤只使用 TCR 凭据。读取主机基线及部署的 job 使用现有 SSH 凭据。GitHub App 及自动部署开关在启用时配置一次。 [GitHub App 安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation) · [现有 Demo 凭据](demo-continuous-delivery.md#4-凭据)
+读取三个公开仓库使用只读访问。候选准备、测试及 Docker 构建均在无写入凭据的步骤执行。镜像构建和本地检查通过后再登录 TCR，发布步骤只使用 TCR 凭据。读取主机基线、[同步官方基础层](demo-continuous-delivery.md#10-性能目标)及部署的独立 job 使用现有 SSH 凭据。GitHub App 及自动部署开关在启用时配置一次。 [GitHub App 安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation) · [现有 Demo 凭据](demo-continuous-delivery.md#4-凭据)
 
 ## 4. 单元选择与候选构建
 

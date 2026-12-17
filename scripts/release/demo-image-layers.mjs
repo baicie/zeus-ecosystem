@@ -13,6 +13,8 @@ import { gunzipSync, gzipSync } from 'node:zlib'
 const MANIFEST = 'application/vnd.docker.distribution.manifest.v2+json'
 const CONFIG = 'application/vnd.docker.container.image.v1+json'
 const LAYER = 'application/vnd.docker.image.rootfs.diff.tar.gzip'
+const OCI_MANIFEST = 'application/vnd.oci.image.manifest.v1+json'
+const OCI_GZIP = 'application/vnd.oci.image.layer.v1.tar+gzip'
 const SHA = /^sha256:[a-f0-9]{64}$/
 
 function digest(bytes) {
@@ -26,7 +28,7 @@ function checkedJson(bytes, expected) {
 
 function registry(args, input) {
   try {
-    return execFileSync('regctl', args, { input })
+    return execFileSync('regctl', args, { input, stdio: 'pipe' })
   } catch (error) {
     // Registry redirects may include a signed object-store URL.
     const detail = String(error.stderr ?? error.message).replace(/\?[^\s]*/g, '?…')
@@ -39,15 +41,32 @@ function manifestFor(reference) {
 }
 
 export function reusableLayers(manifest, ids) {
-  if (manifest.mediaType !== MANIFEST) return new Map()
+  if (![MANIFEST, OCI_MANIFEST].includes(manifest.mediaType)) return new Map()
   if (ids.length !== manifest.layers.length) throw new Error('inconsistent baseline layer count')
   const reusable = new Map()
   for (const [index, { mediaType, size, digest }] of manifest.layers.entries()) {
-    if (mediaType === LAYER && SHA.test(digest) && SHA.test(ids[index])) {
-      reusable.set(ids[index], { mediaType, size, digest })
+    // OCI gzip and Docker v2 gzip encode the same tar stream. Never relabel
+    // uncompressed, foreign or zstd layers as gzip.
+    if ([LAYER, OCI_GZIP].includes(mediaType) && SHA.test(digest) && SHA.test(ids[index]) &&
+        Number.isSafeInteger(size) && size > 0) {
+      reusable.set(ids[index], { mediaType: LAYER, size, digest })
     }
   }
   return reusable
+}
+
+// Only the runner resolves the official base tag and maps compressed blobs
+// to diff IDs. The mirror supplies bytes, never image metadata.
+export function runtimeLayers(reference) {
+  const source = 'docker.io/library/' + reference
+  const manifest = JSON.parse(registry([
+    'manifest', 'get', source, '--platform', 'linux/amd64', '--format', 'raw-body',
+  ]))
+  const hash = manifest.config.digest
+  if (!SHA.test(hash)) throw new Error('invalid runtime config digest')
+  const config = checkedJson(registry(['blob', 'get', source, hash]), hash)
+  if (config.os !== 'linux' || config.architecture !== 'amd64') throw new Error('wrong base platform')
+  return reusableLayers(manifest, config.rootfs.diff_ids)
 }
 
 function upload(repository, bytes, mediaType) {
@@ -99,12 +118,14 @@ export function publishArchive({ archive, tagReference, repository, imageId, reu
   return expected
 }
 
-export function publishDelta(plan, baseline) {
-  const { imageDigest, diffIds } = baseline
-  if (!diffIds?.length) return null
-  if (!SHA.test(imageDigest)) throw new Error('expected a pinned baseline digest')
-  const manifest = checkedJson(manifestFor(plan.repository + '@' + imageDigest), imageDigest)
-  const reusable = reusableLayers(manifest, diffIds)
+export function publishDelta(plan, baseline, staged = []) {
+  const { imageDigest, diffIds } = baseline ?? {}
+  const reusable = new Map(staged)
+  if (diffIds?.length) {
+    if (!SHA.test(imageDigest)) throw new Error('expected a pinned baseline digest')
+    const manifest = checkedJson(manifestFor(plan.repository + '@' + imageDigest), imageDigest)
+    for (const [id, layer] of reusableLayers(manifest, diffIds)) reusable.set(id, layer)
+  }
   if (!reusable.size) return null
   const directory = mkdtempSync(join(tmpdir(), 'demo-push-'))
   try {

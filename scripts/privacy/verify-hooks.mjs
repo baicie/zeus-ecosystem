@@ -53,7 +53,9 @@ test('只检查暂存内容，忽略工作区副本，放行公开示例和清�
   check(['staged'], /标识/)
   const first = commit('initial')
   check(['range', first, empty], /标识/)
-  add('contact@example.org\nsafe')
+  add(
+    'contact@example.org\nSigned-off-by: dependabot[bot] <support@github.com>',
+  )
   write('guide.md', privateWord)
   check(['staged'])
   git('mv', 'guide.md', `${privateWord}.md`)
@@ -64,6 +66,7 @@ test('个人信息、凭据、内网与高风险文件均阻断，错误信息�
   const { git, write, add, commit, check } = repo(t)
   const cases = [
     [mailbox, /邮箱/],
+    ['private' + '@github.com', /邮箱/],
     ['1' + '38 0000 0000', /手机号/],
     ['110101' + '19900101' + '000X', /身份证/],
     [['', 'Users', 'fixture', 'code'].join('/'), /主目录/],

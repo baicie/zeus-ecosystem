@@ -87,7 +87,7 @@ function hasPrivateEmail(line) {
     ) {
       continue
     }
-    if (!/^noreply@github\.com$/i.test(email)) return true
+    if (!/^(?:noreply|support)@github\.com$/i.test(email)) return true
   }
   return false
 }

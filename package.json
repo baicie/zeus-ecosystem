@@ -9,6 +9,10 @@
     "node": "^22.18.0 || >=24.11.0"
   },
   "scripts": {
+    "check:privacy": "node scripts/privacy/check.mjs staged",
+    "test:privacy": "node --test scripts/privacy/verify-hooks.mjs",
+    "install:privacy": "node scripts/privacy/check.mjs install && simple-git-hooks",
+    "postinstall": "pnpm install:privacy",
     "check": "node scripts/validate-repository.mjs && node --test 'scripts/__tests__/**/*.test.mjs'",
     "check:policy": "node scripts/validate-repository.mjs",
     "check:registry": "node scripts/check-published-core.mjs",
@@ -42,9 +46,16 @@
     "check:recovery-checkpoints": "node scripts/release/recovery-checkpoints.mjs",
     "check:recovery-reproduce": "node scripts/release/reproduce-recovery-stop.mjs"
   },
+  "simple-git-hooks": {
+    "preserveUnused": true,
+    "pre-commit": "node \"$(git rev-parse --git-common-dir)/zeus-privacy.mjs\" staged",
+    "commit-msg": "node \"$(git rev-parse --git-common-dir)/zeus-privacy.mjs\" message \"$1\"",
+    "pre-push": "node \"$(git rev-parse --git-common-dir)/zeus-privacy.mjs\" push \"$1\""
+  },
   "devDependencies": {
     "@playwright/test": "catalog:",
     "typescript": "5.9.3",
-    "sigstore": "4.1.1"
+    "sigstore": "4.1.1",
+    "simple-git-hooks": "2.13.1"
   }
 }

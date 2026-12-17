@@ -230,6 +230,12 @@ ZEUS_BYOK_CONNECT_SRC=https://gw.moonbyte.top:8443
 可能需要传输大文件。可在发布步骤的 `TCR layers` 日志中查看复用和上传字节数。
 
 
+需要复测 Rust 冷编译时，可在推到 ecosystem 的 main 的最后一条提交信息中加
+`[rebuild-rust]`。该次推送跳过 Core、UI 候选包和 Rust 缓存的恢复，
+保留常规影响范围、Docker 分层复用和部署校验。工作流中可分别查看
+`Build Linux native compiler` 和 `Build WASM compiler` 的用时。
+已有缓存和后续普通推送不受影响。
+
 目标链路耗时 3–5 分钟，硬上限约 10 分钟。真实耗时以
 `demo-deploy` 工作流 run 与部署结果 JSON 的 `durationSeconds` 为准；未达到时
 如实记录，不把目标写成结果。

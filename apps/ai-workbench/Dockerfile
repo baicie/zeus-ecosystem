@@ -18,7 +18,7 @@
 # that rebuilt the framework from source. Everything the app needs is a
 # published tarball now, so the builder installs from the lockfile and builds
 # one workspace package.
-FROM node:24.18.0-bookworm-slim AS build
+FROM node:24.24.0-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -78,7 +78,7 @@ RUN node -e "\
   console.log('build-info ok:', info.product, info.core.version, info.ui.version); \
   "
 
-FROM nginx:1.29-alpine AS runtime
+FROM nginx:1.30.9-alpine AS runtime
 
 # Only the app commit describes this image. The Core and UI commits live in
 # build-info, which is inside the artifact the image serves — an OCI revision

@@ -8,7 +8,7 @@
 # (`@zeus-js/compiler-native-darwin-arm64`, `-linux-x64-gnu` and so on), which
 # pnpm resolves for the build host. Nothing here compiles Rust, and the toolchain
 # is not in the image.
-FROM node:24.18.0-bookworm-slim AS build
+FROM node:24.24.0-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -56,7 +56,7 @@ RUN cd apps/admin \
        --target=node22 "--external:node:*" --outfile=/out/server.mjs \
   && grep -q 'from "node:sqlite"' /out/server.mjs
 
-FROM node:24.18.0-bookworm-slim AS runtime
+FROM node:24.24.0-bookworm-slim AS runtime
 
 ARG ZEUS_APP_COMMIT
 ARG ZEUS_DEMO_CANDIDATE_ID

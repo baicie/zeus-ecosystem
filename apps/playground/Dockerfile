@@ -16,7 +16,7 @@
 # makes the browser give that document an opaque origin. Serving both on one
 # origin would silently drop the isolation, so the second listener is part of
 # the product, not a build detail.
-FROM node:24.18.0-bookworm-slim AS build
+FROM node:24.24.0-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -95,7 +95,7 @@ RUN mkdir -p /stable/assets \
        -exec mv -t /stable/assets {} + \
     && touch -d @0 /stable /stable/assets /stable/assets/*
 
-FROM nginx:1.29-alpine AS runtime
+FROM nginx:1.30.9-alpine AS runtime
 
 ARG ZEUS_APP_COMMIT
 ARG ZEUS_VERSION

@@ -89,11 +89,13 @@ export function publishArchive({ archive, tagReference, repository, imageId, reu
   const ids = config.rootfs.diff_ids
   if (ids.length !== Layers.length) throw new Error('inconsistent saved layer count')
 
+  let reusedLayers = 0
   let skipped = 0
   let sent = 0
   const layers = ids.map((id, index) => {
     const existing = reusable.get(id)
     if (existing) {
+      reusedLayers += 1
       skipped += existing.size
       return existing
     }
@@ -111,7 +113,9 @@ export function publishArchive({ archive, tagReference, repository, imageId, reu
     config: upload(repository, configBytes, CONFIG),
     layers,
   }))
-  console.error('TCR layers: reused ' + skipped + ' bytes, uploaded ' + sent + ' bytes')
+  console.error(
+    `TCR layers: reused ${skipped} bytes, uploaded ${sent} bytes (${reusedLayers}/${layers.length} layers reused)`,
+  )
   registry(['manifest', 'put', tagReference, '--content-type', MANIFEST], manifest)
   const expected = digest(manifest)
   checkedJson(manifestFor(tagReference), expected)

@@ -59,3 +59,17 @@ test('reject non-hex layer arguments before calling SSH', () => {
   const invalid = { ...layer, digest: layer.digest + ' $(whoami)' }
   assert.throws(() => missingLayers(['ai'], {}, () => new Map([[id, invalid]])), /invalid layer request/)
 })
+
+test('stage large blobs first and acknowledge a shared blob for both nginx products', () => {
+  const otherId = 'sha256:' + '4'.repeat(64)
+  const largeHash = 'e'.repeat(64)
+  const large = { ...layer, digest: 'sha256:' + largeHash, size: 10000000 }
+  const requests = missingLayers(['playground', 'ai'], {}, () =>
+    new Map([[id, layer], [otherId, large]]))
+  const keys = [...requests.keys()]
+  assert.deepEqual(keys.slice(0, 2), ['playground/' + largeHash, 'ai-workbench/' + largeHash])
+  assert.deepEqual(confirmedLayers(requests, 'copied ' + keys[0] + '\nshared ' + keys[1]), {
+    playground: [[otherId, large]],
+    ai: [[otherId, large]],
+  })
+})

@@ -233,8 +233,10 @@ Docker Hub 解析 Dockerfile 中运行阶段的 Node 或 Nginx 镜像，校验 L
 配置摘要，建立未压缩层与 gzip 层的对应关系。仅对主机基线缺失的层，
 [主机脚本](../../scripts/deployment/demo-runtime-blobs.sh) 从腾讯云镜像源按摘要
 下载，校验 SHA-256 后用主机已有的 Docker 凭据写入各自的 TCR 仓库。
-Playground 和 AI 共用一次 Nginx 下载。这个步骤不写标签，也不启动容器。
-`TCR runtime` 以各仓库写入量之和计数。发布时以实际构建的镜像配置逐层匹配，
+Node 和 Nginx 并行同步，每路优先传输大层。Playground 和 AI 优先在 TCR 内
+跨仓库复用 Nginx 层，失败后再上传已校验的文件。这个步骤不写标签，也不启动容器。
+`TCR runtime` 分别记录主机上传、跨仓库复用和已存在的字节数。
+发布时以实际构建的镜像配置逐层匹配，
 未确认或不匹配的层仍由 runner 上传。
 
 加速为可选项。主机使用与 [runner 安装脚本](../../scripts/release/install-demo-regctl.sh)
@@ -249,8 +251,9 @@ Playground 和 AI 共用一次 Nginx 下载。这个步骤不写标签，也不�
 已有缓存和后续普通推送不受影响。
 
 提交信息加 `[refresh-layers]` 可跳过从上一版镜像复用层，复测基础层同步和应用层上传。
-此标记可与 `[rebuild-rust]` 组合，仅作用于本次候选镜像的层选择，
-保留 TCR 中已存在的相同压缩数据、部署前的主机基线核验和回滚目标。
+此标记可与 `[rebuild-rust]` 组合。主机会按摘要重新下载和上传每个不同的
+基础层，即使 TCR 已有该层。相同 Nginx 层仍跨仓库复用。
+保留部署前的主机基线核验和回滚目标。
 它不会更改 Dockerfile 版本，也不会强制选中无变更的应用。
 
 目标链路耗时 3–5 分钟，硬上限约 10 分钟。真实耗时以

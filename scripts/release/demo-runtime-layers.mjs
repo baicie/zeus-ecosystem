@@ -39,32 +39,32 @@ export function missingLayers(units, baselines, resolveLayers = runtimeLayers) {
       requests.set(request, { unit, id, layer })
     }
   }
-  return requests
+  // Prioritize the most expensive direct uploads if the host times out.
+  return new Map([...requests].sort(([, a], [, b]) => b.layer.size - a.layer.size))
 }
 
 export function confirmedLayers(requests, receipts) {
   const staged = {}
   const pending = new Map(requests)
-  let copied = 0
-  let present = 0
+  const totals = { copied: 0, shared: 0, present: 0 }
   for (const line of receipts.trim().split('\n')) {
     const [status, request] = line.split(' ')
-    if (!pending.has(request) || !['copied', 'present'].includes(status)) continue
+    if (!pending.has(request) || !Object.hasOwn(totals, status)) continue
     const { unit, id, layer } = pending.get(request)
     pending.delete(request)
-    if (status === 'copied') copied += layer.size
-    else present += layer.size
+    totals[status] += layer.size
     staged[unit] ??= []
     staged[unit].push([id, layer])
   }
-  console.log('TCR runtime: copied ' + copied + ' bytes, present ' + present + ' bytes, missing ' + pending.size)
+  console.log('TCR runtime: copied ' + totals.copied + ' bytes, shared ' + totals.shared +
+    ' bytes, present ' + totals.present + ' bytes, missing ' + pending.size)
   if (pending.size) console.warn('::warning::Unconfirmed layers will use direct publication')
   return staged
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const baselines = process.env.REFRESH_LAYERS === 'true'
-    ? {} : JSON.parse(readFileSync(process.argv[2], 'utf8')).units
+  const refresh = process.env.REFRESH_LAYERS === 'true'
+  const baselines = refresh ? {} : JSON.parse(readFileSync(process.argv[2], 'utf8')).units
   const requests = missingLayers(JSON.parse(process.env.DEMO_UNITS), baselines)
   if (requests.size) {
     // A timed-out copy may still have completed some layers.
@@ -72,7 +72,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=yes',
       '-o', 'ConnectTimeout=8', '-i', process.env.RUNNER_TEMP + '/demo-key',
       '-o', 'UserKnownHostsFile=' + process.env.RUNNER_TEMP + '/demo-hosts',
-      process.env.ZEUS_DEMO_HOST, 'timeout', '140', 'bash', '-s', '--', ...requests.keys(),
+      process.env.ZEUS_DEMO_HOST, 'timeout', '210', 'bash', '-s', '--',
+      refresh ? 'refresh' : 'auto', ...requests.keys(),
     ], { input: readFileSync('scripts/deployment/demo-runtime-blobs.sh'), encoding: 'utf8' })
     if (result.status !== 0) console.warn('::warning::Runtime transfer ended early')
     const layers = confirmedLayers(requests, result.stdout || '')

@@ -702,7 +702,7 @@ jobs:
     name: Assemble candidate set
     needs: [snapshot, scope, core-candidates, ui-candidates]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.scope.outputs.mode == 'candidate' &&
       needs.scope.outputs.candidateUnits != '[]' &&
       needs.core-candidates.result == 'success'
@@ -768,7 +768,7 @@ jobs:
     name: GitHub Pages
     needs: [snapshot, scope, candidate-set]
     if: >-
-      always() && needs.scope.outputs.pages == 'true' &&
+      !cancelled() && needs.scope.outputs.pages == 'true' &&
       needs.candidate-set.result == 'success'
     uses: ./.github/workflows/demos-pages.yml
     with:
@@ -783,7 +783,7 @@ jobs:
     needs: [snapshot, scope]
     if: needs.scope.outputs.mode == 'candidate' && needs.scope.outputs.any == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 5
     continue-on-error: true
     outputs:
       layers: ${{ steps.stage.outputs.layers }}
@@ -812,7 +812,7 @@ jobs:
           printf '%s\n' "$ZEUS_DEMO_SSH_KEY" > "$RUNNER_TEMP/demo-key"
           printf '%s\n' "$ZEUS_DEMO_KNOWN_HOSTS" > "$RUNNER_TEMP/demo-hosts"
           unset ZEUS_DEMO_SSH_KEY ZEUS_DEMO_KNOWN_HOSTS
-          if ! timeout 180 node scripts/release/demo-runtime-layers.mjs temp/demo-baseline/baselines.json; then
+          if ! timeout 245 node scripts/release/demo-runtime-layers.mjs temp/demo-baseline/baselines.json; then
             echo "::warning::Runtime staging unavailable, falling back to direct publication"
           fi
 
@@ -820,7 +820,7 @@ jobs:
     name: Build candidate / ${{ matrix.unit }}
     needs: [snapshot, scope, candidate-set, runtime-layers]
     if: >-
-      always() && needs.scope.outputs.mode == 'candidate' &&
+      !cancelled() && needs.scope.outputs.mode == 'candidate' &&
       needs.scope.outputs.any == 'true' && needs.candidate-set.result == 'success'
     runs-on: ubuntu-24.04
     # Each unit reuses its own pinned TCR layers. Keep the extended timeout
@@ -946,7 +946,8 @@ jobs:
   recheck:
     name: Recheck sources
     needs: [snapshot, scope, build-published, build-candidate]
-    if: always() && needs.scope.result == 'success' && needs.scope.outputs.any == 'true'
+    if: >-
+      !cancelled() && needs.scope.result == 'success' && needs.scope.outputs.any == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     outputs:

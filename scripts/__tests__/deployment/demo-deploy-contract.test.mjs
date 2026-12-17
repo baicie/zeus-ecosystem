@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
 import {
   imageDigestFromRepoDigests,
   parseRuntimeEnv,
+  standbyFor,
   validateRequest,
 } from '../../deployment/demo-deploy.mjs'
 
@@ -97,4 +99,20 @@ test('a digest-pinned repository digest is recognised', () => {
     digest: DIGEST,
   })
   assert.equal(imageDigestFromRepoDigests(['repo:tag']), undefined)
+})
+
+test('only production AI gets a separate loopback standby matching Caddy', () => {
+  const primary = { unit: 'ai', container: 'workbench', project: 'ai', port: 8083 }
+  for (const unit of ['admin', 'playground']) {
+    assert.equal(standbyFor({ ...primary, unit }), null)
+  }
+  assert.equal(standbyFor({ ...primary, port: 12345 }), null)
+  const standby = standbyFor(primary)
+  assert.notEqual(standby.project, primary.project)
+  assert.notEqual(standby.container, primary.container)
+  assert.notEqual(standby.port, primary.port)
+  const proxy = readFileSync('infra/deployment/production/ai/reverse-proxy.caddy', 'utf8')
+  assert.ok(proxy.includes(`reverse_proxy 127.0.0.1:${primary.port} 127.0.0.1:${standby.port}`))
+  assert.match(proxy, /lb_policy first/)
+  assert.match(proxy, /lb_try_duration [1-9]/)
 })

@@ -18,6 +18,7 @@ import {
   createCandidateSet,
   sha256Hex,
 } from '../deployment/demo-candidate.mjs'
+import { publishDelta } from './demo-image-layers.mjs'
 import { productForUnit, registryRepository, resolveBuildArgs } from './demo-build.mjs'
 
 export const PLAN_SCHEMA = 'zeus.ecosystem.demo-candidate-build-plan/v1'
@@ -445,7 +446,7 @@ function verifyPublishedImage({ plan, digest }) {
   }
 }
 
-export function publishImage({ plan, build }) {
+export function publishImage({ plan, baseline }) {
   const existing = tryDocker(['manifest', 'inspect', plan.tagReference])
   if (existing.ok) {
     const pulled = tryDocker(['pull', '--platform', 'linux/amd64', plan.tagReference])
@@ -474,6 +475,10 @@ export function publishImage({ plan, build }) {
     )
   }
 
+  const digest = baseline && publishDelta(plan, baseline)
+  if (digest) {
+    return { reused: false, ...verifyPublishedImage({ plan, digest }) }
+  }
   docker(['tag', plan.localTag, plan.tagReference])
   docker(['push', plan.tagReference], { stdio: 'inherit' })
   const published = registryDigest(plan.tagReference) ?? repoDigest(plan.tagReference)
@@ -602,8 +607,10 @@ async function main() {
     const buildFile = flag(args, '--build')
     if (!buildFile) throw new Error('publish needs --build')
     const build = readJson(buildFile, 'local build')
-    const published = publishImage({ plan, build })
-    const result = createResult({ plan, build, published })
+    const file = flag(args, '--baselines')
+    const baseline = file && readJson(file, 'host baselines').units[plan.unit]?.baseline
+    const published = publishImage({ plan, baseline })
+    const result = createResult({ plan, build, published, startedAt: build.startedAt })
     const out = flag(args, '--out')
     if (out) writeJson(resolve(out), result)
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)

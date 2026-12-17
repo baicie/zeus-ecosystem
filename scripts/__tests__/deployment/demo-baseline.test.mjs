@@ -190,3 +190,17 @@ test('a different running digest blocks a stale host record even when the public
   assert.equal(result.baseline, null)
   assert.match(result.problems.join(' '), /digest/)
 })
+
+test('only a matching running host can supply layer IDs for a baseline', () => {
+  const current = { running: true, imageDigest: DIGEST, candidateId: CANDIDATE, diffIds: [DIGEST] }
+  const normalize = current => normalizeBaseline({
+    unit: 'admin',
+    publicInfo: publicInfo({ diffIds: [CANDIDATE] }),
+    hostStatus: { units: { admin: { current } } },
+  }).baseline
+  assert.deepEqual(normalize(current).diffIds, [DIGEST])
+  assert.equal(normalize(undefined).diffIds, undefined)
+  assert.equal(normalize({ ...current, running: false }).diffIds, undefined)
+  assert.equal(normalize({ ...current, diffIds: ['invalid'] }).diffIds, undefined)
+  assert.equal(normalize({ ...current, imageDigest: CANDIDATE }), null)
+})

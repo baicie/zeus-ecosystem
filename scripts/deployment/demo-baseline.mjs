@@ -170,6 +170,13 @@ export function normalizeBaseline({ unit, publicInfo, hostState, hostStatus } = 
     baseline = undefined
   }
 
+  // Only the running image can supply the mapping from uncompressed layer
+  // IDs to descriptors in the registry manifest. Public records cannot.
+  if (baseline && running?.running && running.imageDigest === baseline.imageDigest &&
+      Array.isArray(running.diffIds) && running.diffIds.every(validDigest)) {
+    baseline.diffIds = running.diffIds
+  }
+
   return {
     schema: SCHEMA,
     unit,

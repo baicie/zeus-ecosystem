@@ -175,6 +175,7 @@ function inspectContainer(container) {
 
   return {
     imageId: raw.Image,
+    diffIds: imageInfo.RootFS?.Layers ?? [],
     revision: raw.Config?.Labels?.['org.opencontainers.image.revision'] ?? null,
     candidateId: raw.Config?.Labels?.[CANDIDATE_LABEL] || null,
     sourceMode: raw.Config?.Labels?.['io.zeus.demo.source'] || null,
@@ -400,7 +401,7 @@ async function waitForLocalDeploymentInfo(base, expected, timeoutMs = 15000) {
   return { ok: false, ...last, timeoutMs }
 }
 
-function composeUp(config, runtime, reference, publicDirectory) {
+function composeUp(config, reference, publicDirectory) {
   const composeFile = resolve(testOverride('ZEUS_DEMO_TEST_COMPOSE', config.compose))
   if (!existsSync(composeFile)) throw new Error(`${composeFile} is missing`)
   const project = testOverride('ZEUS_DEMO_TEST_PROJECT', config.project)
@@ -410,6 +411,12 @@ function composeUp(config, runtime, reference, publicDirectory) {
     ...process.env,
     [config.imageEnv]: reference,
     [config.deployInfoEnv]: publicDirectory,
+    ...(config.standby && {
+      [config.containerEnv]: config.container,
+      [config.portEnv]: String(config.port),
+      // The BYOK client has no use for the old Host env file.
+      ZEUS_AI_WORKBENCH_ENV_FILE: '/dev/null',
+    }),
   }
 
   log(`compose up ${project}/${service} -> ${reference}`)
@@ -429,6 +436,37 @@ function composeUp(config, runtime, reference, publicDirectory) {
     ],
     { cwd: process.cwd(), env: environment, stdio: 'inherit' },
   )
+}
+
+// Only the production BYOK workbench has a second loopback upstream in
+// Caddy. Never create a second database writer or use a production port in
+// an isolated rollback rehearsal.
+export function standbyFor(config) {
+  if (TEST_MODE || config.unit !== 'ai' || config.port !== UNITS.ai.defaultPort) return null
+  return {
+    ...config,
+    standby: true,
+    project: config.project + '-standby',
+    container: config.container + '-standby',
+    port: 18083,
+  }
+}
+
+async function switchImage(config, reference, directory, expected, status) {
+  const standby = standbyFor(config)
+  if (standby) {
+    try {
+      composeUp(standby, reference, directory)
+      const health = await waitForHealthy(standby, standby.container, expected, [status], 60000)
+      if (!health.ok) throw new Error('standby verification failed: ' + JSON.stringify(health))
+      log('ai: standby ready on ' + standby.port)
+    } catch (error) {
+      if (status !== 'rolled_back') throw error
+      // A broken standby must never prevent restoration of the primary.
+      log('ai: standby unavailable during rollback: ' + error.message)
+    }
+  }
+  composeUp(config, reference, directory)
 }
 
 function captureFailureLog(unit, container) {
@@ -728,13 +766,14 @@ async function main() {
       }
     }
 
+    const expected = { commit: request.commit, candidateId, digest: request.digest }
     if (!alreadyRunning) {
-      composeUp(config, runtime, request.imageReference, publicDirectory)
+      await switchImage(config, request.imageReference, publicDirectory, expected, 'deploying')
     }
     const health = await waitForHealthy(
       config,
       config.container,
-      { commit: request.commit, candidateId, digest: request.digest },
+      expected,
       ['deploying', 'success'],
     )
     if (!health.ok) throw new Error(`health verification failed: ${JSON.stringify(health)}`)
@@ -891,16 +930,17 @@ async function main() {
         failedCommit: request.commit,
         failedCandidateId: candidateId,
       })
-      composeUp(config, runtime, previous.imageReference, publicDirectory)
+      const expected = {
+        commit: previous.commit,
+        candidateId: previous.candidateId ?? null,
+        digest: previous.imageDigest,
+      }
+      await switchImage(config, previous.imageReference, publicDirectory, expected, 'rolled_back')
 
       rollbackHealth = await waitForHealthy(
         config,
         config.container,
-        {
-          commit: previous.commit,
-          candidateId: previous.candidateId ?? null,
-          digest: previous.imageDigest,
-        },
+        expected,
         ['rolled_back'],
       )
       if (!rollbackHealth.ok) {

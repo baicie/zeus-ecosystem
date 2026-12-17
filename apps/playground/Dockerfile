@@ -86,6 +86,15 @@ RUN pnpm --filter @zeus-ecosystem/playground exec vite build
 RUN test -n "$(ls apps/playground/dist/assets/*.wasm 2>/dev/null)" \
     || (echo "no .wasm asset in dist: the published compiler package did not resolve" >&2 && exit 1)
 
+# The compiler and vendor chunks have content-hashed names. Isolate their
+# bytes and normalise build timestamps so changing build-info or editor code
+# does not force the next runner to upload these large files again.
+RUN mkdir -p /stable/assets \
+    && find apps/playground/dist/assets -maxdepth 1 -type f \
+       \( -name '*.wasm' -o -name 'babel-*.js' -o -name 'vendor-*.js' \) \
+       -exec mv -t /stable/assets {} + \
+    && touch -d @0 /stable /stable/assets /stable/assets/*
+
 FROM nginx:1.29-alpine AS runtime
 
 ARG ZEUS_APP_COMMIT
@@ -103,6 +112,7 @@ LABEL org.opencontainers.image.revision=$ZEUS_APP_COMMIT \
 # deployment property (a self-hosted install frames its own sandbox), so it
 # cannot be baked in. `apps/ai-workbench` uses the same mechanism.
 COPY apps/playground/deploy/nginx.conf /etc/nginx/templates/default.conf.template
+COPY --from=build /stable /usr/share/nginx/html
 COPY --from=build /app/apps/playground/dist /usr/share/nginx/html
 
 # Defaults keep an unconfigured image behaving exactly as the public

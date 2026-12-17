@@ -132,18 +132,10 @@ async function scenario(
      * component that throws inside a handler leaves the page looking correct
      * and the user stuck.
      *
-     * Two are expected and filtered by what they are, not by a blanket mute:
-     *
-     *  - `401` on `/api/auth/session` is the app asking "is anyone signed in?"
-     *    before the login card renders. It is the first request of every
-     *    anonymous visit, and treating it as a defect would fail the product
-     *    for working as designed.
-     *  - The favicon is not served in the test build.
+     * An anonymous session probe returns 401 before the login form renders.
      */
     const failed = consoleErrors.filter(
-      text =>
-        !/favicon/i.test(text) &&
-        !(text.includes('401') && /auth\/session|Unauthorized/i.test(text)),
+      text => !(text.includes('401') && /auth\/session|Unauthorized/i.test(text)),
     )
 
     await page.screenshot({ path: shot, fullPage: true })
@@ -182,6 +174,13 @@ const SCENARIOS: ReadonlyArray<{
     name: 'an unauthenticated visit shows the sign-in form, not the shell',
     async run(page) {
       await page.goto('/')
+
+      const icon = await page.locator('link[rel="icon"]').getAttribute('href')
+      if (!icon) throw new Error('missing Admin favicon')
+      const response = await page.request.get(new URL(icon, page.url()).href)
+      if (!response.ok() || response.headers()['content-type'] !== 'image/x-icon') {
+        throw new Error(`invalid Admin favicon response (${response.status()})`)
+      }
 
       const email = page.getByLabel(/email/i)
 

@@ -30,7 +30,7 @@ git push main
   -> Demo deploy / Verify
   -> Demo deploy / Build <unit>
        linux/amd64 Docker build
-       -> TCR push (tag = commit SHA)
+       -> 并行发布到 TCR（候选按 candidateId 标记，published 按 commit 标记）
        -> digest 回读与 revision/build-info 校验
   -> Demo deploy / Deploy
        SSH 上传带 Commit SHA 的运行时包（compose + 部署脚本）
@@ -178,6 +178,19 @@ commit，`data-deployment-id` 携带部署 run id。Admin 与 AI 使用同一
 
 当前三个 Demo 应用的普通代码部署不包含不可逆数据库迁移。
 
+### AI 主备切换
+
+生产 AI Workbench 是静态应用。Caddy 的 AI 站点采用
+[主备代理配置](../../infra/deployment/production/ai/reverse-proxy.caddy)，优先访问
+`127.0.0.1:8083`。首次配置主机时只替换 AI 站点的 `reverse_proxy` 块，
+保留证书和其他站点，校验通过后热加载。常规部署不会改写 Caddy。
+
+部署脚本使用独立 Compose 项目 `zeus-ai-workbench-standby`，在
+`127.0.0.1:18083` 启动同一摘要的备用实例。健康检查、首页、版本和部署记录
+通过后才更新主实例。主容器重建期间由备用实例接流量，成功后保留同版本热备。
+回滚时同样先更新备用实例，备用实例故障时仍会尝试恢复主实例。
+Admin 的 SQLite、旧 AI Host 和隔离演练均不使用双实例。
+
 ## 7. 并发与版本倒退
 
 - 工作流并发组固定为 `demo-deploy-refs/heads/main`，`cancel-in-progress: false`。
@@ -207,6 +220,15 @@ ZEUS_BYOK_CONNECT_SRC=https://gw.moonbyte.top:8443
 白名单并重新部署 AI 单元。
 
 ## 10. 性能目标
+
+候选镜像在各自的 runner 并行构建。部署主机提供当前镜像各层的未压缩摘要，
+工作流把它们与同一仓库、同一镜像摘要的 TCR 清单逐层对应。
+[增量发布脚本](../../scripts/release/demo-image-layers.mjs) 通过固定版本和校验和的
+`regctl` 复用相同层，校验并上传变动层和配置，回读清单摘要。
+随后仍按摘要执行 `docker pull`，检查候选标签和容器内的 `build-info.json`。
+缺少主机层信息或旧镜像为多平台索引时走完整推送。首次构建和更新基础镜像时
+可能需要传输大文件。可在发布步骤的 `TCR layers` 日志中查看复用和上传字节数。
+
 
 目标链路耗时 3–5 分钟，硬上限约 10 分钟。真实耗时以
 `demo-deploy` 工作流 run 与部署结果 JSON 的 `durationSeconds` 为准；未达到时

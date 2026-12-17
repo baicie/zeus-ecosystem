@@ -737,6 +737,7 @@ function staticContentType(extension: string): string {
   if (extension === '.js') return 'text/javascript; charset=utf-8'
   if (extension === '.css') return 'text/css; charset=utf-8'
   if (extension === '.json') return 'application/json; charset=utf-8'
+  if (extension === '.ico') return 'image/x-icon'
   if (extension === '.svg') return 'image/svg+xml'
   if (extension === '.png') return 'image/png'
   if (extension === '.woff2') return 'font/woff2'

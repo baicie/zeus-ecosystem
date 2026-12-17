@@ -505,7 +505,8 @@ async function checkBootstrapHash(): Promise<void> {
     path.join(root, 'deploy/nginx.conf'),
     'utf8',
   )
-  const declared = /sha256-([A-Za-z0-9+/=]+)/.exec(nginx)?.[1]
+  const policy = /^\s*add_header Content-Security-Policy "([^"]+)"/m.exec(nginx)?.[1] ?? ''
+  const scriptSources = /(?:^|;)\s*script-src\s+([^;]+)/.exec(policy)?.[1].split(/\s+/) ?? []
   for (const file of ['index.html', 'webc.html']) {
     const html = await fs.readFile(
       path.join(root, 'dist', file),
@@ -526,8 +527,8 @@ async function checkBootstrapHash(): Promise<void> {
     const actual = createHash('sha256').update(body, 'utf8').digest('base64')
     check(
       `${file} bootstrap hash matches nginx.conf`,
-      actual === declared,
-      `declared sha256-${declared ?? 'none'}, actual sha256-${actual}`,
+      scriptSources.includes(`'sha256-${actual}'`),
+      `script-src must contain the quoted hash 'sha256-${actual}'`,
     )
   }
 }

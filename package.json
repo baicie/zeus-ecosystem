@@ -12,7 +12,7 @@
     "check:privacy": "node scripts/privacy/check.mjs staged",
     "test:privacy": "node --test scripts/privacy/verify-hooks.mjs",
     "install:privacy": "node scripts/privacy/check.mjs install && simple-git-hooks",
-    "postinstall": "pnpm install:privacy",
+    "postinstall": "node -e \"if (require('node:fs').existsSync('.git')) require('node:child_process').execSync('pnpm install:privacy', { stdio: 'inherit' })\"",
     "check": "node scripts/validate-repository.mjs && node --test 'scripts/__tests__/**/*.test.mjs'",
     "check:policy": "node scripts/validate-repository.mjs",
     "check:registry": "node scripts/check-published-core.mjs",

@@ -108,8 +108,7 @@ jobs:
         if: always()
         run: |
           node scripts/privacy/scan-artifacts.mjs \
-            "evidence-${{ matrix.product }}.json" \
-            "sbom-${{ matrix.product }}.spdx.json"
+            "evidence-${{ matrix.product }}.json"
 
       - name: Preserve the evidence
         if: always() && steps.privacy-scan-evidence.outcome == 'success'

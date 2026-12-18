@@ -97,10 +97,22 @@ jobs:
       - name: Install and verify every fixture
         run: node scripts/run-published-fixtures.mjs --manager "${{ matrix.manager }}" --out "fixtures-${{ matrix.node }}-${{ matrix.manager }}.json"
 
+      - name: Scan fixture evidence before upload
+        id: privacy-scan-fixtures
+        if: always()
+        run: |
+          shopt -s nullglob
+          files=(
+            "fixtures-${{ matrix.node }}-${{ matrix.manager }}.json"
+            fixtures/published-consumer/*/pnpm-lock.yaml
+            fixtures/published-consumer/*/package-lock.json
+          )
+          node scripts/privacy/scan-artifacts.mjs "${files[@]}"
+
       # Evidence is kept whether the run passed or failed, so a red job can be
       # diagnosed without a re-run.
       - name: Preserve fixture evidence
-        if: always()
+        if: always() && steps.privacy-scan-fixtures.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fixtures-${{ matrix.node }}-${{ matrix.manager }}
@@ -164,15 +176,36 @@ jobs:
       - name: Run the browser matrix
         run: pnpm exec playwright test
 
-      - name: Preserve browser evidence
+      - name: Sanitize browser report before scan
+        id: sanitize-browser-report
         if: always()
+        run: |
+          node scripts/privacy/sanitize-playwright-report.mjs \
+            reports/published-consumer.json \
+            reports/published-consumer.sanitized.json \
+            --metadata reports/published-consumer.sanitized.meta.json
+
+      - name: Scan sanitized browser evidence before upload
+        id: privacy-scan-browsers
+        if: always()
+        run: |
+          set -euo pipefail
+          report_sha=$(node -p "require('./reports/published-consumer.sanitized.meta.json').sanitizedSha256")
+          meta_sha=$(node -e "const c=require('node:crypto'),f=require('node:fs');console.log(c.createHash('sha256').update(f.readFileSync(process.argv[1])).digest('hex'))" reports/published-consumer.sanitized.meta.json)
+          node scripts/privacy/scan-artifacts.mjs \
+            --expected-sha256 "reports/published-consumer.sanitized.json=$report_sha" \
+            --expected-sha256 "reports/published-consumer.sanitized.meta.json=$meta_sha" \
+            reports/published-consumer.sanitized.json \
+            reports/published-consumer.sanitized.meta.json
+
+      - name: Preserve browser evidence
+        if: always() && steps.privacy-scan-browsers.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: published-consumer-browsers
           path: |
-            reports/published-consumer.json
-            reports/published-consumer-html
-            reports/published-consumer-artifacts
+            reports/published-consumer.sanitized.json
+            reports/published-consumer.sanitized.meta.json
           if-no-files-found: warn
 
       # A missing report is a failure, not a skip: it means the run did not
@@ -185,3 +218,50 @@ jobs:
             exit 1
           fi
           node scripts/summarize-published-matrix.mjs reports/published-consumer.json
+
+  # Structure-only contract check: reads committed files and nothing else, so
+  # it runs on every PR and push without any credential.
+  pair-contract-offline:
+    name: Published pair contract (offline)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Check the recorded pair against the committed manifests and matrix
+        run: node scripts/checks/check-published-pair-contract.mjs --offline
+
+      - name: Test the pair contract checker
+        run: node --test scripts/__tests__/published-pair-contract.test.mjs
+
+  # Read-only online identity check. Trusted contexts only: a push to main or a
+  # manual dispatch. It never runs on pull requests, and it references no
+  # credential or token; permissions are contents: read.
+  pair-contract-online:
+    name: Published pair contract (online tags)
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - name: Verify the recorded tags against GitHub
+        run: node scripts/checks/check-published-pair-contract.mjs

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 import {
+  checkLockfiles,
   checkManifest,
   checkTsconfig,
   checkViteConfig,
@@ -122,5 +123,172 @@ test('all committed fixtures pass', () => {
     )
 
     assert.deepEqual(checkManifest(fixture.name, manifest), [], fixture.name)
+
+    const locks = {}
+
+    for (const [key, file] of [
+      ['pnpmLock', 'pnpm-lock.yaml'],
+      ['npmLock', 'package-lock.json'],
+    ]) {
+      const path = join(fixture.directory, file)
+
+      if (existsSync(path)) locks[key] = readFileSync(path, 'utf8')
+    }
+
+    assert.deepEqual(checkLockfiles(fixture.name, manifest, locks), [], fixture.name)
   }
+})
+
+const MANIFEST = {
+  dependencies: {
+    '@zeus-js/zeus': '0.2.0-rc.8',
+    '@zeus-web/button': '0.2.0-rc.8',
+  },
+  devDependencies: {
+    '@zeus-js/vite-plugin': '0.0.6',
+  },
+}
+
+function pnpmLock(entries) {
+  return [
+    "lockfileVersion: '9.0'",
+    '',
+    'importers:',
+    '',
+    '  .:',
+    '    dependencies:',
+    ...entries.dependencies,
+    '    devDependencies:',
+    ...entries.devDependencies,
+    '',
+    'packages:',
+    '',
+  ].join('\n')
+}
+
+const PNPM_ENTRIES = {
+  dependencies: [
+    "      '@zeus-js/zeus':",
+    '        specifier: 0.2.0-rc.8',
+    '        version: 0.2.0-rc.8',
+    "      '@zeus-web/button':",
+    '        specifier: 0.2.0-rc.8',
+    '        version: 0.2.0-rc.8(@zeus-js/zeus@0.2.0-rc.8)(vite@8.3.8)',
+  ],
+  devDependencies: [
+    "      '@zeus-js/vite-plugin':",
+    '        specifier: 0.0.6',
+    '        version: 0.0.6(vite@8.3.8)',
+  ],
+}
+
+function npmLock(versions = {}) {
+  const packages = {
+    '': {
+      dependencies: {
+        '@zeus-js/zeus': '0.2.0-rc.8',
+        '@zeus-web/button': '0.2.0-rc.8',
+      },
+      devDependencies: { '@zeus-js/vite-plugin': '0.0.6' },
+    },
+  }
+
+  for (const [name, version] of Object.entries({
+    '@zeus-js/zeus': '0.2.0-rc.8',
+    '@zeus-web/button': '0.2.0-rc.8',
+    '@zeus-js/vite-plugin': '0.0.6',
+    ...versions,
+  })) {
+    packages[`node_modules/${name}`] = { version }
+  }
+
+  return JSON.stringify({ lockfileVersion: 3, packages })
+}
+
+test('accepts pnpm and npm lockfiles that resolve every pin exactly', () => {
+  assert.deepEqual(
+    checkLockfiles('f', MANIFEST, {
+      pnpmLock: pnpmLock(PNPM_ENTRIES),
+      npmLock: npmLock(),
+    }),
+    [],
+  )
+})
+
+test('rejects a pnpm lockfile whose resolved version drifted from the manifest', () => {
+  const stale = pnpmLock({
+    dependencies: PNPM_ENTRIES.dependencies.map(line =>
+      line === '        version: 0.2.0-rc.8' ? '        version: 0.2.0-rc.7' : line,
+    ),
+    devDependencies: PNPM_ENTRIES.devDependencies,
+  })
+  const errors = checkLockfiles('f', MANIFEST, { pnpmLock: stale })
+
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], /pnpm-lock\.yaml resolves @zeus-js\/zeus to 0\.2\.0-rc\.7/)
+  assert.match(errors[0], /manifest pins 0\.2\.0-rc\.8/)
+})
+
+test('rejects a pnpm lockfile that does not resolve a pinned dependency', () => {
+  const errors = checkLockfiles('f', MANIFEST, {
+    pnpmLock: pnpmLock({
+      dependencies: [],
+      devDependencies: PNPM_ENTRIES.devDependencies,
+    }),
+  })
+
+  assert.equal(errors.length, 2)
+  assert.match(errors.join('\n'), /does not resolve @zeus-js\/zeus/)
+  assert.match(errors.join('\n'), /does not resolve @zeus-web\/button/)
+})
+
+test('rejects an npm package-lock entry whose version drifted from the manifest', () => {
+  const errors = checkLockfiles('f', MANIFEST, {
+    npmLock: npmLock({ '@zeus-js/zeus': '0.2.0-rc.7' }),
+  })
+
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], /package-lock\.json resolves @zeus-js\/zeus to 0\.2\.0-rc\.7/)
+  assert.match(errors[0], /manifest pins 0\.2\.0-rc\.8/)
+})
+
+test('rejects an npm lockfile whose dependency entry is missing', () => {
+  const lock = JSON.parse(npmLock())
+  delete lock.packages['node_modules/@zeus-web/button']
+
+  const errors = checkLockfiles('f', MANIFEST, { npmLock: JSON.stringify(lock) })
+
+  assert.equal(errors.length, 1)
+  assert.match(errors[0], /package-lock\.json does not resolve @zeus-web\/button/)
+})
+
+test('accepts the npm v1 dependencies structure', () => {
+  const lock = {
+    lockfileVersion: 1,
+    dependencies: {
+      '@zeus-js/zeus': { version: '0.2.0-rc.8' },
+      '@zeus-web/button': { version: '0.2.0-rc.8' },
+      '@zeus-js/vite-plugin': { version: '0.0.6' },
+    },
+  }
+
+  assert.deepEqual(
+    checkLockfiles('f', MANIFEST, { npmLock: JSON.stringify(lock) }),
+    [],
+  )
+})
+
+test('requires at least one committed lockfile but not an npm one specifically', () => {
+  assert.match(
+    checkLockfiles('f', MANIFEST, {}).join('\n'),
+    /no committed lockfile/,
+  )
+  assert.deepEqual(
+    checkLockfiles('f', MANIFEST, { pnpmLock: pnpmLock(PNPM_ENTRIES) }),
+    [],
+  )
+  assert.deepEqual(
+    checkLockfiles('f', MANIFEST, { npmLock: npmLock() }),
+    [],
+  )
 })

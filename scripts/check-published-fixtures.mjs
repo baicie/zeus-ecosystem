@@ -8,11 +8,20 @@
  * 1. a `workspace:` or `file:` specifier, or a `link:` dependency;
  * 2. a `paths` / alias entry pointing at another checkout;
  * 3. a range instead of an exact version (so the fixture drifts under you);
- * 4. a version nobody published, which installs nothing and fails later.
+ * 4. a committed lockfile that still resolves a package at another version
+ *    (the manifest was bumped without regenerating the lockfile) or that
+ *    records no resolution for a pinned dependency.
  *
  * This checks all four and exits non-zero on any of them. It does not install
- * anything and does not need the network — the version-existence check reads
- * the lockfile the install already produced.
+ * anything and does not need the network. Registry availability itself is
+ * proven by the install run, not here; this compares the committed lockfile's
+ * recorded resolution against the manifest's exact pin.
+ *
+ * Lockfile semantics: every fixture must commit at least one lockfile
+ * (`pnpm-lock.yaml` today). `package-lock.json` is generated per npm CI run
+ * and is not committed, so its absence is normal. Every lockfile that is
+ * present — pnpm's or npm's — must resolve every Zeus dependency to exactly
+ * the version the manifest pins.
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -22,14 +31,6 @@ const FIXTURES_ROOT = 'fixtures/published-consumer'
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/
 const ZEUS_SCOPES = ['@zeus-js/', '@zeus-web/']
 
-/**
- * Packages on their own version line, each pinned explicitly.
- *
- * `@zeus-js/vite-plugin` releases 0.0.x while Core is 0.2.0-rc.x; asking for it
- * at the Core version fails with ERR_PNPM_NO_MATCHING_VERSION. Keeping the list
- * here, rather than inferring it, means adding another independent package is
- * a deliberate act.
- */
 /**
  * Packages on their own version line, read from the contract.
  *
@@ -83,6 +84,191 @@ export function zeusSpecifiers(manifest) {
   }
 
   return found
+}
+
+/** Strips pnpm's peer-dependency suffix: `0.2.0-rc.8(foo@1)` -> `0.2.0-rc.8`. */
+function resolvedVersion(version) {
+  return String(version ?? '').split('(')[0]
+}
+
+function unquote(value) {
+  const text = value.trim()
+  return /^'.*'$/.test(text) || /^".*"$/.test(text) ? text.slice(1, -1) : text
+}
+
+/**
+ * Reads the `importers` block of a pnpm lockfile.
+ *
+ * Only the root importer's dependency fields are needed, so this reads the
+ * fixed indentation pnpm emits instead of pulling in a YAML parser.
+ */
+export function parsePnpmImporters(source) {
+  const importers = {}
+  let inImporters = false
+  let importer = null
+  let field = null
+  let packageName = null
+
+  for (const line of source.split(/\r?\n/)) {
+    if (line.startsWith('#')) continue
+
+    if (/^\S/.test(line)) {
+      inImporters = line.trim() === 'importers:'
+      importer = field = packageName = null
+      continue
+    }
+
+    if (!inImporters) continue
+
+    const indent = line.length - line.trimStart().length
+    const trimmed = line.trim()
+
+    if (!trimmed) continue
+
+    if (indent === 2 && trimmed.endsWith(':')) {
+      importer = unquote(trimmed.slice(0, -1))
+      importers[importer] ??= {}
+      field = packageName = null
+      continue
+    }
+
+    if (!importer) continue
+
+    if (indent === 4 && trimmed.endsWith(':')) {
+      field = unquote(trimmed.slice(0, -1))
+      importers[importer][field] ??= {}
+      packageName = null
+      continue
+    }
+
+    if (!field) continue
+
+    if (indent === 6 && trimmed.endsWith(':')) {
+      packageName = unquote(trimmed.slice(0, -1))
+      importers[importer][field][packageName] ??= {}
+      continue
+    }
+
+    if (packageName && indent === 8) {
+      const match = trimmed.match(/^([A-Za-z]+):\s*(.*)$/)
+      if (match) {
+        importers[importer][field][packageName][match[1]] = unquote(match[2])
+      }
+    }
+  }
+
+  return importers
+}
+
+/** Every pnpm-resolved Zeus dependency must equal the manifest's exact pin. */
+export function checkPnpmLockfile(fixtureName, source, manifest) {
+  const importers = parsePnpmImporters(source)
+  const rootImporter = importers['.']
+
+  if (!rootImporter) {
+    return [`${fixtureName}: pnpm-lock.yaml does not contain the root importer`]
+  }
+
+  const errors = []
+
+  for (const { field, name, version } of zeusSpecifiers(manifest)) {
+    const entry = rootImporter[field]?.[name]
+
+    if (!entry) {
+      errors.push(
+        `${fixtureName}: pnpm-lock.yaml does not resolve ${name} (${field}); manifest pins ${version}`,
+      )
+      continue
+    }
+
+    const resolved = resolvedVersion(entry.version)
+    const specifierMatches = entry.specifier === undefined || entry.specifier === version
+
+    if (resolved !== version || !specifierMatches) {
+      errors.push(
+        `${fixtureName}: pnpm-lock.yaml resolves ${name} to ${entry.version ?? '(nothing)'} (specifier ${entry.specifier ?? '(none)'}), manifest pins ${version}`,
+      )
+    }
+  }
+
+  return errors
+}
+
+/** Every npm-resolved Zeus dependency must equal the manifest's exact pin. */
+export function checkNpmLockfile(fixtureName, source, manifest) {
+  let lock
+
+  try {
+    lock = JSON.parse(source)
+  } catch {
+    return [`${fixtureName}: package-lock.json is not valid JSON`]
+  }
+
+  const errors = []
+  const packages = lock.packages ?? {}
+  const legacy = lock.dependencies ?? {}
+
+  for (const { field, name, version } of zeusSpecifiers(manifest)) {
+    const entry = packages[`node_modules/${name}`] ?? legacy[name]
+
+    if (!entry) {
+      errors.push(
+        `${fixtureName}: package-lock.json does not resolve ${name} (${field}); manifest pins ${version}`,
+      )
+      continue
+    }
+
+    if (entry.version !== version) {
+      errors.push(
+        `${fixtureName}: package-lock.json resolves ${name} to ${entry.version ?? '(nothing)'}, manifest pins ${version}`,
+      )
+    }
+  }
+
+  return errors
+}
+
+/**
+ * Checks the committed lockfiles a fixture carries.
+ *
+ * `undefined` means the file is absent, not empty. A fixture must commit at
+ * least one lockfile; an absent `package-lock.json` is expected because npm
+ * runs regenerate it and upload it as evidence. Every present lockfile is
+ * checked — one cannot excuse a wrong resolution in the other.
+ */
+export function checkLockfiles(fixtureName, manifest, { pnpmLock, npmLock } = {}) {
+  if (pnpmLock === undefined && npmLock === undefined) {
+    return [
+      `${fixtureName}: no committed lockfile (pnpm-lock.yaml or package-lock.json); the exact pins cannot be verified`,
+    ]
+  }
+
+  const errors = []
+
+  if (pnpmLock !== undefined) {
+    errors.push(...checkPnpmLockfile(fixtureName, pnpmLock, manifest))
+  }
+
+  if (npmLock !== undefined) {
+    errors.push(...checkNpmLockfile(fixtureName, npmLock, manifest))
+  }
+
+  return errors
+}
+
+function readCommittedLockfiles(directory) {
+  const locks = {}
+
+  for (const [key, file] of [
+    ['pnpmLock', 'pnpm-lock.yaml'],
+    ['npmLock', 'package-lock.json'],
+  ]) {
+    const path = join(directory, file)
+
+    if (existsSync(path)) locks[key] = readFileSync(path, 'utf8')
+  }
+
+  return locks
 }
 
 /**
@@ -175,9 +361,10 @@ export function checkFixtures(root = process.cwd()) {
       continue
     }
 
-    errors.push(
-      ...checkManifest(fixture.name, JSON.parse(readFileSync(manifestPath, 'utf8'))),
-    )
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+
+    errors.push(...checkManifest(fixture.name, manifest))
+    errors.push(...checkLockfiles(fixture.name, manifest, readCommittedLockfiles(fixture.directory)))
 
     const tsconfigPath = join(fixture.directory, 'tsconfig.json')
 
@@ -210,6 +397,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
 
   console.log(
-    `published fixtures PASS: ${listFixtures(process.cwd()).length} fixtures use exact published versions only`,
+    `published fixtures PASS: ${listFixtures(process.cwd()).length} fixtures pin exact published versions and their committed lockfiles resolve them`,
   )
 }

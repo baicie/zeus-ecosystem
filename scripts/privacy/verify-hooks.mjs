@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -43,7 +43,7 @@ function repo(t) {
   git('config', 'user.email', '123+fixture@users.noreply.github.com')
   write('.git/terms', privateWord)
   git('config', 'privacy.termsFile', join(cwd, '.git', 'terms'))
-  return { git, write, add, commit, check }
+  return { git, write, add, commit, check, cwd, env }
 }
 
 test('只检查暂存内容，忽略工作区副本，放行公开示例和清理操作', t => {
@@ -127,4 +127,35 @@ test('新分支、多个引用、注解标签与中间提交不能绕过推送�
   git('config', '--unset', 'privacy.gitleaks')
   git('config', 'privacy.termsFile', '.git/missing')
   check(['staged'], /失败/)
+})
+
+test('安装时复制 rules.mjs，安装后的钩子可直接执行', t => {
+  const { cwd, env, add } = repo(t)
+  const install = spawnSync(process.execPath, [script, 'install'], {
+    cwd,
+    env,
+    encoding: 'utf8',
+  })
+  assert.equal(install.status, 0, install.stderr)
+  assert.ok(existsSync(join(cwd, '.git', 'zeus-privacy.mjs')))
+  assert.ok(existsSync(join(cwd, '.git', 'rules.mjs')))
+
+  add('safe')
+  const clean = spawnSync(
+    process.execPath,
+    [join(cwd, '.git', 'zeus-privacy.mjs'), 'staged'],
+    { cwd, env, encoding: 'utf8' },
+  )
+  assert.equal(clean.status, 0, clean.stderr)
+  assert.equal(clean.stdout, '')
+
+  add(privateWord)
+  const blocked = spawnSync(
+    process.execPath,
+    [join(cwd, '.git', 'zeus-privacy.mjs'), 'staged'],
+    { cwd, env, encoding: 'utf8' },
+  )
+  assert.equal(blocked.status, 1)
+  assert.match(blocked.stderr, /标识/)
+  assert.ok(!blocked.stderr.includes(privateWord))
 })

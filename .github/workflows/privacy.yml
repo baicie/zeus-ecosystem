@@ -23,6 +23,7 @@ jobs:
           node-version: '24'
           package-manager-cache: false
       - run: node --test scripts/privacy/verify-hooks.mjs
+      - run: node --test scripts/privacy/verify-artifacts.mjs
       - name: Check introduced commits and ref names
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}

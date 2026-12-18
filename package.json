@@ -10,6 +10,7 @@
   },
   "scripts": {
     "check:privacy": "node scripts/privacy/check.mjs staged",
+    "check:privacy:artifacts": "node scripts/privacy/scan-artifacts.mjs",
     "test:privacy": "node --test scripts/privacy/verify-hooks.mjs",
     "install:privacy": "node scripts/privacy/check.mjs install && simple-git-hooks",
     "postinstall": "node -e \"if (require('node:fs').existsSync('.git')) require('node:child_process').execSync('pnpm install:privacy', { stdio: 'inherit' })\"",
@@ -19,6 +20,7 @@
     "check:core-consumer": "node scripts/core-consumer-smoke.mjs",
     "check:pair": "node scripts/verify-published-pair.mjs",
     "check:matrix": "node scripts/published-consumer-matrix.mjs",
+    "check:pair-contract": "node scripts/checks/check-published-pair-contract.mjs --offline",
     "check:published-fixtures": "node scripts/check-published-fixtures.mjs",
     "test:e2e:published": "playwright test",
     "check:admin-browser": "pnpm --filter @zeus-ecosystem/admin run check:browser",

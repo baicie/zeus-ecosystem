@@ -163,8 +163,12 @@ jobs:
             --ai-host "${{ vars.ZEUS_AI_HOST_IMAGE }}" \
             --ai-workbench "${{ vars.ZEUS_AI_WORKBENCH_IMAGE }}" \
             --out temp/deploy/preflight
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Scan deployment preflight before upload
+        id: privacy-scan-preflight
         if: always()
+        run: node scripts/privacy/scan-artifacts.mjs temp/deploy/preflight
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.privacy-scan-preflight.outcome == 'success'
         with:
           name: deployment-preflight-${{ inputs.environment_name }}
           path: temp/deploy/preflight
@@ -195,8 +199,15 @@ jobs:
           VITE_ZEUS_SANDBOX_ORIGIN: http://127.0.0.1:8081
           VITE_ZEUS_PLAYGROUND_HOST_ORIGINS: http://127.0.0.1:8080
         run: pnpm deploy:local --out temp/deploy/local --browsers chromium
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - name: Scan deployment rehearsal before upload
+        id: privacy-scan-rehearsal
         if: always()
+        run: |
+          node scripts/privacy/scan-artifacts.mjs \
+            temp/deploy/local \
+            temp/deploy/local/simulate/deployment-transaction.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.privacy-scan-rehearsal.outcome == 'success'
         with:
           name: deployment-rehearsal
           path: |

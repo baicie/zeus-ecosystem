@@ -52,6 +52,13 @@ test('does not assume every @zeus-js package shares the Core version', () => {
     !CORE_DEPENDENCIES.includes('@zeus-js/vite-plugin'),
     'vite-plugin must not be installed at the Core version',
   )
+  // Compiler WASM is the other browser-side package on its own `0.1.1-beta.x`
+  // line; the contract records it separately so it cannot be pulled to Core.
+  assert.equal(INDEPENDENT_VERSIONS['@zeus-js/compiler-wasm'], '0.1.1-beta.20')
+  assert.ok(
+    !CORE_DEPENDENCIES.includes('@zeus-js/compiler-wasm'),
+    'compiler-wasm must not be installed at the Core version',
+  )
 })
 
 test('covers the surfaces the matrix is meant to prove', () => {
@@ -97,7 +104,13 @@ test('reports a contract that lists a package the constant does not', async () =
     mkdirSync(join(root, 'infra/contracts'), { recursive: true })
     writeFileSync(
       join(root, 'infra/contracts/published-pair.json'),
-      JSON.stringify({ independent: { '@zeus-js/vite-plugin': '0.0.6', '@zeus-js/extra': '9.9.9' } }),
+      JSON.stringify({
+        independent: {
+          '@zeus-js/vite-plugin': '0.0.6',
+          '@zeus-js/compiler-wasm': '0.1.1-beta.20',
+          '@zeus-js/extra': '9.9.9',
+        },
+      }),
     )
 
     const drift = checkIndependentVersions(root)

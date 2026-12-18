@@ -56,6 +56,7 @@ export const CORE_DEPENDENCIES = [
 export const INDEPENDENT_VERSIONS = {
   '@zeus-js/vite-plugin': '0.0.6',
   '@zeus-js/devtools-consumer': '0.1.1-beta.15',
+  '@zeus-js/compiler-wasm': '0.1.1-beta.20',
 }
 
 /**

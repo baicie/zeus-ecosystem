@@ -23,7 +23,7 @@
   },
   "compatibility": {
     "status": "candidate",
-    "verifiedAt": "2026-12-18T06:41:44Z",
+    "verifiedAt": "2026-12-18T06:57:59Z",
     "evidence": {
       "publishedPair": {
         "registry": "https://registry.npmjs.org",
@@ -45,21 +45,72 @@
         "manager": "npm",
         "node": "v24.16.0",
         "note": "pnpm check:matrix --core 0.2.0-rc.15 --ui 0.2.0-rc.15 --manager npm passes on Node 24.16.0. This is one manager on one Node version, not the full 20-install-combination matrix."
+      },
+      "ci": {
+        "commit": "8911478b98090c587816915a9343f85dd30057f0",
+        "publishedConsumer": {
+          "run": "50243670926",
+          "workflow": ".github/workflows/published-consumer.yml",
+          "result": "success",
+          "fixtures": [
+            "Node 22 + npm",
+            "Node 22 + pnpm",
+            "Node 24 + npm",
+            "Node 24 + pnpm"
+          ],
+          "browsers": [
+            "chromium",
+            "firefox",
+            "webkit"
+          ],
+          "consumerFixtures": [
+            "native",
+            "web-components",
+            "react",
+            "vue",
+            "ai"
+          ],
+          "offlineContract": "pass",
+          "onlineTags": "pass"
+        },
+        "aiApps": {
+          "run": "50243671001",
+          "workflow": ".github/workflows/ai-apps.yml",
+          "result": "success",
+          "jobs": [
+            "AI Apps / Node 22",
+            "AI Apps / Node 24",
+            "Admin / Browser gates",
+            "AI Workbench / Browser gates"
+          ]
+        },
+        "appImages": {
+          "run": "50243671005",
+          "workflow": ".github/workflows/app-images.yml",
+          "result": "success",
+          "products": [
+            "admin",
+            "playground",
+            "ai-host",
+            "ai-workbench"
+          ],
+          "scope": "image build, evidence and upload gates; container FUNCTIONAL_PASS not run"
+        }
       }
     },
     "notYetVerified": [
-      "the 20 install combinations (5 fixtures x npm/pnpm x Node 22/24)",
-      "the 15 browser combinations (5 fixtures x Chromium/Firefox/WebKit)",
-      "the four application containers (admin, ai-workbench, ai-host, playground) and their functional acceptance",
-      "cross-version upgrade and rollback",
-      "human acceptance"
+      "container functional acceptance for the four products (images build, but FUNCTIONAL_PASS is not run)",
+      "cross-version upgrade and rollback across the three deployment units",
+      "human accessibility and first-use acceptance",
+      "LIVE provider calls for AI Workbench"
     ],
     "previous": {
       "status": "validated",
       "verifiedAt": "2026-11-24",
       "note": "The 0.2.0-rc.5 / 0.1.0-beta.35 pair carried the full browser and package-manager evidence. That evidence describes those versions, not these, so it does not transfer."
     },
-    "reason": "Published rc.15 artifacts exist on the public registry; the npm and pnpm pair probes pass, and the npm consumer matrix passes on Node 24. The full 20 install combinations, 15 browser combinations, four application containers and cross-version rollback have not been run for this pair, so it stays candidate rather than validated."
+    "reason": "Published rc.15 artifacts exist on the public registry. CI run 50243670926 passed the published-consumer matrix (Node 22/24 with npm and pnpm across all five fixtures) and the Chromium/Firefox/WebKit browser matrix; run 50243671001 passed AI Apps browser gates and run 50243671005 built all four product images. Container functional acceptance, cross-version rollback and human acceptance remain NOT_RUN, so this stays candidate rather than validated.",
+    "appsHead": "8911478b98090c587816915a9343f85dd30057f0"
   },
   "provenance": {
     "note": "Commits were resolved from the tags, not typed. Core `v0.2.0-rc.15` is annotated, so its ref names tag object 9981de093b55284c5d20373c8f5657fd7a5cfdb1 and peels to commit 8f66711b3d657a660d28fc8f4ae78fc7bdac020b; UI `v0.2.0-rc.15` is lightweight and resolves directly to commit 553ff11ddfe013896405249b8f423b7056c4a989. Both were read from the GitHub API at the time this file was written."

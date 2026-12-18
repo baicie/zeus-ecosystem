@@ -75,16 +75,18 @@
       "core": "0.2.0-rc.15",
       "ui": "0.2.0-rc.15",
       "status": "candidate",
-      "reason": "The rc.15 artifacts are published on the public registry. Both npm and pnpm pair probes pass, the npm consumer matrix passes on Node 24, and the three-browser template acceptance passed via the create-zeus 0.1.7 release. The full 20 install combinations, 15 browser combinations, four application containers, rollback and human acceptance have not been run for this pair, so it stays candidate rather than validated.",
+      "reason": "Published rc.15 artifacts install from the public registry. CI verified the full 20-combination install matrix (five fixtures x Node 22/24 x npm/pnpm) and the 15-combination browser matrix (five fixtures x Chromium/Firefox/WebKit), AI Workbench/Admin browser gates, and builds of all four product images. Container functional acceptance, cross-version rollback and human acceptance remain NOT_RUN, so this stays candidate rather than validated.",
       "evidence": [
         "Published packages: @zeus-js/* and @zeus-web/* 0.2.0-rc.15 resolved from the public registry; independent lines unchanged (@zeus-js/compiler-wasm 0.1.1-beta.20, @zeus-js/vite-plugin 0.0.6, @zeus-js/devtools-consumer 0.1.1-beta.15)",
+        "CI run 50243670926 on 8911478b98090c587816915a9343f85dd30057f0: published pair contract offline/online passed; fixtures passed on Node 22 + npm, Node 22 + pnpm, Node 24 + npm and Node 24 + pnpm across native, web-components, react, vue and ai; published consumer browsers passed on Chromium, Firefox and WebKit",
         "pnpm check:pair --core 0.2.0-rc.15 --ui 0.2.0-rc.15 --manager npm: pass, lockfileSha256 5788cae32b74a6c4093c607dcad32c9140be0d5a3a474513c333230d26d3de22",
         "pnpm check:pair --core 0.2.0-rc.15 --ui 0.2.0-rc.15 --manager pnpm: pass, lockfileSha256 e1b9f59cda18e49cb3d9dc158d57e288bb7f7efe9f0fcc7d435f8b83119dfa1d",
         "pnpm check:matrix --core 0.2.0-rc.15 --ui 0.2.0-rc.15 --manager npm: pass on node v24.16.0",
-        "Three-browser template acceptance passed via the create-zeus 0.1.7 release (external published-package evidence, not re-run in this repository)"
+        "CI run 50243671001 on 8911478b98090c587816915a9343f85dd30057f0: AI Apps passed on Node 22 and Node 24 plus Admin and AI Workbench browser gates",
+        "CI run 50243671005 on 8911478b98090c587816915a9343f85dd30057f0: images built for admin, playground, ai-host and ai-workbench; evidence upload gates passed"
       ],
       "scope": "all",
-      "scopeNotes": "Verified for this pair: published packages, npm and pnpm pair probes on Node 24.16.0, the npm consumer matrix on Node 24.16.0, and three-browser template acceptance via the create-zeus 0.1.7 release. Not verified for this pair: the 20 install combinations, the 15 browser combinations, the four application containers (admin, ai-workbench, ai-host, playground), cross-version rollback, and human acceptance.",
+      "scopeNotes": "Verified for this pair: published registry artifacts, npm/pnpm pair probes, the 20-combination install matrix, the 15-combination browser matrix, AI Apps Node 22/24 and browser gates, and product image builds/evidence gates. Not verified for this pair: container FUNCTIONAL_PASS, cross-version upgrade and rollback, human accessibility/first-use acceptance, and LIVE provider calls.",
       "lifecycle": "current"
     }
   ]

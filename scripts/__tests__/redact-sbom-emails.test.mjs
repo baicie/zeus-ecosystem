@@ -11,12 +11,17 @@ test('redacts email metadata in recognised SBOMs', () => {
   const dir = mkdtempSync(join(tmpdir(), 'zeus-sbom-'))
   try {
     const file = join(dir, 'sbom.spdx.json')
+    const token = ['sk-', 'synthetic-metadata-token-value'].join('')
     writeFileSync(
       file,
       JSON.stringify({
         spdxVersion: 'SPDX-2.3',
         packages: [
-          { name: 'demo', supplier: 'Person: Jane <jane@example.com>' },
+          {
+            name: 'demo',
+            supplier: 'Person: Jane <jane@example.com>',
+            description: `metadata ${token} value`,
+          },
         ],
       }),
     )
@@ -26,6 +31,7 @@ test('redacts email metadata in recognised SBOMs', () => {
       output.packages[0].supplier,
       'Person: Jane <redacted@example.invalid>',
     )
+    assert.equal(output.packages[0].description, 'metadata redacted-token value')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

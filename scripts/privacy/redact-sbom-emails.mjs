@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Replaces email addresses in machine-generated SPDX/CycloneDX SBOMs with a
- * neutral invalid address before the SBOM digest is recorded and scanned.
+ * Replaces email addresses and token-shaped metadata strings in machine-
+ * generated SPDX/CycloneDX SBOMs with neutral placeholders before the SBOM
+ * digest is recorded and scanned.
  *
  * SBOM producers copy author and supplier contact metadata out of installed
  * packages. Those are public upstream contacts, not repository secrets, but
@@ -13,9 +14,13 @@ import fs from 'node:fs'
 
 const EMAIL = /[\w.%+-]+@[\w.-]+\.[A-Za-z]{2,}/g
 const REPLACEMENT = 'redacted@example.invalid'
+const TOKEN = /(?<![a-z0-9])(?:gh[pousr]_|github_pat_|npm_|xox[baprs]-|sk-)[\w-]{20,}|(?:AKIA|ASIA)[A-Z0-9]{16}/g
+const TOKEN_REPLACEMENT = 'redacted-token'
 
 function redact(value) {
-  if (typeof value === 'string') return value.replace(EMAIL, REPLACEMENT)
+  if (typeof value === 'string') {
+    return value.replace(EMAIL, REPLACEMENT).replace(TOKEN, TOKEN_REPLACEMENT)
+  }
   if (Array.isArray(value)) return value.map(redact)
   if (value && typeof value === 'object') {
     return Object.fromEntries(

@@ -125,7 +125,7 @@ test('the committed contract is internally consistent', () => {
 test('the contract keeps the tag object and the commit apart', () => {
   const contract = readJson(root, CONTRACT)
 
-  // `0.2.0-rc.8` is annotated: its ref points at a tag object, and the commit
+  // `0.2.0-rc.15` is annotated: its ref points at a tag object, and the commit
   // is the peeled object. Confusing the two records a SHA that built nothing.
   assert.equal(contract.core.annotated, true)
   assert.match(contract.core.tagObject, /^[0-9a-f]{40}$/)
@@ -322,7 +322,11 @@ test('rejects a tag name that does not encode the recorded version', async () =>
   })
 
   assert.equal(errors.length, 1)
-  assert.match(errors[0], /v0\.2\.0-rc\.7 does not name the recorded version 0\.2\.0-rc\.8/)
+  assert.ok(
+    errors[0].includes(
+      `v0.2.0-rc.7 does not name the recorded version ${contract.core.version}`,
+    ),
+  )
   // The mismatched tag is not queried at all.
   assert.ok(!seen.some(url => url.includes('/repos/baicie/zeus/')))
 })
@@ -339,7 +343,9 @@ test('reports an HTTP failure as unread rather than as a mismatch', async () => 
   )
 
   assert.equal(refFailure.length, 1)
-  assert.match(refFailure[0], /core: v0\.2\.0-rc\.8 could not be read \(HTTP 503\)/)
+  assert.ok(
+    refFailure[0].includes(`core: ${contract.core.tag} could not be read (HTTP 503)`),
+  )
   assert.doesNotMatch(refFailure[0], /resolves to|does not match/)
 
   // The peel request is a read too; its failure is the same category.
@@ -417,9 +423,10 @@ test('rejects Playground compiler-wasm drifting to the Core version', () => {
     const errors = checkContractStructure(fixtureRoot)
 
     assert.equal(errors.length, 1)
-    assert.match(
-      errors[0],
-      /@zeus-js\/compiler-wasm is 0\.2\.0-rc\.8, the contract records 0\.1\.1-beta\.20/,
+    assert.ok(
+      errors[0].includes(
+        `@zeus-js/compiler-wasm is ${contract.core.version}, the contract records 0.1.1-beta.20`,
+      ),
     )
   })
 })
@@ -538,15 +545,17 @@ test('rejects a local override of a Zeus package in an app manifest', () => {
 
 test('rejects an override that moves a Zeus package off the contract version', () => {
   const rootManifest = structuredClone(readJson(root, 'package.json'))
+  const contract = baseContract()
   rootManifest.overrides = { '@zeus-js/zeus': '0.2.0-rc.5' }
 
   withFixture({ rootManifest }, fixtureRoot => {
     const errors = checkContractStructure(fixtureRoot)
 
     assert.equal(errors.length, 1)
-    assert.match(
-      errors[0],
-      /overrides @zeus-js\/zeus to 0\.2\.0-rc\.5, the contract records 0\.2\.0-rc\.8/,
+    assert.ok(
+      errors[0].includes(
+        `overrides @zeus-js/zeus to 0.2.0-rc.5, the contract records ${contract.core.version}`,
+      ),
     )
   })
 })
@@ -571,9 +580,11 @@ test('rejects a manifest that pins Zeus packages but is not in DEPENDENT_MANIFES
 
 test('accepts a contract pair recorded under several scopes when one matches', () => {
   const matrix = structuredClone(readJson(root, MATRIX))
+  const contract = baseContract()
   const index = matrix.entries.findIndex(
-    row => row.core === '0.2.0-rc.8' && row.ui === '0.2.0-rc.8',
+    row => row.core === contract.core.version && row.ui === contract.ui.version,
   )
+  assert.notEqual(index, -1)
   matrix.entries.push({
     ...structuredClone(matrix.entries[index]),
     scope: 'playground',
@@ -589,8 +600,9 @@ test('accepts a contract pair recorded under several scopes when one matches', (
 
 test('rejects a matrix that leaves the contract pair at a conflicting status', () => {
   const matrix = structuredClone(readJson(root, MATRIX))
+  const contract = baseContract()
   const row = matrix.entries.find(
-    entry => entry.core === '0.2.0-rc.8' && entry.ui === '0.2.0-rc.8',
+    entry => entry.core === contract.core.version && entry.ui === contract.ui.version,
   )
   row.status = 'validated'
 
@@ -598,9 +610,10 @@ test('rejects a matrix that leaves the contract pair at a conflicting status', (
     const errors = checkContractStructure(fixtureRoot)
 
     assert.equal(errors.length, 1)
-    assert.match(
-      errors[0],
-      /entries for 0\.2\.0-rc\.8 \+ 0\.2\.0-rc\.8 record validated, the contract records candidate/,
+    assert.ok(
+      errors[0].includes(
+        `entries for ${contract.core.version} + ${contract.ui.version} record validated, the contract records candidate`,
+      ),
     )
   })
 })
@@ -629,23 +642,30 @@ test('rejects matrix entries whose version fields are not exact versions', () =>
 
 test('rejects a matrix with no entry for the contract pair', () => {
   const matrix = structuredClone(readJson(root, MATRIX))
+  const contract = baseContract()
   matrix.entries = matrix.entries.filter(
-    row => !(row.core === '0.2.0-rc.8' && row.ui === '0.2.0-rc.8'),
+    row => !(row.core === contract.core.version && row.ui === contract.ui.version),
   )
 
   withFixture({ matrix }, fixtureRoot => {
     const errors = checkContractStructure(fixtureRoot)
 
     assert.equal(errors.length, 1)
-    assert.match(errors[0], /no entry records 0\.2\.0-rc\.8 \+ 0\.2\.0-rc\.8/)
+    assert.ok(
+      errors[0].includes(
+        `no entry records ${contract.core.version} + ${contract.ui.version}`,
+      ),
+    )
   })
 })
 
 test('rejects two conflicting statuses for the same pair and scope', () => {
   const matrix = structuredClone(readJson(root, MATRIX))
+  const contract = baseContract()
   const index = matrix.entries.findIndex(
-    entry => entry.core === '0.2.0-rc.8' && entry.ui === '0.2.0-rc.8',
+    entry => entry.core === contract.core.version && entry.ui === contract.ui.version,
   )
+  assert.notEqual(index, -1)
   matrix.entries.push({ ...structuredClone(matrix.entries[index]), status: 'validated' })
 
   withFixture({ matrix }, fixtureRoot => {

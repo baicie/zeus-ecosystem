@@ -83,6 +83,9 @@ jobs:
           syft "zeus-${{ matrix.product }}:ci-${{ github.sha }}" \
             -o "spdx-json=sbom-${{ matrix.product }}.spdx.json"
 
+      - name: Redact public package emails from the SBOM
+        run: node scripts/privacy/redact-sbom-emails.mjs "sbom-${{ matrix.product }}.spdx.json"
+
       - name: Record the SBOM digest
         run: |
           digest=$(node -e "const c=require('node:crypto'),f=require('node:fs');console.log(c.createHash('sha256').update(f.readFileSync(process.argv[1])).digest('hex'))" "sbom-${{ matrix.product }}.spdx.json")

@@ -72,7 +72,7 @@ jobs:
       rebuild_rust: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[rebuild-rust]') }}
       refresh_layers: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[refresh-layers]') }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           persist-credentials: false
@@ -166,7 +166,7 @@ jobs:
       ZEUS_DEMO_SSH_KEY: ${{ secrets.ZEUS_DEMO_SSH_KEY }}
       ZEUS_DEMO_KNOWN_HOSTS: ${{ secrets.ZEUS_DEMO_KNOWN_HOSTS }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           fetch-depth: 1
@@ -272,7 +272,7 @@ jobs:
       paused: ${{ steps.scope.outputs.paused }}
       superseded: ${{ steps.scope.outputs.superseded }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           fetch-depth: 0
@@ -280,7 +280,7 @@ jobs:
 
       # Full history is intentional: ancestry is part of the selection
       # contract, and a missing ancestor makes the result fail safe to rebuild.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus
           ref: ${{ needs.snapshot.outputs.core }}
@@ -288,7 +288,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus-ui
           ref: ${{ needs.snapshot.outputs.ui }}
@@ -400,7 +400,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           persist-credentials: false
@@ -450,7 +450,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.scope.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           persist-credentials: false
@@ -494,7 +494,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus
           ref: ${{ needs.snapshot.outputs.core }}
@@ -590,13 +590,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus-ui
           ref: ${{ needs.snapshot.outputs.ui }}
           path: upstream/ui
           persist-credentials: false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           path: ecosystem
@@ -709,7 +709,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           persist-credentials: false
@@ -788,7 +788,7 @@ jobs:
     outputs:
       layers: ${{ steps.stage.outputs.layers }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           persist-credentials: false
@@ -831,7 +831,7 @@ jobs:
       matrix:
         unit: ${{ fromJSON(needs.scope.outputs.units) }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           persist-credentials: false
@@ -954,7 +954,7 @@ jobs:
       deployUnits: ${{ steps.stale.outputs.deployUnits }}
       staleUnits: ${{ steps.stale.outputs.staleUnits }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           path: built-ecosystem
@@ -986,21 +986,21 @@ jobs:
             sha=$(jq -r ".sources.$key.commit" temp/demo-recheck/current.json)
             echo "$key=$sha" >> "$GITHUB_OUTPUT"
           done
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus-ecosystem
           ref: ${{ steps.current.outputs.ecosystem }}
           path: current-ecosystem
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus
           ref: ${{ steps.current.outputs.core }}
           path: current-core
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: baicie/zeus-ui
           ref: ${{ steps.current.outputs.ui }}
@@ -1058,7 +1058,7 @@ jobs:
       ZEUS_DEMO_SSH_KEY: ${{ secrets.ZEUS_DEMO_SSH_KEY }}
       ZEUS_DEMO_KNOWN_HOSTS: ${{ secrets.ZEUS_DEMO_KNOWN_HOSTS }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.snapshot.outputs.ecosystem }}
           persist-credentials: false
